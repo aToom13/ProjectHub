@@ -242,6 +242,11 @@ fn run() -> Result<i32> {
         }
         Command::List { json } => {
             let projects = hub.list()?;
+            for project in &projects {
+                if let Some(detail) = &project.config_error {
+                    eprintln!("{}: {detail}", project.name);
+                }
+            }
             if json {
                 serde_json::to_writer_pretty(&mut out, &projects)?;
                 writeln!(out)?;
@@ -328,7 +333,9 @@ fn run_target(
     let (head, rest) = words.split_first().context("Specify a command")?;
     let selector_flags = rest.first().is_some_and(|word| word == "--root");
     let tail = if selector_flags { &rest[1..] } else { rest };
-    if let Some(args) = tail.strip_prefix(&["--".to_owned()]) {
+    if let Some((separator, args)) = tail.split_first()
+        && separator == "--"
+    {
         if args.is_empty() {
             bail!("Specify a command after --");
         }

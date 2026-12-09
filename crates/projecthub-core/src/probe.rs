@@ -172,8 +172,25 @@ pub fn doctor(runner: &impl CommandRunner, host: &HostEnvironment) -> Vec<Diagno
             ],
         )
         .and_then(|out| out.checked("Read Podman rootless status"));
+    let runtime = runner
+        .run_capture(
+            "podman",
+            &[
+                "--runtime=crun".into(),
+                "info".into(),
+                "--format".into(),
+                "{{.Host.OCIRuntime.Name}}".into(),
+            ],
+        )
+        .and_then(|out| out.checked("Find crun runtime"));
     let x11_test = runner
         .run_capture("xdpyinfo", &[])
+        .or_else(|err| match &err {
+            CoreError::Execute { source, .. } if source.kind() == std::io::ErrorKind::NotFound => {
+                runner.run_capture("xprop", &["-root".into()])
+            }
+            _ => Err(err),
+        })
         .and_then(|out| out.checked("Query X11 display"));
     let x11 = host.display.is_some() && host.x11_socket_dir_exists;
     let x11_accessible = x11
@@ -199,6 +216,15 @@ pub fn doctor(runner: &impl CommandRunner, host: &HostEnvironment) -> Vec<Diagno
             Err(err) => Diagnostic::new("Rootless", false, err.to_string()),
         },
     ];
+    checks.push(Diagnostic::new(
+        "OCI runtime",
+        runtime.is_ok(),
+        if runtime.is_ok() {
+            "crun supports supplementary device groups"
+        } else {
+            "Install crun so Podman can preserve supplementary device groups"
+        },
+    ));
     for (label, path) in [("subuid", "/etc/subuid"), ("subgid", "/etc/subgid")] {
         let uid = host.uid.to_string();
         let mapped = fs::read_to_string(path).is_ok_and(|contents| {
@@ -237,7 +263,7 @@ pub fn doctor(runner: &impl CommandRunner, host: &HostEnvironment) -> Vec<Diagno
             "Generate a CDI descriptor with sudo nvidia-ctk cdi generate --output=/etc/cdi/nvidia.yaml"
         }),
         Diagnostic::new("X11", x11_accessible, if x11_accessible {
-            if x11_test.is_ok() { "X11 display responded".into() } else { "Local X11 socket found (install xdpyinfo to verify authorization)".into() }
+            if x11_test.is_ok() { "X11 display responded".into() } else { "Local X11 socket found (install xdpyinfo or xprop to verify authorization)".into() }
         } else if x11 {
             format!("X11 authorization failed; check XAUTHORITY or try xhost +SI:localuser:{}", host.username)
         } else {

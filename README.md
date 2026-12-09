@@ -75,7 +75,8 @@ ProjectHub/
 
 ## 5. Çalıştırma
 
-Linux, rootless Podman ve Rust 1.100 gerekir.
+Linux, rootless Podman, `crun` ve Rust 1.100 gerekir. Podman, host cihazlarına
+erişim için ek kullanıcı gruplarını `crun` ile korur.
 
 ```sh
 cargo install --path crates/phub-cli --locked

@@ -38,6 +38,9 @@ pub struct ProjectSummary {
     pub template: Option<String>,
     /// Desired image if the workspace configuration is available.
     pub image: Option<String>,
+    /// Why the desired image could not be read, when applicable.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub config_error: Option<String>,
     /// Podman state or `not-created`.
     pub state: String,
     /// Allocated space for the isolated home if readable.
@@ -116,6 +119,9 @@ impl<R: CommandRunner> Hub<R> {
     }
 
     /// Create a fresh workspace and register it, optionally starting it.
+    ///
+    /// # Errors
+    /// If provisioning fails after registration, the workspace stays available for retry.
     pub fn create(
         &self,
         name: &str,
@@ -153,33 +159,47 @@ impl<R: CommandRunner> Hub<R> {
         notify: impl Fn(&str),
     ) -> Result<ProjectEntry, CoreError> {
         let _lock = lock_registry(&self.data)?;
-        let registry = Registry::load(&self.data)?;
+        let mut registry = Registry::load(&self.data)?;
         let workspace = canonical(workspace)?;
         self.check_workspace_path(&workspace)?;
         let config_path = workspace.join(CONFIG_FILE);
-        let config = if exists(&config_path)? {
-            if options.image.is_some() || options.template.is_some() {
-                return Err(invalid(
-                    "Edit the existing projecthub.yaml to change its template or image",
-                ));
-            }
-            let config = ProjectConfig::load(&workspace)?;
-            if name.is_some_and(|name| name != config.name) {
-                return Err(invalid(
-                    "The requested name differs from the name in projecthub.yaml",
-                ));
-            }
-            self.check_registration(&registry, &config.name, &workspace)?;
-            config
-        } else {
-            let name = name
-                .or_else(|| workspace.file_name().and_then(|name| name.to_str()))
-                .ok_or_else(|| invalid("Pass --name to register this workspace"))?;
-            let config = configure(name, options.template, options.image)?;
-            self.check_registration(&registry, name, &workspace)?;
-            config.write_new(&workspace)?;
-            config
-        };
+        let config =
+            if exists(&config_path)? {
+                if options.image.is_some() || options.template.is_some() {
+                    return Err(invalid(
+                        "Edit the existing projecthub.yaml to change its template or image",
+                    ));
+                }
+                let config = ProjectConfig::load(&workspace)?;
+                if name.is_some_and(|name| name != config.name) {
+                    return Err(invalid(
+                        "The requested name differs from the name in projecthub.yaml",
+                    ));
+                }
+                if let Some(index) = registry.projects.iter().position(|entry| {
+                    entry.workspace_path == workspace && entry.name == config.name
+                }) {
+                    let changed = registry.projects[index].record_identity()?;
+                    if changed {
+                        registry.save(&self.data)?;
+                    }
+                    let entry = registry.projects.swap_remove(index);
+                    if options.start {
+                        self.ensure_started(&entry, &config, &self.host()?, notify)?;
+                    }
+                    return Ok(entry);
+                }
+                self.check_registration(&registry, &config.name, &workspace)?;
+                config
+            } else {
+                let name = name
+                    .or_else(|| workspace.file_name().and_then(|name| name.to_str()))
+                    .ok_or_else(|| invalid("Pass --name to register this workspace"))?;
+                let config = configure(name, options.template, options.image)?;
+                self.check_registration(&registry, name, &workspace)?;
+                config.write_new(&workspace)?;
+                config
+            };
         self.register(registry, workspace, &config, options.start, notify)
     }
 
@@ -313,7 +333,10 @@ impl<R: CommandRunner> Hub<R> {
             .projects
             .into_iter()
             .map(|entry| {
-                let config = self.load_config(&entry).ok();
+                let (image, config_error) = match self.load_config(&entry) {
+                    Ok(config) => (Some(config.image), None),
+                    Err(err) => (None, Some(err.to_string())),
+                };
                 let state = containers
                     .iter()
                     .find(|container| {
@@ -326,7 +349,8 @@ impl<R: CommandRunner> Hub<R> {
                 Ok(ProjectSummary {
                     name: entry.name,
                     template: entry.template,
-                    image: config.map(|config| config.image),
+                    image,
+                    config_error,
                     state,
                     home_bytes,
                 })
@@ -415,18 +439,46 @@ impl<R: CommandRunner> Hub<R> {
     }
 
     /// Remove the environment, workspace and registry entry.
+    ///
+    /// # Errors
+    /// Refuses a changed or unverified workspace. A failed removal retains the registry
+    /// entry so a later call can resume deletion.
     pub fn delete(&self, entry: &ProjectEntry) -> Result<(), CoreError> {
         let _lock = lock_registry(&self.data)?;
         let mut registry = self.check_registered(entry)?;
         self.check_workspace_path(&entry.workspace_path)?;
-        let workspace_exists = exists(&entry.workspace_path)?;
-        if workspace_exists {
-            entry.verify_workspace()?;
+        let workspace = &entry.workspace_path;
+        let parent = workspace
+            .parent()
+            .ok_or_else(|| invalid("Workspace has no parent directory"))?;
+        let staging = parent.join(format!(".phub-deleting-{}", entry.id));
+        let pending = staging.join("workspace");
+        let pending_exists = exists(&pending)?;
+        let workspace_exists = exists(workspace)?;
+        if pending_exists {
+            private_dir(&staging)?;
+            entry.verify_deletion_target(&pending)?;
+        } else if workspace_exists {
+            entry.verify_deletion_target(workspace)?;
         }
+
         self.remove_environment(entry)?;
-        if workspace_exists {
-            entry.verify_workspace()?;
-            self.remove_tree(&entry.workspace_path)?;
+        if !pending_exists && workspace_exists {
+            private_dir(&staging)?;
+            rename_no_replace(workspace, &pending)?;
+            if let Err(err) = entry.verify_deletion_target(&pending) {
+                rename_no_replace(&pending, workspace)?;
+                fs::remove_dir(&staging)
+                    .map_err(|source| io_error("Remove staging directory", &staging, source))?;
+                return Err(err);
+            }
+        }
+        if pending_exists || workspace_exists {
+            self.remove_tree(&pending)?;
+        }
+        if exists(&staging)? {
+            fs::remove_dir(&staging)
+                .map_err(|err| io_error("Remove staging directory", &staging, err))?;
         }
         registry
             .projects
@@ -562,7 +614,8 @@ impl<R: CommandRunner> Hub<R> {
             let image = self.capture(&strings(["image", "exists", "--", &config.image]))?;
             if image.exit_code == 1 {
                 notify(&format!("Pulling image {}", config.image));
-                self.capture(&strings(["pull", "--", &config.image]))?
+                self.runner
+                    .run_progress("podman", &strings(["pull", "--", &config.image]))?
                     .checked("Pull image")?;
             } else {
                 image.checked("Check local image")?;
@@ -610,7 +663,9 @@ impl<R: CommandRunner> Hub<R> {
                     index + 1,
                     config.setup.len()
                 ));
-                self.capture(&setup)?.checked("Run setup step")?;
+                self.runner
+                    .run_progress("podman", &setup)?
+                    .checked("Run setup step")?;
                 meta.setup_next = index + 1;
                 write_json(&path, &meta)?;
             }
@@ -722,6 +777,13 @@ impl<R: CommandRunner> Hub<R> {
     fn capture(&self, args: &[String]) -> Result<CommandOutput, CoreError> {
         self.runner.run_capture("podman", args)
     }
+}
+
+fn rename_no_replace(from: &Path, to: &Path) -> Result<(), CoreError> {
+    use rustix::fs::{CWD, RenameFlags, renameat_with};
+
+    renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE)
+        .map_err(|err| io_error("Move workspace to or from", to, err.into()))
 }
 
 fn allocated_bytes(
@@ -1032,6 +1094,94 @@ mod tests {
         fs::create_dir(&workspace).unwrap();
         assert!(hub.delete(&entry).is_err());
         assert!(workspace.is_dir() && hub.has_project("sample").unwrap());
+        hub.runner.finished();
+    }
+
+    #[test]
+    fn delete_restores_a_replacement_that_arrives_during_environment_cleanup() {
+        struct SwapWorkspace {
+            workspace: PathBuf,
+            replacement: PathBuf,
+            original: PathBuf,
+        }
+
+        impl CommandRunner for SwapWorkspace {
+            fn run_capture(&self, _: &str, args: &[String]) -> Result<CommandOutput, CoreError> {
+                let exit_code = if args.starts_with(&strings(["container", "exists"])) {
+                    fs::rename(&self.workspace, &self.original).unwrap();
+                    fs::rename(&self.replacement, &self.workspace).unwrap();
+                    1
+                } else {
+                    assert!(args.starts_with(&strings(["unshare", "rm"])));
+                    0
+                };
+                Ok(CommandOutput {
+                    exit_code,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                })
+            }
+
+            fn run_streaming(&self, _: &str, _: &[String]) -> Result<i32, CoreError> {
+                panic!("Unexpected streaming command")
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        let replacement = dir.path().join("replacement");
+        let original = dir.path().join("original");
+        fs::create_dir(&replacement).unwrap();
+        fs::write(replacement.join("keep.txt"), "unrelated").unwrap();
+        let hub = Hub::with_runner(
+            SwapWorkspace {
+                workspace: workspace.clone(),
+                replacement,
+                original: original.clone(),
+            },
+            dir.path(),
+            &dir.path().join("data"),
+        )
+        .unwrap();
+        let entry = hub
+            .create("sample", &workspace, &RegisterOptions::default(), |_| {})
+            .unwrap();
+        assert!(hub.delete(&entry).is_err());
+        assert_eq!(
+            fs::read_to_string(workspace.join("keep.txt")).unwrap(),
+            "unrelated"
+        );
+        assert!(original.join(CONFIG_FILE).exists() && hub.has_project("sample").unwrap());
+    }
+
+    #[test]
+    fn delete_requires_identity_and_init_can_record_it_for_legacy_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = hub(dir.path());
+        let workspace = dir.path().join("workspace");
+        let entry = hub
+            .create("sample", &workspace, &RegisterOptions::default(), |_| {})
+            .unwrap();
+
+        let path = hub.data.join("registry.json");
+        let mut record = read_json::<serde_json::Value>(&path).unwrap().unwrap();
+        record["projects"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("workspace_identity");
+        write_json(&path, &record).unwrap();
+        let legacy = hub.resolve(Some("sample"), dir.path()).unwrap();
+        assert!(hub.delete(&legacy).is_err());
+        assert!(workspace.exists());
+
+        let verified = hub
+            .init(&workspace, None, &RegisterOptions::default(), |_| {})
+            .unwrap();
+        assert_eq!(verified.id, entry.id);
+        hub.runner.queue(&["podman", "container", "exists"], 1, "");
+        hub.runner.queue(&["podman", "unshare", "rm", "-rf"], 0, "");
+        hub.delete(&verified).unwrap();
+        assert!(!workspace.exists());
         hub.runner.finished();
     }
 }

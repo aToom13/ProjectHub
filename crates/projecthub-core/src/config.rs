@@ -112,6 +112,9 @@ impl Default for Capabilities {
 
 impl ProjectConfig {
     /// Load and validate the configuration in a workspace.
+    ///
+    /// # Errors
+    /// Returns the underlying read, parse or validation error.
     pub fn load(workspace: &Path) -> Result<Self, CoreError> {
         let path = workspace.join(CONFIG_FILE);
         let text = fs::read_to_string(&path).map_err(|err| io_error("Read", &path, err))?;

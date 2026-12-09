@@ -25,6 +25,11 @@ pub trait CommandRunner: Send + Sync {
 
     /// Run with the caller's stdin, stdout and stderr.
     fn run_streaming(&self, program: &str, args: &[String]) -> Result<i32, CoreError>;
+
+    /// Run unattended and forward progress to the caller's stderr.
+    fn run_progress(&self, program: &str, args: &[String]) -> Result<CommandOutput, CoreError> {
+        self.run_capture(program, args)
+    }
 }
 
 /// Execute commands using the operating system.
@@ -33,7 +38,7 @@ pub struct SystemRunner;
 
 impl CommandRunner for SystemRunner {
     fn run_capture(&self, program: &str, args: &[String]) -> Result<CommandOutput, CoreError> {
-        let output = host_command(program)
+        let output = host_command(program, args)
             .args(args)
             .stdin(Stdio::null())
             .output()
@@ -49,7 +54,7 @@ impl CommandRunner for SystemRunner {
     }
 
     fn run_streaming(&self, program: &str, args: &[String]) -> Result<i32, CoreError> {
-        host_command(program)
+        host_command(program, args)
             .args(args)
             .status()
             .map(exit_code)
@@ -57,6 +62,27 @@ impl CommandRunner for SystemRunner {
                 program: program.into(),
                 source,
             })
+    }
+
+    fn run_progress(&self, program: &str, args: &[String]) -> Result<CommandOutput, CoreError> {
+        let stderr = rustix::io::dup(std::io::stderr()).map_err(|source| CoreError::Execute {
+            program: program.into(),
+            source: source.into(),
+        })?;
+        let status = host_command(program, args)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(stderr))
+            .status()
+            .map_err(|source| CoreError::Execute {
+                program: program.into(),
+                source,
+            })?;
+        Ok(CommandOutput {
+            exit_code: exit_code(status),
+            stdout: String::new(),
+            stderr: String::new(),
+        })
     }
 }
 
@@ -89,10 +115,14 @@ impl CommandOutput {
     }
 }
 
-fn host_command(program: &str) -> Command {
+fn host_command(program: &str, args: &[String]) -> Command {
     let mut command = Command::new(program);
     if program == "podman" {
         command.arg("--remote=false");
+        // runc ignores the annotation used by keep-groups.
+        if args.first().is_some_and(|arg| arg == "create") {
+            command.arg("--runtime=crun");
+        }
     }
     command
 }

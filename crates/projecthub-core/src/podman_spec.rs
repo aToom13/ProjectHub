@@ -42,6 +42,7 @@ pub fn build_create_args(
         "label=disable",
         "--image-volume=ignore",
         "--pull=never",
+        "--stop-signal=TERM",
     ])
     .to_vec();
     // An explicit hostname maps to the container's identity even with host networking.
@@ -247,6 +248,7 @@ mod tests {
                 "label=disable",
                 "--image-volume=ignore",
                 "--pull=never",
+                "--stop-signal=TERM",
                 "--network=host",
                 "--ipc=host",
                 "-v",

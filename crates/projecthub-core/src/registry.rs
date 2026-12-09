@@ -51,8 +51,7 @@ impl ProjectEntry {
                 break candidate;
             }
         };
-        let metadata = fs::metadata(&workspace_path)
-            .map_err(|err| io_error("Read workspace identity at", &workspace_path, err))?;
+        let workspace_identity = identity(&workspace_path)?;
         Ok(Self {
             container_name: format!("phub-{}-{id}", config.name),
             id,
@@ -62,20 +61,37 @@ impl ProjectEntry {
             created_at: OffsetDateTime::now_utc()
                 .format(&Rfc3339)
                 .map_err(|err| invalid(format!("Format registration time: {err}")))?,
-            workspace_identity: Some((metadata.dev(), metadata.ino())),
+            workspace_identity: Some(workspace_identity),
         })
     }
 
     pub(crate) fn verify_workspace(&self) -> Result<(), CoreError> {
-        let path = &self.workspace_path;
-        let canonical = fs::canonicalize(path).map_err(|err| io_error("Resolve", path, err))?;
-        let metadata =
-            fs::metadata(path).map_err(|err| io_error("Read workspace at", path, err))?;
-        if canonical != *path
-            || !metadata.is_dir()
-            || self
-                .workspace_identity
-                .is_some_and(|identity| identity != (metadata.dev(), metadata.ino()))
+        self.verify_workspace_at(&self.workspace_path, false)
+    }
+
+    pub(crate) fn verify_deletion_target(&self, path: &Path) -> Result<(), CoreError> {
+        self.verify_workspace_at(path, true)
+    }
+
+    pub(crate) fn record_identity(&mut self) -> Result<bool, CoreError> {
+        self.verify_workspace()?;
+        if self.workspace_identity.is_some() {
+            return Ok(false);
+        }
+        self.workspace_identity = Some(identity(&self.workspace_path)?);
+        Ok(true)
+    }
+
+    fn verify_workspace_at(&self, path: &Path, deleting: bool) -> Result<(), CoreError> {
+        if deleting && self.workspace_identity.is_none() {
+            return Err(invalid(
+                "Workspace identity is missing; run phub init in the original workspace before deleting it",
+            ));
+        }
+        let actual = identity(path)?;
+        if self
+            .workspace_identity
+            .is_some_and(|identity| identity != actual)
         {
             return Err(invalid(format!(
                 "Workspace identity changed at {}",
@@ -84,6 +100,19 @@ impl ProjectEntry {
         }
         Ok(())
     }
+}
+
+fn identity(path: &Path) -> Result<(u64, u64), CoreError> {
+    let canonical = fs::canonicalize(path).map_err(|err| io_error("Resolve", path, err))?;
+    let metadata =
+        fs::symlink_metadata(path).map_err(|err| io_error("Read workspace at", path, err))?;
+    if canonical != path || !metadata.is_dir() {
+        return Err(invalid(format!(
+            "Workspace identity changed at {}",
+            path.display()
+        )));
+    }
+    Ok((metadata.dev(), metadata.ino()))
 }
 
 /// The on-disk project index.
