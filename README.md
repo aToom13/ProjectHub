@@ -1,0 +1,77 @@
+# ProjectHub (`phub`)
+
+**Linux üzerinde donanım, GPU, GUI ve ağ portlarına kayıpsız erişen; sıfır kalıntıyla silinebilen izole proje çalışma ortamları yöneticisi.**
+
+---
+
+## 1. Problem Tanımı ve Temel Fikir
+
+Geliştirme yaparken (özellikle **ROS 2**, **Gazebo**, **CUDA/OpenGL/Vulkan 3D render**, **Python sistem bağımlılıkları**, **veritabanları** veya farklı Linux dağıtımlarının paketlerini gerektiren projelerde) klasik araçlar iki uçta sıkışır:
+
+1. **Ana işletim sistemine doğrudan kurmak:** Sistem kısa sürede `apt`/`pacman`/`pip`/`npm` paketleri, `~/.cache`, `~/.ros`, `~/.local` artıkları ve kütüphane çakışmalarıyla kirlenir. Projeyi bitirip sildiğinde bile bu bağımlılıklar bilgisayarda kalır.
+2. **Sanal Makine (VM) kullanmak:** İzolasyon tamdır ama GPU 3D render, USB/seri port erişimi, düşük gecikmeli ses/ekran paylaşımı ve host portları ağır sanallaştırma katmanı yüzünden verimsiz veya kurulumu zahmetlidir.
+
+**ProjectHub** bu ikisi arasındaki boşluğu doldurur:
+- Arka planda sanal makine değil **rootless Podman (OCI konteyner)** çalıştırır; çekirdek (Linux kernel) doğrudan paylaşılır.
+- GPU (`/dev/dri`, NVIDIA CDI), X11/Wayland GUI pencereleri, PipeWire/PulseAudio ses, USB/seri portlar ve `localhost` portları doğrudan proje ortamına bağlanır.
+- Her projenin yalnızca **kendi proje klasörü** içeri bağlanır; `$HOME` dizini ana kullanıcı ev dizininden tamamen yalıtılır.
+- Projeyi sıfırladığında veya sildiğinde ana işletim sisteminde **tek bir dosya veya paket kalmaz**.
+
+---
+
+## 2. Değişmez Tasarım İlkeleri (Core Invariants)
+
+Proje büyüdükçe kodun dağılmaması ve "hızlı yazılmış ama kırılgan" bir yapıya dönüşmemesi için aşağıdaki kurallar tüm fazlarda bağlayıcıdır:
+
+1. **Çekirdek Mantık Tek Yerde Yaşar (`projecthub-core`):** CLI (`phub-cli`), ilerideki TUI ve Faz 3'teki Tauri masaüstü uygulaması asla doğrudan `podman` komutu çağırmaz veya `projecthub.yaml` parse etmez. Tüm iş mantığı `projecthub-core` crate'i içindedir.
+2. **Sıfır Ana Sistem Sızıntısı (No Host Home Pollution):** Ana kullanıcının `/home/<user>` dizini konteynere **asla** bütün olarak bağlanmaz. Konteyner içi `$HOME`, `~/.local/share/projecthub/envs/<id>/home` dizinine yönlendirilir.
+3. **İki Aşamalı Güvenli Yaşam Döngüsü:**
+   - `clean` (ortam sıfırlama): Konteyner + izole `$HOME` silinir, **kullanıcının proje kodları ve `projecthub.yaml` dosyası korunur**.
+   - `delete` (tam silme): Açık onay sonrası hem ortam hem proje klasörü tamamen silinir.
+4. **Deklaratif Tekrar Üretilebilirlik:** Ortamın neye dayandığı (`image`, `capabilities`, `devices`, `env`, `setup`) proje kökündeki `projecthub.yaml` dosyasında yaşar. Ortam tamamen silinse bile `phub shell` ile aynı konfigürasyondan yeniden ayağa kalkar.
+5. **Yan Etkisiz Test Edilebilirlik:** Podman ve dosya sistemi algılaması trait soyutlamaları (`CommandRunner`, `HostEnvironment`) arkasındadır. Sistemde Podman çalıştırmadan tüm argüman üretimi ve yaşam döngüsü senaryoları birim testleriyle doğrulanır.
+
+---
+
+## 3. Faz Yol Haritası ve Doküman Dizini
+
+| Doküman | Kapsam | Odak |
+| :--- | :--- | :--- |
+| [ARCHITECTURE.md](file:///home/atom13/Projeler/ProjectHub/ARCHITECTURE.md) | Mimari Karar Kayıtları (ADR) & Linux/Podman Teknik Referansı | UID/GID, subuid temizliği, X11/Wayland, GPU DRI/CDI, ROS 2 DDS/SHM |
+| [Faz1.md](file:///home/atom13/Projeler/ProjectHub/Faz1.md) | **Faz 1:** Çekirdek Motor (`projecthub-core`) & `phub` CLI MVP | Workspace, YAML şeması, bootstrap, CLI komutları, mock + canlı testler |
+| [Faz2.md](file:///home/atom13/Projeler/ProjectHub/Faz2.md) | **Faz 2:** Geliştirici Deneyimi, Donanım & Tekrar Üretilebilirlik | `phub code`, `.desktop` kısayolları, USB cihaz sihirbazı, snapshot/lockfile, TUI |
+| [Faz3.md](file:///home/atom13/Projeler/ProjectHub/Faz3.md) | **Faz 3:** Tauri v2 Masaüstü GUI & Paketleme | IPC kontratı, gömülü PTY terminal, canlı telemetri, system tray, dağıtım |
+
+---
+
+## 4. Hedef Klasör Yapısı (Faz 1 Sonunda)
+
+```text
+ProjectHub/
+├── Cargo.toml                  # Cargo workspace kök tanımı
+├── README.md                   # Proje özeti ve yol haritası
+├── ARCHITECTURE.md             # ADR'ler ve düşük seviye Linux/Podman detayları
+├── Faz1.md                     # Faz 1 ayrıntılı mühendislik şartnamesi
+├── Faz2.md                     # Faz 2 ayrıntılı mühendislik şartnamesi
+├── Faz3.md                     # Faz 3 ayrıntılı mühendislik şartnamesi
+└── crates/
+    ├── projecthub-core/        # Çekirdek kütüphane (Faz 1, 2, 3 ortak motor)
+    │   ├── Cargo.toml
+    │   └── src/
+    │       ├── lib.rs
+    │       ├── error.rs
+    │       ├── config.rs
+    │       ├── templates.rs
+    │       ├── registry.rs
+    │       ├── probe.rs
+    │       ├── podman_spec.rs
+    │       ├── runner.rs
+    │       └── lifecycle.rs
+    └── phub-cli/               # Komut satırı arayüzü (`phub`)
+        ├── Cargo.toml
+        └── src/
+            └── main.rs
+```
+
+> [!NOTE]
+> Bu aşamada repo henüz tasarım ve şartname aşamasındadır; `crates/` dizini Faz 1 uygulamasına geçildiğinde oluşturulacaktır.
