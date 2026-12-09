@@ -87,6 +87,9 @@ phub run drone-sim -- ros2 pkg list
 phub list
 ```
 
+`--image` ile şablonun taban imajı değiştirilirse şablona özgü kurulum
+komutları atlanır.
+
 Mevcut bir proje dizinini kaydetmek için o dizinde `phub init` çalıştırın.
 `phub clean` konteyneri ve izole ev dizinini siler, proje dosyalarını korur.
 `phub delete` proje klasörünü de kaldırır. Podman imaj önbelleği

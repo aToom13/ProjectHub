@@ -29,10 +29,10 @@ pub enum CoreError {
         /// Original serializer error.
         source: serde_yaml_ng::Error,
     },
-    /// ProjectHub state contains malformed JSON.
-    #[error("Invalid ProjectHub state at {path}: {source}")]
+    /// JSON parsing or encoding failed.
+    #[error("JSON error for {path}: {source}")]
     Json {
-        /// Affected state file.
+        /// Affected file or command.
         path: PathBuf,
         /// Original serializer error.
         source: serde_json::Error,

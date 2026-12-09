@@ -12,6 +12,7 @@ use std::{
 use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand};
 use projecthub_core::{
+    error::CoreError,
     lifecycle::{Hub, ProjectSummary, RegisterOptions},
     probe::doctor,
     runner::SystemRunner,
@@ -147,7 +148,11 @@ fn main() -> ExitCode {
             {
                 return ExitCode::SUCCESS;
             }
-            eprintln!("Error: {err:#}");
+            if let Some(core) = err.downcast_ref::<CoreError>() {
+                eprintln!("Error: {core}");
+            } else {
+                eprintln!("Error: {err:#}");
+            }
             ExitCode::FAILURE
         }
     }

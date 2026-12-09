@@ -93,6 +93,7 @@ pub fn configure(
             .map(|&(key, value)| (key.into(), value.into()))
             .collect(),
         setup: selected
+            .filter(|entry| image.is_none_or(|image| image == entry.image))
             .into_iter()
             .flat_map(|entry| entry.setup)
             .map(|&command| command.into())
@@ -100,4 +101,26 @@ pub fn configure(
     };
     config.validate()?;
     Ok(config)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn custom_images_preserve_template_env_without_running_distro_setup() {
+        let python = configure("sample", Some("python"), None).unwrap();
+        assert_eq!(python.setup, [PYTHON_SETUP]);
+        let custom = configure(
+            "sample",
+            Some("python"),
+            Some("docker.io/library/python:3.12-alpine"),
+        )
+        .unwrap();
+        assert_eq!(
+            custom.env.get("PYTHONUNBUFFERED").map(String::as_str),
+            Some("1")
+        );
+        assert!(custom.setup.is_empty());
+    }
 }

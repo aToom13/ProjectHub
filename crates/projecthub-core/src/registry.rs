@@ -3,9 +3,9 @@
 use std::{
     collections::HashSet,
     env, fs,
-    fs::{File, OpenOptions},
+    fs::File,
     io::{self, Write},
-    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
+    os::unix::fs::{DirBuilderExt, MetadataExt},
     path::{Path, PathBuf},
 };
 
@@ -108,7 +108,7 @@ fn identity(path: &Path) -> Result<(u64, u64), CoreError> {
         fs::symlink_metadata(path).map_err(|err| io_error("Read workspace at", path, err))?;
     if canonical != path || !metadata.is_dir() {
         return Err(invalid(format!(
-            "Workspace identity changed at {}",
+            "Workspace is no longer a directory at its registered path {}",
             path.display()
         )));
     }
@@ -174,11 +174,14 @@ impl Registry {
     }
 }
 
-pub(crate) fn data_directory(home: &Path) -> PathBuf {
-    env::var_os("PROJECTHUB_DATA_DIR")
-        .map(PathBuf::from)
-        .filter(|dir| dir.is_absolute())
-        .unwrap_or_else(|| home.join(".local/share/projecthub"))
+pub(crate) fn data_directory(home: &Path) -> Result<PathBuf, CoreError> {
+    let Some(dir) = env::var_os("PROJECTHUB_DATA_DIR").map(PathBuf::from) else {
+        return Ok(home.join(".local/share/projecthub"));
+    };
+    if !dir.is_absolute() {
+        return Err(invalid("PROJECTHUB_DATA_DIR must be an absolute path"));
+    }
+    Ok(dir)
 }
 
 pub(crate) fn private_dir(path: &Path) -> Result<(), CoreError> {
@@ -192,13 +195,13 @@ pub(crate) fn private_dir(path: &Path) -> Result<(), CoreError> {
             let metadata = fs::symlink_metadata(path)?;
             if metadata.is_dir()
                 && metadata.uid() == rustix::process::geteuid().as_raw()
-                && metadata.mode() & 0o022 == 0
+                && metadata.mode() & 0o077 == 0
             {
                 Ok(())
             } else {
                 Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
-                    "Expected a user-owned directory without group/other write access",
+                    "Expected a user-owned directory with private permissions (0700)",
                 ))
             }
         })
@@ -207,16 +210,22 @@ pub(crate) fn private_dir(path: &Path) -> Result<(), CoreError> {
 
 pub(crate) fn lock_registry(data: &Path) -> Result<File, CoreError> {
     let path = data.join("registry.lock");
-    let lock = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .mode(0o600)
-        .open(&path)
-        .map_err(|err| io_error("Open registry lock", &path, err))?;
+    let lock = open_lock(&path)?;
     lock.lock()
         .map_err(|err| io_error("Lock registry", &path, err))?;
     Ok(lock)
+}
+
+pub(crate) fn open_lock(path: &Path) -> Result<File, CoreError> {
+    use rustix::fs::{Mode, OFlags, open};
+
+    open(
+        path,
+        OFlags::CREATE | OFlags::WRONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::RUSR | Mode::WUSR,
+    )
+    .map(File::from)
+    .map_err(|err| io_error("Open lock", path, err.into()))
 }
 
 pub(crate) fn read_json<T: DeserializeOwned>(path: &Path) -> Result<Option<T>, CoreError> {

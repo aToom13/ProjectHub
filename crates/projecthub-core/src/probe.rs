@@ -2,12 +2,13 @@
 
 use std::{
     env, fs,
+    io::Write,
     os::unix::fs::FileTypeExt,
     path::{Component, Path, PathBuf},
 };
 
 use crate::{
-    error::{CoreError, invalid},
+    error::{CoreError, invalid, io_error},
     runner::CommandRunner,
 };
 
@@ -64,26 +65,19 @@ impl HostEnvironment {
         let display = nonempty_env("DISPLAY");
         let x11_socket_dir_exists = display
             .as_deref()
-            .and_then(|display| {
-                display
-                    .strip_prefix(':')
-                    .map(|rest| rest.split('.').next().unwrap_or_default())
-            })
+            .and_then(local_display_number)
             .is_some_and(|number| {
-                number.bytes().all(|byte| byte.is_ascii_digit())
-                    && is_socket(&Path::new("/tmp/.X11-unix").join(format!("X{number}")))
+                is_socket(&Path::new("/tmp/.X11-unix").join(format!("X{number}")))
             });
         let xauthority = env::var_os("XAUTHORITY")
             .map(PathBuf::from)
-            .filter(|p| p.is_file());
-        let wayland_display = nonempty_env("WAYLAND_DISPLAY").filter(|name| {
-            let mut parts = Path::new(name).components();
-            matches!(parts.next(), Some(Component::Normal(component)) if component == name.as_str())
-                && parts.next().is_none()
-                && xdg_runtime_dir
-                    .as_ref()
-                    .is_some_and(|dir| is_socket(&dir.join(name)))
-        });
+            .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".Xauthority")))
+            .and_then(|path| fs::canonicalize(path).ok())
+            .filter(|path| path.is_file());
+        let wayland_display = nonempty_env("WAYLAND_DISPLAY").unwrap_or_else(|| "wayland-0".into());
+        let wayland_display = wayland_socket(&wayland_display, xdg_runtime_dir.as_deref())
+            .is_some_and(|(source, _)| is_socket(&source))
+            .then_some(wayland_display);
         let socket = |name: &str| {
             xdg_runtime_dir
                 .as_ref()
@@ -113,6 +107,107 @@ impl HostEnvironment {
     }
 }
 
+fn local_display_number(display: &str) -> Option<&str> {
+    display
+        .strip_prefix(':')
+        .or_else(|| display.strip_prefix("unix:"))?
+        .split('.')
+        .next()
+        .filter(|number| !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit()))
+}
+
+pub(crate) fn prepare_xauthority(
+    source: &Path,
+    display: &str,
+    hostname: &str,
+    target: &Path,
+) -> Result<PathBuf, CoreError> {
+    let Some(number) = local_display_number(display) else {
+        return Ok(source.to_owned());
+    };
+    let data =
+        fs::read(source).map_err(|err| io_error("Read X11 credentials from", source, err))?;
+    let host_path = Path::new("/proc/sys/kernel/hostname");
+    let host =
+        fs::read(host_path).map_err(|err| io_error("Read host name from", host_path, err))?;
+    let mut input = data.as_slice();
+    let mut output = Vec::new();
+    let host_len =
+        u16::try_from(hostname.len()).map_err(|_| invalid("X11 hostname is too long"))?;
+    while !input.is_empty() {
+        let record = xauth_record(&mut input)
+            .ok_or_else(|| invalid(format!("Invalid Xauthority data in {}", source.display())))?;
+        // Local X11 cookies are keyed by the client hostname.
+        let local = record.family == 256 && record.host == host.trim_ascii_end();
+        if (local || record.family == 65535)
+            && (record.display.is_empty() || record.display == number.as_bytes())
+        {
+            output.extend(256_u16.to_be_bytes());
+            output.extend(host_len.to_be_bytes());
+            output.extend(hostname.as_bytes());
+            output.extend(record.trailing);
+        }
+    }
+    if output.is_empty() {
+        return Ok(source.to_owned());
+    }
+    let parent = target
+        .parent()
+        .ok_or_else(|| invalid("Xauthority target has no parent"))?;
+    let mut file = tempfile::NamedTempFile::new_in(parent)
+        .map_err(|err| io_error("Create isolated Xauthority file at", target, err))?;
+    file.write_all(&output)
+        .map_err(|err| io_error("Write isolated Xauthority file at", target, err))?;
+    file.persist(target)
+        .map_err(|err| io_error("Install isolated Xauthority file at", target, err.error))?;
+    Ok(target.to_owned())
+}
+
+struct XauthRecord<'a> {
+    family: u16,
+    host: &'a [u8],
+    display: &'a [u8],
+    trailing: &'a [u8],
+}
+
+fn xauth_record<'a>(input: &mut &'a [u8]) -> Option<XauthRecord<'a>> {
+    let (family, rest) = input.split_first_chunk::<2>()?;
+    *input = rest;
+    let host = xauth_field(input)?;
+    let fields = *input;
+    let display = xauth_field(input)?;
+    xauth_field(input)?; // Protocol name.
+    xauth_field(input)?; // Credential bytes.
+    Some(XauthRecord {
+        family: u16::from_be_bytes(*family),
+        host,
+        display,
+        trailing: &fields[..fields.len() - input.len()],
+    })
+}
+
+fn xauth_field<'a>(input: &mut &'a [u8]) -> Option<&'a [u8]> {
+    let (length, rest) = input.split_first_chunk::<2>()?;
+    let (field, rest) = rest.split_at_checked(usize::from(u16::from_be_bytes(*length)))?;
+    *input = rest;
+    Some(field)
+}
+
+pub(crate) fn wayland_socket<'a>(
+    display: &'a str,
+    runtime: Option<&Path>,
+) -> Option<(PathBuf, &'a str)> {
+    let path = Path::new(display);
+    let name = path.file_name()?.to_str()?;
+    if path.is_absolute() {
+        return Some((path.to_owned(), name));
+    }
+    if matches!(path.components().next(), Some(Component::Normal(part)) if part == display) {
+        return Some((runtime?.join(path), name));
+    }
+    None
+}
+
 fn nonempty_env(key: &str) -> Option<String> {
     env::var(key).ok().filter(|value| !value.is_empty())
 }
@@ -127,7 +222,7 @@ pub(crate) fn validate_username(username: &str) -> Result<(), CoreError> {
         || !username
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
-        || matches!(username, "." | ".." | "root")
+        || matches!(username, "." | "..")
     {
         return Err(invalid(format!(
             "Unsupported rootless login name {username:?}"
@@ -193,10 +288,27 @@ pub fn doctor(runner: &impl CommandRunner, host: &HostEnvironment) -> Vec<Diagno
         })
         .and_then(|out| out.checked("Query X11 display"));
     let x11 = host.display.is_some() && host.x11_socket_dir_exists;
-    let x11_accessible = x11
-        && (x11_test.is_ok()
-            || matches!(&x11_test,
-        Err(CoreError::Execute { source, .. }) if source.kind() == std::io::ErrorKind::NotFound));
+    let x11_accessible = x11 && x11_test.is_ok();
+    let x11_detail = match (x11, &x11_test) {
+        (false, _) => "No local X11 display socket; start an X11 or XWayland session".into(),
+        (true, Ok(_)) => "X11 display responded".into(),
+        (true, Err(CoreError::Execute { source, .. }))
+            if source.kind() == std::io::ErrorKind::NotFound =>
+        {
+            "Local socket found; install xdpyinfo or xprop to verify X11 access".into()
+        }
+        (true, Err(err)) => {
+            let detail = err.to_string();
+            if detail.contains("uthorization") || detail.contains("MIT-MAGIC-COOKIE") {
+                format!(
+                    "X11 authorization failed; check XAUTHORITY or try xhost +SI:localuser:{}",
+                    host.username
+                )
+            } else {
+                format!("X11 display did not respond ({detail})")
+            }
+        }
+    };
     let nvidia = host.nvidia_cdi_available || !host.nvidia_gpu_detected;
 
     let mut checks = vec![
@@ -262,16 +374,57 @@ pub fn doctor(runner: &impl CommandRunner, host: &HostEnvironment) -> Vec<Diagno
         } else {
             "Generate a CDI descriptor with sudo nvidia-ctk cdi generate --output=/etc/cdi/nvidia.yaml"
         }),
-        Diagnostic::new("X11", x11_accessible, if x11_accessible {
-            if x11_test.is_ok() { "X11 display responded".into() } else { "Local X11 socket found (install xdpyinfo or xprop to verify authorization)".into() }
-        } else if x11 {
-            format!("X11 authorization failed; check XAUTHORITY or try xhost +SI:localuser:{}", host.username)
-        } else {
-            "No local X11 display socket; start an X11 or XWayland session".into()
-        }),
+        Diagnostic::new("X11", x11_accessible, x11_detail),
         Diagnostic::new("Wayland", host.wayland_display.is_some(), host.wayland_display.as_deref().unwrap_or("No Wayland socket in XDG_RUNTIME_DIR")),
         Diagnostic::new("PipeWire", host.pipewire_socket.is_some(), if host.pipewire_socket.is_some() { "pipewire-0" } else { "Start PipeWire in the desktop session" }),
         Diagnostic::new("PulseAudio", host.pulse_socket.is_some(), if host.pulse_socket.is_some() { "pulse/native" } else { "Start PulseAudio or pipewire-pulse in the desktop session" }),
     ]);
     checks
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn copies_only_credentials_for_the_selected_local_display() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source");
+        let target = dir.path().join("target");
+        let host = fs::read("/proc/sys/kernel/hostname").unwrap();
+        let mut credentials = Vec::new();
+        for display in [b"0", b"1"] {
+            credentials.extend(256_u16.to_be_bytes());
+            for value in [
+                host.trim_ascii_end(),
+                display,
+                b"test-protocol",
+                b"test-cookie",
+            ] {
+                credentials.extend(u16::try_from(value.len()).unwrap().to_be_bytes());
+                credentials.extend(value);
+            }
+        }
+        fs::write(&source, &credentials).unwrap();
+
+        assert_eq!(
+            prepare_xauthority(&source, ":1.0", "phub-sample", &target).unwrap(),
+            target
+        );
+        let output = fs::read(target).unwrap();
+        let mut rest = output.as_slice();
+        let record = xauth_record(&mut rest).unwrap();
+        assert_eq!(record.host, b"phub-sample");
+        assert_eq!(record.display, b"1");
+        assert!(rest.is_empty());
+        assert_eq!(fs::read(source).unwrap(), credentials);
+    }
+
+    #[test]
+    fn absolute_wayland_sockets_keep_a_container_local_name() {
+        let (source, name) = wayland_socket("/other/session/display.sock", None).unwrap();
+        assert_eq!(source, Path::new("/other/session/display.sock"));
+        assert_eq!(name, "display.sock");
+        assert!(wayland_socket("../outside", Some(Path::new("/run/user/1000"))).is_none());
+    }
 }

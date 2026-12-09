@@ -12,10 +12,10 @@ use crate::{
     config::{CONFIG_FILE, ProjectConfig, validate_name},
     error::{CoreError, invalid, io_error},
     podman_spec::{SHELL, build_create_args, exec_args, mount_path, strings, with_ros},
-    probe::HostEnvironment,
+    probe::{HostEnvironment, prepare_xauthority},
     registry::{
-        ProjectEntry, Registry, data_directory, find_workspace, lock_registry, private_dir,
-        read_json, write_json,
+        ProjectEntry, Registry, data_directory, find_workspace, lock_registry, open_lock,
+        private_dir, read_json, write_json,
     },
     runner::{CommandOutput, CommandRunner, SystemRunner},
     templates::{PYTHON_SETUP, configure},
@@ -98,7 +98,7 @@ impl Hub<SystemRunner> {
             .map(PathBuf::from)
             .filter(|path| path.is_absolute())
             .ok_or_else(|| invalid("HOME must point to an absolute directory"))?;
-        let data = data_directory(&home);
+        let data = data_directory(&home)?;
         Self::with_runner(SystemRunner, &home, &data)
     }
 }
@@ -130,7 +130,7 @@ impl<R: CommandRunner> Hub<R> {
         notify: impl Fn(&str),
     ) -> Result<ProjectEntry, CoreError> {
         let config = configure(name, options.template, options.image)?;
-        let _lock = lock_registry(&self.data)?;
+        let lock = lock_registry(&self.data)?;
         let registry = Registry::load(&self.data)?;
         let leaf = path
             .file_name()
@@ -147,7 +147,10 @@ impl<R: CommandRunner> Hub<R> {
             let _ = fs::remove_dir(&workspace);
             return Err(err);
         }
-        self.register(registry, workspace, &config, options.start, notify)
+        let entry = self.register(registry, workspace, &config)?;
+        drop(lock);
+        self.start_if_requested(&entry, options.start, notify)?;
+        Ok(entry)
     }
 
     /// Register an existing workspace, creating a configuration if needed.
@@ -158,7 +161,7 @@ impl<R: CommandRunner> Hub<R> {
         options: &RegisterOptions<'_>,
         notify: impl Fn(&str),
     ) -> Result<ProjectEntry, CoreError> {
-        let _lock = lock_registry(&self.data)?;
+        let lock = lock_registry(&self.data)?;
         let mut registry = Registry::load(&self.data)?;
         let workspace = canonical(workspace)?;
         self.check_workspace_path(&workspace)?;
@@ -184,9 +187,8 @@ impl<R: CommandRunner> Hub<R> {
                         registry.save(&self.data)?;
                     }
                     let entry = registry.projects.swap_remove(index);
-                    if options.start {
-                        self.ensure_started(&entry, &config, &self.host()?, notify)?;
-                    }
+                    drop(lock);
+                    self.start_if_requested(&entry, options.start, notify)?;
                     return Ok(entry);
                 }
                 self.check_registration(&registry, &config.name, &workspace)?;
@@ -200,7 +202,10 @@ impl<R: CommandRunner> Hub<R> {
                 config.write_new(&workspace)?;
                 config
             };
-        self.register(registry, workspace, &config, options.start, notify)
+        let entry = self.register(registry, workspace, &config)?;
+        drop(lock);
+        self.start_if_requested(&entry, options.start, notify)?;
+        Ok(entry)
     }
 
     fn register(
@@ -208,21 +213,28 @@ impl<R: CommandRunner> Hub<R> {
         mut registry: Registry,
         workspace: PathBuf,
         config: &ProjectConfig,
-        start: bool,
-        notify: impl Fn(&str),
     ) -> Result<ProjectEntry, CoreError> {
         let entry = ProjectEntry::new(config, workspace, &registry.projects)?;
         self.prepare_home(&entry)?;
         registry.projects.push(entry);
         registry.save(&self.data)?;
-        let entry = registry
+        registry
             .projects
             .pop()
-            .ok_or_else(|| invalid("Registration entry is missing"))?;
+            .ok_or_else(|| invalid("Registration entry is missing"))
+    }
+
+    fn start_if_requested(
+        &self,
+        entry: &ProjectEntry,
+        start: bool,
+        notify: impl Fn(&str),
+    ) -> Result<(), CoreError> {
         if start {
-            self.ensure_started(&entry, config, &self.host()?, notify)?;
+            let _lock = self.lock_project(entry)?;
+            self.ensure_started(entry, &self.load_config(entry)?, &mut self.host()?, notify)?;
         }
-        Ok(entry)
+        Ok(())
     }
 
     /// Check if a positional name is registered.
@@ -294,20 +306,17 @@ impl<R: CommandRunner> Hub<R> {
         if command.is_empty() || command[0].is_empty() {
             return Err(invalid("Specify a command to run"));
         }
-        let host = self.host()?;
-        let id = {
-            let _lock = lock_registry(&self.data)?;
-            self.check_registered(entry)?;
-            let config = self.load_config(entry)?;
-            self.ensure_started(entry, &config, &host, notify)?
-        };
-        let mut args = exec_args(&id, &identity(&host, root), Some(tty), &host);
-        with_ros(&mut args);
-        // Pass arguments through unchanged. A command beginning with '-' must not be
-        // interpreted as a shell exec option.
         if command[0].starts_with('-') {
             return Err(invalid("The command name cannot begin with '-'"));
         }
+        let mut host = self.host()?;
+        let id = {
+            let _lock = self.lock_project(entry)?;
+            let config = self.load_config(entry)?;
+            self.ensure_started(entry, &config, &mut host, notify)?
+        };
+        let mut args = exec_args(&id, &identity(&host, root), Some(tty), &host);
+        with_ros(&mut args);
         args.extend_from_slice(command);
         self.runner.run_streaming("podman", &args)
     }
@@ -360,8 +369,7 @@ impl<R: CommandRunner> Hub<R> {
 
     /// Inspect the applied runtime state and compare it to the YAML.
     pub fn status(&self, entry: &ProjectEntry) -> Result<ProjectStatus, CoreError> {
-        let _lock = lock_registry(&self.data)?;
-        self.check_registered(entry)?;
+        let _lock = self.lock_project(entry)?;
         let config = self.load_config(entry)?;
         let container = self.inspect(entry)?;
         let meta = self.meta(entry)?;
@@ -381,19 +389,13 @@ impl<R: CommandRunner> Hub<R> {
             status.container_id = Some(container.id);
             for mount in container.mounts {
                 let path = Path::new(&mount.destination);
-                if path == Path::new("/tmp/.X11-unix")
-                    || mount.destination.ends_with("/xauthority")
-                    || path.starts_with("/run/user")
-                        && path
-                            .file_name()
-                            .is_some_and(|name| name.as_encoded_bytes().starts_with(b"wayland"))
-                {
-                    status.gui.push(mount.destination);
-                } else if path.starts_with("/run/user")
+                if path.starts_with("/run/user")
                     && (mount.destination.ends_with("/pipewire-0")
                         || mount.destination.ends_with("/pulse/native"))
                 {
                     status.audio.push(mount.destination);
+                } else if path == Path::new("/tmp/.X11-unix") || path.starts_with("/run/user") {
+                    status.gui.push(mount.destination);
                 }
             }
             let mut args = container.config.create_command.iter();
@@ -417,8 +419,7 @@ impl<R: CommandRunner> Hub<R> {
 
     /// Stop a running container while preserving its writable layer and isolated home.
     pub fn stop(&self, entry: &ProjectEntry) -> Result<(), CoreError> {
-        let _lock = lock_registry(&self.data)?;
-        self.check_registered(entry)?;
+        let _lock = self.lock_project(entry)?;
         if let Some(container) = self.inspect(entry)?
             && matches!(
                 container.state.status.as_str(),
@@ -433,8 +434,7 @@ impl<R: CommandRunner> Hub<R> {
 
     /// Remove runtime state while preserving the workspace.
     pub fn clean(&self, entry: &ProjectEntry) -> Result<(), CoreError> {
-        let _lock = lock_registry(&self.data)?;
-        self.check_registered(entry)?;
+        let _lock = self.lock_project(entry)?;
         self.remove_environment(entry)
     }
 
@@ -444,8 +444,7 @@ impl<R: CommandRunner> Hub<R> {
     /// Refuses a changed or unverified workspace. A failed removal retains the registry
     /// entry so a later call can resume deletion.
     pub fn delete(&self, entry: &ProjectEntry) -> Result<(), CoreError> {
-        let _lock = lock_registry(&self.data)?;
-        let mut registry = self.check_registered(entry)?;
+        let _lock = self.lock_project(entry)?;
         self.check_workspace_path(&entry.workspace_path)?;
         let workspace = &entry.workspace_path;
         let parent = workspace
@@ -480,10 +479,33 @@ impl<R: CommandRunner> Hub<R> {
             fs::remove_dir(&staging)
                 .map_err(|err| io_error("Remove staging directory", &staging, err))?;
         }
+        let _registry_lock = lock_registry(&self.data)?;
+        let mut registry = self.check_registered(entry)?;
         registry
             .projects
             .retain(|registered| registered.id != entry.id);
-        registry.save(&self.data)
+        registry.save(&self.data)?;
+        let lock = self.project_lock_path(entry);
+        fs::remove_file(&lock).map_err(|err| io_error("Remove project lock", &lock, err))
+    }
+
+    fn project_lock_path(&self, entry: &ProjectEntry) -> PathBuf {
+        self.data.join("locks").join(&entry.id)
+    }
+
+    fn lock_project(&self, entry: &ProjectEntry) -> Result<fs::File, CoreError> {
+        let path = self.project_lock_path(entry);
+        let lock = {
+            let _registry_lock = lock_registry(&self.data)?;
+            self.check_registered(entry)?;
+            private_dir(&self.data.join("locks"))?;
+            open_lock(&path)?
+        };
+        // Never hold the registry lock while waiting for this project's setup or cleanup.
+        lock.lock()
+            .map_err(|err| io_error("Lock project", &path, err))?;
+        self.check_registered(entry)?;
+        Ok(lock)
     }
 
     /// Detect the current host session.
@@ -586,7 +608,7 @@ impl<R: CommandRunner> Hub<R> {
         &self,
         entry: &ProjectEntry,
         config: &ProjectConfig,
-        host: &HostEnvironment,
+        host: &mut HostEnvironment,
         notify: impl Fn(&str),
     ) -> Result<String, CoreError> {
         // Always check configured devices, even when a previous container exists.
@@ -610,6 +632,17 @@ impl<R: CommandRunner> Hub<R> {
             (container.id, container.state.status == "running", meta)
         } else {
             let home = self.prepare_home(entry)?;
+            if config.capabilities.gui
+                && host.x11_socket_dir_exists
+                && let (Some(source), Some(display)) = (&host.xauthority, &host.display)
+            {
+                host.xauthority = Some(prepare_xauthority(
+                    source,
+                    display,
+                    &format!("phub-{}", config.name),
+                    &self.env_dir(entry).join("xauthority"),
+                )?);
+            }
             let args = build_create_args(config, entry, host, &home)?;
             let image = self.capture(&strings(["image", "exists", "--", &config.image]))?;
             if image.exit_code == 1 {
@@ -1183,5 +1216,26 @@ mod tests {
         hub.delete(&verified).unwrap();
         assert!(!workspace.exists());
         hub.runner.finished();
+    }
+
+    #[test]
+    fn holding_a_project_lock_does_not_block_registry_updates() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = hub(dir.path());
+        let options = RegisterOptions::default();
+        let first = hub
+            .create("first", &dir.path().join("first"), &options, |_| {})
+            .unwrap();
+        let _project_lock = hub.lock_project(&first).unwrap();
+        assert!(
+            open_lock(&hub.data.join("registry.lock"))
+                .unwrap()
+                .try_lock()
+                .is_ok()
+        );
+        let second = hub
+            .create("second", &dir.path().join("second"), &options, |_| {})
+            .unwrap();
+        assert!(hub.lock_project(&second).is_ok());
     }
 }

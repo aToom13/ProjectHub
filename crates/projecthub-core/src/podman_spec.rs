@@ -5,7 +5,7 @@ use std::path::Path;
 use crate::{
     config::{IpcMode, NetworkMode, ProjectConfig},
     error::{CoreError, invalid},
-    probe::{HostEnvironment, validate_username},
+    probe::{HostEnvironment, validate_username, wayland_socket},
     registry::ProjectEntry,
 };
 
@@ -100,13 +100,11 @@ pub fn build_create_args(
                 env_arg(&mut args, "XAUTHORITY", &auth_target);
             }
         }
-        if let (Some(display), Some(directory)) = (&host.wayland_display, &host.xdg_runtime_dir) {
-            bind(
-                &mut args,
-                &directory.join(display),
-                &format!("{runtime}/{display}"),
-                false,
-            )?;
+        if let Some(display) = &host.wayland_display
+            && let Some((source, display)) =
+                wayland_socket(display, host.xdg_runtime_dir.as_deref())
+        {
+            bind(&mut args, &source, &format!("{runtime}/{display}"), false)?;
             env_arg(&mut args, "WAYLAND_DISPLAY", display);
             env_arg(&mut args, "XDG_RUNTIME_DIR", &runtime);
         }
