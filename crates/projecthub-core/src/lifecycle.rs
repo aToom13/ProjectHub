@@ -1,0 +1,1037 @@
+//! Registration, startup, command execution and cleanup.
+
+use std::{
+    env, fs, io,
+    os::unix::fs::MetadataExt,
+    path::{Path, PathBuf},
+};
+
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+
+use crate::{
+    config::{CONFIG_FILE, ProjectConfig, validate_name},
+    error::{CoreError, invalid, io_error},
+    podman_spec::{SHELL, build_create_args, exec_args, mount_path, strings, with_ros},
+    probe::HostEnvironment,
+    registry::{
+        ProjectEntry, Registry, data_directory, find_workspace, lock_registry, private_dir,
+        read_json, write_json,
+    },
+    runner::{CommandOutput, CommandRunner, SystemRunner},
+    templates::{PYTHON_SETUP, configure},
+};
+
+#[derive(Debug, Deserialize, Serialize)]
+struct Meta {
+    digest: String,
+    setup_completed: bool,
+    #[serde(default)]
+    setup_next: usize,
+}
+
+/// Summary of one project for CLI tables and JSON.
+#[derive(Debug, Serialize)]
+pub struct ProjectSummary {
+    /// Registered project name.
+    pub name: String,
+    /// Registered template.
+    pub template: Option<String>,
+    /// Desired image if the workspace configuration is available.
+    pub image: Option<String>,
+    /// Podman state or `not-created`.
+    pub state: String,
+    /// Allocated space for the isolated home if readable.
+    pub home_bytes: Option<u64>,
+}
+
+/// Detailed status for one project.
+#[derive(Debug)]
+pub struct ProjectStatus {
+    /// Podman state or `not-created`.
+    pub state: String,
+    /// Configured OCI image.
+    pub image: String,
+    /// Podman container ID, if created.
+    pub container_id: Option<String>,
+    /// GPU connections currently configured in Podman.
+    pub gpu: Vec<String>,
+    /// GUI connections currently configured in Podman.
+    pub gui: Vec<String>,
+    /// Audio connections currently configured in Podman.
+    pub audio: Vec<String>,
+    /// Additional devices currently configured in Podman.
+    pub devices: Vec<String>,
+    /// Whether the YAML differs from the applied configuration.
+    pub drift: bool,
+}
+
+/// Options shared by project creation and registration.
+#[derive(Debug, Default)]
+pub struct RegisterOptions<'a> {
+    /// Optional built-in template.
+    pub template: Option<&'a str>,
+    /// Optional image override.
+    pub image: Option<&'a str>,
+    /// Whether to create and start the container immediately.
+    pub start: bool,
+}
+
+/// ProjectHub engine with injectable command execution.
+pub struct Hub<R = SystemRunner> {
+    runner: R,
+    home: PathBuf,
+    data: PathBuf,
+}
+
+impl Hub<SystemRunner> {
+    /// Open the registry using the current user's standard data directory.
+    pub fn open() -> Result<Self, CoreError> {
+        if rustix::process::geteuid().is_root() {
+            return Err(invalid(
+                "ProjectHub requires rootless Podman; run phub as a regular user",
+            ));
+        }
+        let home = env::var_os("HOME")
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+            .ok_or_else(|| invalid("HOME must point to an absolute directory"))?;
+        let data = data_directory(&home);
+        Self::with_runner(SystemRunner, &home, &data)
+    }
+}
+
+impl<R: CommandRunner> Hub<R> {
+    /// Open state at an explicit path and use the supplied command runner.
+    pub fn with_runner(runner: R, home: &Path, data: &Path) -> Result<Self, CoreError> {
+        let home = canonical(home)?;
+        let parent = data
+            .parent()
+            .filter(|path| !path.as_os_str().is_empty())
+            .ok_or_else(|| invalid("ProjectHub state requires a parent directory"))?;
+        fs::create_dir_all(parent).map_err(|err| io_error("Create directory", parent, err))?;
+        private_dir(data)?;
+        let data = canonical(data)?;
+        mount_path(&data)?;
+        Ok(Self { runner, home, data })
+    }
+
+    /// Create a fresh workspace and register it, optionally starting it.
+    pub fn create(
+        &self,
+        name: &str,
+        path: &Path,
+        options: &RegisterOptions<'_>,
+        notify: impl Fn(&str),
+    ) -> Result<ProjectEntry, CoreError> {
+        let config = configure(name, options.template, options.image)?;
+        let _lock = lock_registry(&self.data)?;
+        let registry = Registry::load(&self.data)?;
+        let leaf = path
+            .file_name()
+            .ok_or_else(|| invalid("Specify a new project directory"))?;
+        let parent = path
+            .parent()
+            .filter(|dir| !dir.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let workspace = canonical(parent)?.join(leaf);
+        self.check_registration(&registry, name, &workspace)?;
+        fs::create_dir(&workspace).map_err(|err| io_error("Create workspace", &workspace, err))?;
+        if let Err(err) = config.write_new(&workspace) {
+            // A concurrent writer may have populated the directory; never remove its files.
+            let _ = fs::remove_dir(&workspace);
+            return Err(err);
+        }
+        self.register(registry, workspace, &config, options.start, notify)
+    }
+
+    /// Register an existing workspace, creating a configuration if needed.
+    pub fn init(
+        &self,
+        workspace: &Path,
+        name: Option<&str>,
+        options: &RegisterOptions<'_>,
+        notify: impl Fn(&str),
+    ) -> Result<ProjectEntry, CoreError> {
+        let _lock = lock_registry(&self.data)?;
+        let registry = Registry::load(&self.data)?;
+        let workspace = canonical(workspace)?;
+        self.check_workspace_path(&workspace)?;
+        let config_path = workspace.join(CONFIG_FILE);
+        let config = if exists(&config_path)? {
+            if options.image.is_some() || options.template.is_some() {
+                return Err(invalid(
+                    "Edit the existing projecthub.yaml to change its template or image",
+                ));
+            }
+            let config = ProjectConfig::load(&workspace)?;
+            if name.is_some_and(|name| name != config.name) {
+                return Err(invalid(
+                    "The requested name differs from the name in projecthub.yaml",
+                ));
+            }
+            self.check_registration(&registry, &config.name, &workspace)?;
+            config
+        } else {
+            let name = name
+                .or_else(|| workspace.file_name().and_then(|name| name.to_str()))
+                .ok_or_else(|| invalid("Pass --name to register this workspace"))?;
+            let config = configure(name, options.template, options.image)?;
+            self.check_registration(&registry, name, &workspace)?;
+            config.write_new(&workspace)?;
+            config
+        };
+        self.register(registry, workspace, &config, options.start, notify)
+    }
+
+    fn register(
+        &self,
+        mut registry: Registry,
+        workspace: PathBuf,
+        config: &ProjectConfig,
+        start: bool,
+        notify: impl Fn(&str),
+    ) -> Result<ProjectEntry, CoreError> {
+        let entry = ProjectEntry::new(config, workspace, &registry.projects)?;
+        self.prepare_home(&entry)?;
+        registry.projects.push(entry);
+        registry.save(&self.data)?;
+        let entry = registry
+            .projects
+            .pop()
+            .ok_or_else(|| invalid("Registration entry is missing"))?;
+        if start {
+            self.ensure_started(&entry, config, &self.host()?, notify)?;
+        }
+        Ok(entry)
+    }
+
+    /// Check if a positional name is registered.
+    pub fn has_project(&self, name: &str) -> Result<bool, CoreError> {
+        Ok(Registry::load(&self.data)?
+            .projects
+            .iter()
+            .any(|entry| entry.name == name))
+    }
+
+    /// Resolve a project by name or by searching upward for its configuration.
+    pub fn resolve(&self, name: Option<&str>, cwd: &Path) -> Result<ProjectEntry, CoreError> {
+        let registry = Registry::load(&self.data)?;
+        if let Some(name) = name {
+            validate_name(name)?;
+            return registry
+                .projects
+                .into_iter()
+                .find(|entry| entry.name == name)
+                .ok_or_else(|| {
+                    CoreError::ProjectNotFound(format!(
+                        "Project {name:?} is not registered; see phub list"
+                    ))
+                });
+        }
+        let cwd = canonical(cwd)?;
+        let workspace = find_workspace(&cwd)?.ok_or_else(|| {
+            CoreError::ProjectNotFound(
+                "No projecthub.yaml found here; specify a project name or run phub init".into(),
+            )
+        })?;
+        registry
+            .projects
+            .into_iter()
+            .find(|entry| entry.workspace_path == workspace)
+            .ok_or_else(|| {
+                CoreError::ProjectNotFound(format!(
+                    "{} is not registered; run phub init in that directory",
+                    workspace.display()
+                ))
+            })
+    }
+
+    /// Run an interactive Bash or POSIX shell.
+    pub fn shell(
+        &self,
+        entry: &ProjectEntry,
+        root: bool,
+        notify: impl Fn(&str),
+    ) -> Result<i32, CoreError> {
+        self.execute(
+            entry,
+            root,
+            true,
+            &strings(["/bin/sh", "-c", SHELL]),
+            notify,
+        )
+    }
+
+    /// Run a command with streams forwarded from the calling terminal or pipeline.
+    pub fn execute(
+        &self,
+        entry: &ProjectEntry,
+        root: bool,
+        tty: bool,
+        command: &[String],
+        notify: impl Fn(&str),
+    ) -> Result<i32, CoreError> {
+        if command.is_empty() || command[0].is_empty() {
+            return Err(invalid("Specify a command to run"));
+        }
+        let host = self.host()?;
+        let id = {
+            let _lock = lock_registry(&self.data)?;
+            self.check_registered(entry)?;
+            let config = self.load_config(entry)?;
+            self.ensure_started(entry, &config, &host, notify)?
+        };
+        let mut args = exec_args(&id, &identity(&host, root), Some(tty), &host);
+        with_ros(&mut args);
+        // Pass arguments through unchanged. A command beginning with '-' must not be
+        // interpreted as a shell exec option.
+        if command[0].starts_with('-') {
+            return Err(invalid("The command name cannot begin with '-'"));
+        }
+        args.extend_from_slice(command);
+        self.runner.run_streaming("podman", &args)
+    }
+
+    /// Return the current registry, Podman states and isolated home usage.
+    pub fn list(&self) -> Result<Vec<ProjectSummary>, CoreError> {
+        let registry = Registry::load(&self.data)?;
+        if registry.projects.is_empty() {
+            return Ok(Vec::new());
+        }
+        let output = self.capture(&strings([
+            "ps",
+            "--all",
+            "--filter",
+            "label=managed-by=projecthub",
+            "--format=json",
+        ]))?;
+        let containers: Vec<ListContainer> = parse_output(
+            output.checked("List Podman containers")?.stdout.trim(),
+            "podman ps",
+        )?;
+        registry
+            .projects
+            .into_iter()
+            .map(|entry| {
+                let config = self.load_config(&entry).ok();
+                let state = containers
+                    .iter()
+                    .find(|container| {
+                        container.names.contains(&entry.container_name)
+                            && container.labels.get("projecthub.id") == Some(&entry.id)
+                    })
+                    .map_or("not-created", |container| &container.state)
+                    .to_owned();
+                let home_bytes = self.home_usage(&self.env_dir(&entry).join("home"));
+                Ok(ProjectSummary {
+                    name: entry.name,
+                    template: entry.template,
+                    image: config.map(|config| config.image),
+                    state,
+                    home_bytes,
+                })
+            })
+            .collect()
+    }
+
+    /// Inspect the applied runtime state and compare it to the YAML.
+    pub fn status(&self, entry: &ProjectEntry) -> Result<ProjectStatus, CoreError> {
+        let _lock = lock_registry(&self.data)?;
+        self.check_registered(entry)?;
+        let config = self.load_config(entry)?;
+        let container = self.inspect(entry)?;
+        let meta = self.meta(entry)?;
+        let mut status = ProjectStatus {
+            state: "not-created".into(),
+            image: config.image.clone(),
+            container_id: None,
+            gpu: Vec::new(),
+            gui: Vec::new(),
+            audio: Vec::new(),
+            devices: Vec::new(),
+            drift: false,
+        };
+        if let Some(container) = container {
+            status.drift = is_drifted(meta.as_ref(), &config)?;
+            status.state = container.state.status;
+            status.container_id = Some(container.id);
+            for mount in container.mounts {
+                let path = Path::new(&mount.destination);
+                if path == Path::new("/tmp/.X11-unix")
+                    || mount.destination.ends_with("/xauthority")
+                    || path.starts_with("/run/user")
+                        && path
+                            .file_name()
+                            .is_some_and(|name| name.as_encoded_bytes().starts_with(b"wayland"))
+                {
+                    status.gui.push(mount.destination);
+                } else if path.starts_with("/run/user")
+                    && (mount.destination.ends_with("/pipewire-0")
+                        || mount.destination.ends_with("/pulse/native"))
+                {
+                    status.audio.push(mount.destination);
+                }
+            }
+            let mut args = container.config.create_command.iter();
+            while let Some(arg) = args.next() {
+                if arg == "--entrypoint" {
+                    break;
+                }
+                if arg == "--device"
+                    && let Some(device) = args.next()
+                {
+                    if matches!(device.as_str(), "/dev/dri" | "nvidia.com/gpu=all") {
+                        status.gpu.push(device.clone());
+                    } else {
+                        status.devices.push(device.clone());
+                    }
+                }
+            }
+        }
+        Ok(status)
+    }
+
+    /// Stop a running container while preserving its writable layer and isolated home.
+    pub fn stop(&self, entry: &ProjectEntry) -> Result<(), CoreError> {
+        let _lock = lock_registry(&self.data)?;
+        self.check_registered(entry)?;
+        if let Some(container) = self.inspect(entry)?
+            && matches!(
+                container.state.status.as_str(),
+                "running" | "paused" | "stopping"
+            )
+        {
+            self.capture(&strings(["stop", &container.id]))?
+                .checked("Stop container")?;
+        }
+        Ok(())
+    }
+
+    /// Remove runtime state while preserving the workspace.
+    pub fn clean(&self, entry: &ProjectEntry) -> Result<(), CoreError> {
+        let _lock = lock_registry(&self.data)?;
+        self.check_registered(entry)?;
+        self.remove_environment(entry)
+    }
+
+    /// Remove the environment, workspace and registry entry.
+    pub fn delete(&self, entry: &ProjectEntry) -> Result<(), CoreError> {
+        let _lock = lock_registry(&self.data)?;
+        let mut registry = self.check_registered(entry)?;
+        self.check_workspace_path(&entry.workspace_path)?;
+        let workspace_exists = exists(&entry.workspace_path)?;
+        if workspace_exists {
+            entry.verify_workspace()?;
+        }
+        self.remove_environment(entry)?;
+        if workspace_exists {
+            entry.verify_workspace()?;
+            self.remove_tree(&entry.workspace_path)?;
+        }
+        registry
+            .projects
+            .retain(|registered| registered.id != entry.id);
+        registry.save(&self.data)
+    }
+
+    /// Detect the current host session.
+    pub fn host(&self) -> Result<HostEnvironment, CoreError> {
+        HostEnvironment::detect(&self.runner)
+    }
+
+    fn check_workspace_path(&self, path: &Path) -> Result<(), CoreError> {
+        mount_path(path)?;
+        if self.home.starts_with(path)
+            || self.data.starts_with(path)
+            || path.starts_with(&self.data)
+            || path.parent().is_some_and(|parent| {
+                matches!(parent.to_str(), Some("/" | "/home" | "/root" | "/var/home"))
+            })
+        {
+            return Err(invalid(format!(
+                "Refusing to use protected workspace path {}",
+                path.display()
+            )));
+        }
+        Ok(())
+    }
+
+    fn check_registration(
+        &self,
+        registry: &Registry,
+        name: &str,
+        workspace: &Path,
+    ) -> Result<(), CoreError> {
+        self.check_workspace_path(workspace)?;
+        if registry.projects.iter().any(|entry| entry.name == name) {
+            return Err(invalid(format!("Project {name:?} is already registered")));
+        }
+        if let Some(entry) = registry.projects.iter().find(|entry| {
+            workspace.starts_with(&entry.workspace_path)
+                || entry.workspace_path.starts_with(workspace)
+        }) {
+            return Err(invalid(format!(
+                "Workspace overlaps registered project {} at {}",
+                entry.name,
+                entry.workspace_path.display()
+            )));
+        }
+        Ok(())
+    }
+
+    fn check_registered(&self, entry: &ProjectEntry) -> Result<Registry, CoreError> {
+        let registry = Registry::load(&self.data)?;
+        if registry.projects.iter().any(|project| {
+            project.id == entry.id
+                && project.workspace_path == entry.workspace_path
+                && project.container_name == entry.container_name
+        }) {
+            return Ok(registry);
+        }
+        Err(CoreError::ProjectNotFound(format!(
+            "Project {:?} changed or was removed; resolve it again",
+            entry.name
+        )))
+    }
+
+    fn load_config(&self, entry: &ProjectEntry) -> Result<ProjectConfig, CoreError> {
+        self.check_workspace_path(&entry.workspace_path)?;
+        entry.verify_workspace()?;
+        let config = ProjectConfig::load(&entry.workspace_path)?;
+        if entry.name != config.name {
+            return Err(invalid(format!(
+                "projecthub.yaml name differs from registered name {:?}; restore the registered name",
+                entry.name
+            )));
+        }
+        Ok(config)
+    }
+
+    fn env_dir(&self, entry: &ProjectEntry) -> PathBuf {
+        self.data.join("envs").join(&entry.id)
+    }
+
+    fn prepare_home(&self, entry: &ProjectEntry) -> Result<PathBuf, CoreError> {
+        let dir = self.env_dir(entry);
+        private_dir(&self.data.join("envs"))?;
+        private_dir(&dir)?;
+        let home = dir.join("home");
+        private_dir(&home)?;
+        Ok(home)
+    }
+
+    fn meta(&self, entry: &ProjectEntry) -> Result<Option<Meta>, CoreError> {
+        let dir = self.env_dir(entry);
+        if !exists(&dir)? {
+            return Ok(None);
+        }
+        private_dir(&self.data.join("envs"))?;
+        private_dir(&dir)?;
+        read_json(&dir.join("meta.json"))
+    }
+
+    fn ensure_started(
+        &self,
+        entry: &ProjectEntry,
+        config: &ProjectConfig,
+        host: &HostEnvironment,
+        notify: impl Fn(&str),
+    ) -> Result<String, CoreError> {
+        // Always check configured devices, even when a previous container exists.
+        for device in &config.devices {
+            if !exists(device)? {
+                return Err(CoreError::MissingDevice(device.clone()));
+            }
+        }
+        let path = self.env_dir(entry).join("meta.json");
+        let (id, running, mut meta) = if let Some(container) = self.inspect(entry)? {
+            let meta = self
+                .meta(entry)?
+                .ok_or_else(|| invalid("Missing container state; run phub clean and retry"))?;
+            if is_drifted(Some(&meta), config)? {
+                const DRIFT: &str = "projecthub.yaml changed. Run phub clean to apply it; installed packages and the isolated home will be reset.";
+                if !meta.setup_completed {
+                    return Err(invalid(format!("Setup is incomplete. {DRIFT}")));
+                }
+                notify(DRIFT);
+            }
+            (container.id, container.state.status == "running", meta)
+        } else {
+            let home = self.prepare_home(entry)?;
+            let args = build_create_args(config, entry, host, &home)?;
+            let image = self.capture(&strings(["image", "exists", "--", &config.image]))?;
+            if image.exit_code == 1 {
+                notify(&format!("Pulling image {}", config.image));
+                self.capture(&strings(["pull", "--", &config.image]))?
+                    .checked("Pull image")?;
+            } else {
+                image.checked("Check local image")?;
+            }
+            let meta = Meta {
+                digest: config.digest()?,
+                setup_completed: false,
+                setup_next: 0,
+            };
+            write_json(&path, &meta)?;
+            let output = self.capture(&args)?.checked("Create container")?;
+            let id = output.stdout.trim().to_owned();
+            if id.is_empty() {
+                return Err(invalid("Podman did not return a container ID"));
+            }
+            (id, false, meta)
+        };
+
+        if !running {
+            self.capture(&strings(["start", &id]))?
+                .checked("Start container")?;
+        }
+        // Bootstrap's marker also detects a replaced or manually reset container layer.
+        let mut bootstrap = exec_args(&id, "0:0", None, host);
+        bootstrap.extend(strings([
+            "/bin/sh",
+            "-c",
+            include_str!("bootstrap.sh"),
+            "phub-bootstrap",
+            &host.uid.to_string(),
+            &host.gid.to_string(),
+            &host.username,
+        ]));
+        self.capture(&bootstrap)?
+            .checked("Bootstrap container user")?;
+        if !meta.setup_completed {
+            for (index, command) in config.setup.iter().enumerate().skip(meta.setup_next) {
+                // The bundled Python template installs distribution packages.
+                let root = config.template.as_deref() == Some("python") && command == PYTHON_SETUP;
+                let mut setup = exec_args(&id, &identity(host, root), None, host);
+                with_ros(&mut setup);
+                setup.extend(strings(["/bin/sh", "-c", command]));
+                notify(&format!(
+                    "Running setup step {}/{}",
+                    index + 1,
+                    config.setup.len()
+                ));
+                self.capture(&setup)?.checked("Run setup step")?;
+                meta.setup_next = index + 1;
+                write_json(&path, &meta)?;
+            }
+            meta.setup_completed = true;
+            write_json(&path, &meta)?;
+        }
+        Ok(id)
+    }
+
+    fn inspect(&self, entry: &ProjectEntry) -> Result<Option<Container>, CoreError> {
+        let exists = self.capture(&strings(["container", "exists", &entry.container_name]))?;
+        if exists.exit_code == 1 {
+            return Ok(None);
+        }
+        exists.checked("Check container existence")?;
+        let output = self
+            .capture(&strings([
+                "container",
+                "inspect",
+                "--format",
+                "{{json .}}",
+                &entry.container_name,
+            ]))?
+            .checked("Inspect container")?;
+        let container: Container = parse_output(output.stdout.trim(), "podman container inspect")?;
+        let labels = &container.config.labels;
+        if labels.get("managed-by").map(String::as_str) != Some("projecthub")
+            || labels.get("projecthub.id") != Some(&entry.id)
+        {
+            return Err(invalid(format!(
+                "Container {} is not owned by this project",
+                entry.container_name
+            )));
+        }
+        Ok(Some(container))
+    }
+
+    fn remove_environment(&self, entry: &ProjectEntry) -> Result<(), CoreError> {
+        match self.inspect(entry) {
+            Ok(Some(container)) => {
+                self.capture(&strings(["rm", "-f", "--ignore", &container.id]))?
+                    .checked("Remove container")?;
+            }
+            Ok(None) => {}
+            Err(CoreError::Execute { source, .. }) if source.kind() == io::ErrorKind::NotFound => {
+                if self.meta(entry)?.is_some() {
+                    return Err(invalid(
+                        "Podman is required to remove the project's previously created container",
+                    ));
+                }
+            }
+            Err(err) => return Err(err),
+        }
+        let dir = self.env_dir(entry);
+        if !exists(&dir)? {
+            return Ok(());
+        }
+        private_dir(&self.data.join("envs"))?;
+        private_dir(&dir)?;
+        let removed = self
+            .capture(&strings(["unshare", "rm", "-rf", "--", mount_path(&dir)?]))
+            .and_then(|out| out.checked("Remove isolated home in Podman's user namespace"));
+        if removed.is_err() || exists(&dir)? {
+            self.remove_tree(&dir)
+                .map_err(|err| removed.err().unwrap_or(err))?;
+        }
+        Ok(())
+    }
+
+    fn remove_tree(&self, path: &Path) -> Result<(), CoreError> {
+        match fs::remove_dir_all(path) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == io::ErrorKind::NotFound && !path.exists() => Ok(()),
+            Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+                self.capture(&strings(["unshare", "rm", "-rf", "--", mount_path(path)?]))?
+                    .checked("Remove files in Podman's user namespace")?;
+                Ok(())
+            }
+            Err(err) => Err(io_error("Remove directory", path, err)),
+        }
+    }
+
+    fn home_usage(&self, path: &Path) -> Option<u64> {
+        match fs::symlink_metadata(path) {
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Some(0),
+            Ok(metadata) if metadata.is_dir() => {
+                allocated_bytes(path, &metadata, &mut std::collections::HashSet::new())
+                    .ok()
+                    .or_else(|| {
+                        let out = self
+                            .capture(&strings([
+                                "unshare",
+                                "du",
+                                "-s",
+                                "-B1",
+                                "--",
+                                mount_path(path).ok()?,
+                            ]))
+                            .ok()?;
+                        (out.exit_code == 0)
+                            .then(|| out.stdout.split_whitespace().next()?.parse().ok())
+                            .flatten()
+                    })
+            }
+            _ => None,
+        }
+    }
+
+    fn capture(&self, args: &[String]) -> Result<CommandOutput, CoreError> {
+        self.runner.run_capture("podman", args)
+    }
+}
+
+fn allocated_bytes(
+    path: &Path,
+    metadata: &fs::Metadata,
+    seen: &mut std::collections::HashSet<(u64, u64)>,
+) -> io::Result<u64> {
+    if metadata.nlink() > 1 && !seen.insert((metadata.dev(), metadata.ino())) {
+        return Ok(0);
+    }
+    let mut total = metadata.blocks().saturating_mul(512);
+    if metadata.is_dir() {
+        for item in fs::read_dir(path)? {
+            let child = item?.path();
+            total = total.saturating_add(allocated_bytes(
+                &child,
+                &fs::symlink_metadata(&child)?,
+                seen,
+            )?);
+        }
+    }
+    Ok(total)
+}
+
+fn is_drifted(meta: Option<&Meta>, config: &ProjectConfig) -> Result<bool, CoreError> {
+    let digest = config.digest()?;
+    Ok(meta.is_none_or(|meta| meta.digest != digest))
+}
+
+fn exists(path: &Path) -> Result<bool, CoreError> {
+    path.try_exists()
+        .map_err(|err| io_error("Check", path, err))
+}
+
+fn canonical(path: &Path) -> Result<PathBuf, CoreError> {
+    fs::canonicalize(path).map_err(|err| io_error("Resolve", path, err))
+}
+
+fn identity(host: &HostEnvironment, root: bool) -> String {
+    if root {
+        "0:0".into()
+    } else {
+        format!("{}:{}", host.uid, host.gid)
+    }
+}
+
+fn parse_output<T: DeserializeOwned>(output: &str, program: &str) -> Result<T, CoreError> {
+    serde_json::from_str(output).map_err(|source| CoreError::Json {
+        path: program.into(),
+        source,
+    })
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct ListContainer {
+    names: Vec<String>,
+    state: String,
+    #[serde(default)]
+    labels: std::collections::BTreeMap<String, String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct Container {
+    id: String,
+    state: ContainerState,
+    config: ContainerConfig,
+    #[serde(default)]
+    mounts: Vec<Mount>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct ContainerState {
+    status: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct ContainerConfig {
+    labels: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    create_command: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct Mount {
+    destination: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{collections::VecDeque, sync::Mutex};
+
+    use super::*;
+
+    #[derive(Default)]
+    struct MockRunner(Mutex<VecDeque<Call>>);
+
+    struct Call {
+        prefix: &'static [&'static str],
+        exit: i32,
+        stdout: String,
+    }
+
+    impl MockRunner {
+        fn queue(&self, prefix: &'static [&'static str], exit: i32, stdout: impl Into<String>) {
+            self.0.lock().unwrap().push_back(Call {
+                prefix,
+                exit,
+                stdout: stdout.into(),
+            });
+        }
+
+        fn finished(&self) {
+            let calls = self.0.lock().unwrap();
+            assert!(
+                calls.is_empty(),
+                "Pending mock command: {:?}",
+                calls.front().map(|call| call.prefix)
+            );
+        }
+    }
+
+    impl CommandRunner for MockRunner {
+        fn run_capture(&self, program: &str, args: &[String]) -> Result<CommandOutput, CoreError> {
+            let call = self
+                .0
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or_else(|| panic!("Unexpected command {program} {:?}", args.first()));
+            assert!(
+                std::iter::once(program)
+                    .chain(args.iter().map(String::as_str))
+                    .zip(call.prefix)
+                    .all(|(actual, expected)| actual == *expected)
+                    && args.len() + 1 >= call.prefix.len(),
+                "Expected {:?}, received {program} {:?}",
+                call.prefix,
+                args.first()
+            );
+            Ok(CommandOutput {
+                exit_code: call.exit,
+                stdout: call.stdout,
+                stderr: String::new(),
+            })
+        }
+
+        fn run_streaming(&self, program: &str, args: &[String]) -> Result<i32, CoreError> {
+            Ok(self.run_capture(program, args)?.exit_code)
+        }
+    }
+
+    fn hub(root: &Path) -> Hub<MockRunner> {
+        Hub::with_runner(MockRunner::default(), root, &root.join("data")).unwrap()
+    }
+
+    fn active(runner: &MockRunner, entry: &ProjectEntry) {
+        runner.queue(&["podman", "container", "exists"], 0, "");
+        runner.queue(&["podman", "container", "inspect"], 0, format!(
+            r#"{{"Id":"container-id","State":{{"Status":"running"}},"Config":{{"Labels":{{"managed-by":"projecthub","projecthub.id":"{}"}}}}}}"#, entry.id
+        ));
+    }
+
+    #[test]
+    fn create_bootstraps_and_runs_setup_in_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = hub(dir.path());
+        hub.runner.queue(&["id", "-un"], 0, "dev\n");
+        hub.runner.queue(&["podman", "container", "exists"], 1, "");
+        hub.runner.queue(&["podman", "image", "exists"], 0, "");
+        hub.runner.queue(&["podman", "create"], 0, "container-id\n");
+        hub.runner
+            .queue(&["podman", "start", "container-id"], 0, "");
+        hub.runner.queue(
+            &[
+                "podman",
+                "exec",
+                "--user",
+                "0:0",
+                "container-id",
+                "/bin/sh",
+                "-c",
+                include_str!("bootstrap.sh"),
+            ],
+            0,
+            "",
+        );
+        hub.runner.queue(
+            &[
+                "podman",
+                "exec",
+                "--user",
+                "0:0",
+                "container-id",
+                "/bin/sh",
+                "-c",
+            ],
+            0,
+            "",
+        );
+        let entry = hub
+            .create(
+                "sample",
+                &dir.path().join("workspace"),
+                &RegisterOptions {
+                    template: Some("python"),
+                    image: None,
+                    start: true,
+                },
+                |_| {},
+            )
+            .unwrap();
+        let meta = hub.meta(&entry).unwrap().unwrap();
+        assert!(meta.setup_completed);
+        assert_eq!(meta.setup_next, 1);
+        hub.runner.finished();
+    }
+
+    #[test]
+    fn setup_resumes_at_failed_step_and_missing_device_blocks_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = hub(dir.path());
+        let workspace = dir.path().join("workspace");
+        fs::create_dir(&workspace).unwrap();
+        fs::write(
+            workspace.join(CONFIG_FILE),
+            "version: 1\nname: sample\nimage: ubuntu\nsetup: [one, two]\n",
+        )
+        .unwrap();
+        let entry = hub
+            .init(&workspace, None, &RegisterOptions::default(), |_| {})
+            .unwrap();
+        let exec = &["podman", "exec"];
+        hub.runner.queue(&["id"], 0, "dev");
+        hub.runner.queue(&["podman", "container", "exists"], 1, "");
+        hub.runner.queue(&["podman", "image", "exists"], 0, "");
+        hub.runner.queue(&["podman", "create"], 0, "container-id");
+        hub.runner.queue(&["podman", "start"], 0, "");
+        for code in [0, 0, 23] {
+            hub.runner.queue(exec, code, "");
+        }
+        let command = strings(["true"]);
+        assert!(hub.execute(&entry, false, false, &command, |_| {}).is_err());
+        assert_eq!(hub.meta(&entry).unwrap().unwrap().setup_next, 1);
+        hub.runner.queue(&["id"], 0, "dev");
+        active(&hub.runner, &entry);
+        for code in [0, 0, 37] {
+            hub.runner.queue(exec, code, "");
+        }
+        assert_eq!(
+            hub.execute(&entry, false, false, &command, |_| {}).unwrap(),
+            37
+        );
+        assert!(hub.meta(&entry).unwrap().unwrap().setup_completed);
+
+        fs::write(
+            workspace.join(CONFIG_FILE),
+            "version: 1\nname: sample\nimage: ubuntu\ndevices: [/dev/ttyUSB_YOK]\n",
+        )
+        .unwrap();
+        hub.runner.queue(&["id"], 0, "dev");
+        assert!(matches!(
+            hub.execute(&entry, false, false, &command, |_| {}),
+            Err(CoreError::MissingDevice(_))
+        ));
+        hub.runner.finished();
+    }
+
+    #[test]
+    fn clean_keeps_sources_and_delete_removes_the_workspace_and_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = hub(dir.path());
+        let workspace = dir.path().join("workspace");
+        let entry = hub
+            .create("sample", &workspace, &RegisterOptions::default(), |_| {})
+            .unwrap();
+        let source = workspace.join("main.py");
+        fs::write(&source, "print(42)").unwrap();
+        active(&hub.runner, &entry);
+        hub.runner
+            .queue(&["podman", "rm", "-f", "--ignore", "container-id"], 0, "");
+        hub.runner
+            .queue(&["podman", "unshare", "rm", "-rf", "--"], 0, "");
+        hub.clean(&entry).unwrap();
+        assert_eq!(fs::read_to_string(source).unwrap(), "print(42)");
+        assert!(workspace.join(CONFIG_FILE).is_file());
+        assert!(!hub.env_dir(&entry).exists());
+        hub.runner.queue(&["podman", "container", "exists"], 1, "");
+        hub.delete(&entry).unwrap();
+        assert!(!workspace.exists());
+        assert!(!hub.has_project("sample").unwrap());
+        hub.runner.finished();
+    }
+
+    #[test]
+    fn refuses_to_delete_a_replacement_workspace() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = hub(dir.path());
+        let workspace = dir.path().join("workspace");
+        let entry = hub
+            .create("sample", &workspace, &RegisterOptions::default(), |_| {})
+            .unwrap();
+        fs::rename(&workspace, dir.path().join("original")).unwrap();
+        fs::create_dir(&workspace).unwrap();
+        assert!(hub.delete(&entry).is_err());
+        assert!(workspace.is_dir() && hub.has_project("sample").unwrap());
+        hub.runner.finished();
+    }
+}

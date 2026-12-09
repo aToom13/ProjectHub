@@ -73,5 +73,23 @@ ProjectHub/
             └── main.rs
 ```
 
-> [!NOTE]
-> Bu aşamada repo henüz tasarım ve şartname aşamasındadır; `crates/` dizini Faz 1 uygulamasına geçildiğinde oluşturulacaktır.
+## 5. Çalıştırma
+
+Linux, rootless Podman ve Rust 1.100 gerekir.
+
+```sh
+cargo install --path crates/phub-cli --locked
+phub doctor
+phub create drone-sim --template ros2-jazzy
+phub shell drone-sim
+phub run drone-sim -- ros2 pkg list
+phub list
+```
+
+Mevcut bir proje dizinini kaydetmek için o dizinde `phub init` çalıştırın.
+`phub clean` konteyneri ve izole ev dizinini siler, proje dosyalarını korur.
+`phub delete` proje klasörünü de kaldırır. Podman imaj önbelleği
+projeler arasında paylaşılır.
+
+Varsayılan kayıt dizini `~/.local/share/projecthub` yoludur. Ayrı bir
+kayıt dizini için `PROJECTHUB_DATA_DIR` değişkenine mutlak bir yol verin.

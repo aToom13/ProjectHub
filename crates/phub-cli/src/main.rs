@@ -1,0 +1,496 @@
+//! Command-line interface for ProjectHub.
+#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
+
+use std::{
+    env,
+    ffi::OsString,
+    io::{self, IsTerminal, Write},
+    path::{Path, PathBuf},
+    process::ExitCode,
+};
+
+use anyhow::{Context, Result, bail};
+use clap::{Args, Parser, Subcommand};
+use projecthub_core::{
+    lifecycle::{Hub, ProjectSummary, RegisterOptions},
+    probe::doctor,
+    runner::SystemRunner,
+    templates::TEMPLATES,
+};
+
+#[derive(Parser)]
+#[command(
+    version,
+    about = "Manage isolated Linux project environments with rootless Podman"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Create and register a new project directory
+    Create {
+        /// Unique project name
+        name: String,
+        /// New workspace directory (defaults to ./NAME)
+        #[arg(long)]
+        path: Option<PathBuf>,
+        #[command(flatten)]
+        source: Source,
+        /// Register the project without starting its container
+        #[arg(long)]
+        no_start: bool,
+    },
+    /// Register the current directory as a project
+    Init {
+        /// Project name (defaults to the directory name or existing configuration)
+        #[arg(long)]
+        name: Option<String>,
+        #[command(flatten)]
+        source: Source,
+        /// Start the container and run setup immediately
+        #[arg(long)]
+        start: bool,
+    },
+    /// Open an interactive shell
+    #[command(visible_alias = "enter")]
+    Shell(TargetUser),
+    /// Run a command and return its exit status
+    #[command(
+        after_help = "Use 'phub run -- COMMAND' in the current project or 'phub run NAME -- COMMAND' to select a project explicitly."
+    )]
+    Run {
+        /// Run as container root
+        #[arg(long)]
+        root: bool,
+        /// Optional project name followed by the command and its arguments
+        #[arg(required = true, trailing_var_arg = true, value_name = "COMMAND", num_args = 1..)]
+        words: Vec<String>,
+    },
+    /// List registered projects
+    #[command(visible_alias = "ls")]
+    List {
+        /// Print JSON instead of a table
+        #[arg(long)]
+        json: bool,
+    },
+    /// Inspect the project's container and host connections
+    #[command(visible_alias = "info")]
+    Status(Target),
+    /// Stop the container while keeping the environment
+    Stop(Target),
+    /// Remove the container and isolated home, keeping the project files
+    Clean(Removal),
+    /// Permanently remove the environment and project files
+    #[command(visible_alias = "rm")]
+    Delete(Removal),
+    /// List built-in project templates
+    Templates,
+    /// Check Podman, permissions, graphics and desktop connections
+    Doctor,
+}
+
+#[derive(Args)]
+struct Target {
+    /// Project name (defaults to the project containing the current directory)
+    name: Option<String>,
+}
+
+#[derive(Args)]
+struct TargetUser {
+    #[command(flatten)]
+    target: Target,
+    /// Run as container root
+    #[arg(long)]
+    root: bool,
+}
+
+#[derive(Args)]
+struct Removal {
+    #[command(flatten)]
+    target: Target,
+    /// Confirm without an interactive prompt
+    #[arg(long)]
+    yes: bool,
+}
+
+#[derive(Args)]
+struct Source {
+    /// Built-in template (defaults to ubuntu when no image is supplied)
+    #[arg(long)]
+    template: Option<String>,
+    /// OCI image reference
+    #[arg(long)]
+    image: Option<String>,
+}
+
+impl Source {
+    fn options(&self, start: bool) -> RegisterOptions<'_> {
+        RegisterOptions {
+            template: self.template.as_deref(),
+            image: self.image.as_deref(),
+            start,
+        }
+    }
+}
+
+fn main() -> ExitCode {
+    match run() {
+        Ok(code) => ExitCode::from(u8::try_from(code).unwrap_or(1)),
+        Err(err) => {
+            // Downstream consumers can close a pipeline early (for example, head).
+            if err
+                .downcast_ref::<io::Error>()
+                .is_some_and(|err| err.kind() == io::ErrorKind::BrokenPipe)
+            {
+                return ExitCode::SUCCESS;
+            }
+            eprintln!("Error: {err:#}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run() -> Result<i32> {
+    let argv: Vec<OsString> = env::args_os().collect();
+    let direct_run = argv
+        .iter()
+        .skip(2)
+        .find(|arg| *arg != "--root")
+        .is_some_and(|arg| arg == "--");
+    let cli = Cli::parse_from(argv);
+    let stdout = io::stdout();
+    let mut out = stdout.lock();
+    if matches!(cli.command, Command::Doctor) {
+        let host = projecthub_core::probe::HostEnvironment::detect(&SystemRunner)?;
+        for check in doctor(&SystemRunner, &host) {
+            let status = if check.ready { "OK" } else { "WARN" };
+            writeln!(out, "{status:4}  {:11}  {}", check.name, check.detail)?;
+        }
+        return Ok(0);
+    }
+    if matches!(cli.command, Command::Templates) {
+        for template in TEMPLATES {
+            writeln!(
+                out,
+                "{:11}  {:43}  {}",
+                template.name, template.image, template.description
+            )?;
+        }
+        return Ok(0);
+    }
+
+    let hub = Hub::open()?;
+    let output = |message: &str| eprintln!("{message}");
+    let resolve = |name: Option<&str>| {
+        let cwd = if name.is_some() {
+            PathBuf::new()
+        } else {
+            cwd()?
+        };
+        Ok::<_, anyhow::Error>(hub.resolve(name, &cwd)?)
+    };
+    match cli.command {
+        Command::Create {
+            name,
+            path,
+            source,
+            no_start,
+        } => {
+            let path = path.as_deref().unwrap_or_else(|| Path::new(&name));
+            let entry = hub.create(&name, path, &source.options(!no_start), output)?;
+            writeln!(
+                out,
+                "Created {} at {}",
+                entry.name,
+                entry.workspace_path.display()
+            )?;
+        }
+        Command::Init {
+            name,
+            source,
+            start,
+        } => {
+            let entry = hub.init(&cwd()?, name.as_deref(), &source.options(start), output)?;
+            writeln!(
+                out,
+                "Registered {} at {}",
+                entry.name,
+                entry.workspace_path.display()
+            )?;
+        }
+        Command::Shell(args) => {
+            if !io::stdin().is_terminal() || !stdout.is_terminal() {
+                bail!("phub shell needs a terminal; use phub run for pipelines");
+            }
+            let entry = resolve(args.target.name.as_deref())?;
+            return Ok(hub.shell(&entry, args.root, output)?);
+        }
+        Command::Run { root, words } => {
+            let (name, root, args) =
+                run_target(direct_run, root, &words, |name| Ok(hub.has_project(name)?))?;
+            let entry = resolve(name)?;
+            return Ok(hub.execute(
+                &entry,
+                root,
+                io::stdin().is_terminal() && stdout.is_terminal(),
+                args,
+                output,
+            )?);
+        }
+        Command::List { json } => {
+            let projects = hub.list()?;
+            if json {
+                serde_json::to_writer_pretty(&mut out, &projects)?;
+                writeln!(out)?;
+            } else {
+                print_list(&mut out, projects)?;
+            }
+        }
+        Command::Status(args) => {
+            let entry = resolve(args.name.as_deref())?;
+            let status = hub.status(&entry)?;
+            writeln!(out, "Project      {}", entry.name)?;
+            writeln!(out, "Workspace    {}", entry.workspace_path.display())?;
+            writeln!(out, "Image        {}", status.image)?;
+            writeln!(out, "Container    {}", entry.container_name)?;
+            writeln!(
+                out,
+                "ID           {}",
+                status.container_id.as_deref().unwrap_or("—")
+            )?;
+            writeln!(out, "State        {}", status.state)?;
+            for (label, values) in [
+                ("GPU", status.gpu),
+                ("GUI", status.gui),
+                ("Audio", status.audio),
+                ("Devices", status.devices),
+            ] {
+                let value = if values.is_empty() {
+                    "—".into()
+                } else {
+                    values.join(", ")
+                };
+                writeln!(out, "{label:11}  {value}")?;
+            }
+            let drift = if status.drift {
+                "projecthub.yaml changed; run phub clean to apply"
+            } else {
+                "No"
+            };
+            writeln!(out, "Drift        {drift}")?;
+        }
+        Command::Stop(args) => {
+            let entry = resolve(args.name.as_deref())?;
+            hub.stop(&entry)?;
+            writeln!(out, "Stopped {}", entry.name)?;
+        }
+        Command::Clean(ref args) | Command::Delete(ref args) => {
+            let delete = matches!(cli.command, Command::Delete(_));
+            let entry = resolve(args.target.name.as_deref())?;
+            if !args.yes && !confirm(&entry.name, &entry.workspace_path, delete)? {
+                eprintln!("Cancelled");
+                return Ok(1);
+            }
+            if delete {
+                hub.delete(&entry)?;
+                writeln!(out, "Deleted {}", entry.name)?;
+            } else {
+                hub.clean(&entry)?;
+                writeln!(
+                    out,
+                    "Cleaned {}. Project files kept at {}",
+                    entry.name,
+                    entry.workspace_path.display()
+                )?;
+            }
+        }
+        Command::Templates | Command::Doctor => {}
+    }
+    Ok(0)
+}
+
+fn cwd() -> Result<PathBuf> {
+    env::current_dir().context("Read current directory")
+}
+
+fn run_target(
+    direct: bool,
+    mut root: bool,
+    words: &[String],
+    registered: impl FnOnce(&str) -> Result<bool>,
+) -> Result<(Option<&str>, bool, &[String])> {
+    if direct || words.len() < 2 {
+        return Ok((None, root, words));
+    }
+    let (head, rest) = words.split_first().context("Specify a command")?;
+    let selector_flags = rest.first().is_some_and(|word| word == "--root");
+    let tail = if selector_flags { &rest[1..] } else { rest };
+    if let Some(args) = tail.strip_prefix(&["--".to_owned()]) {
+        if args.is_empty() {
+            bail!("Specify a command after --");
+        }
+        return Ok((Some(head), root || selector_flags, args));
+    }
+    if registered(head)? {
+        root |= selector_flags;
+        if tail.is_empty() {
+            bail!("Specify a command to run");
+        }
+        return Ok((Some(head), root, tail));
+    }
+    Ok((None, root, words))
+}
+
+fn confirm(name: &str, path: &Path, delete: bool) -> Result<bool> {
+    if !io::stdin().is_terminal() {
+        bail!("Confirmation requires a terminal or --yes");
+    }
+    let stderr = io::stderr();
+    let mut prompt = stderr.lock();
+    if delete {
+        write!(
+            prompt,
+            "Permanently delete {} and its environment? Type {name} to confirm: ",
+            path.display()
+        )?;
+    } else {
+        write!(
+            prompt,
+            "Remove the container and isolated home for {name}? Project files will be kept. [y/N] "
+        )?;
+    }
+    prompt.flush()?;
+    let mut input = String::new();
+    io::stdin().read_line(&mut input)?;
+    Ok(if delete {
+        input.trim_end_matches(['\r', '\n']) == name
+    } else {
+        input.trim().eq_ignore_ascii_case("y") || input.trim().eq_ignore_ascii_case("yes")
+    })
+}
+
+fn print_list(out: &mut impl Write, projects: Vec<ProjectSummary>) -> io::Result<()> {
+    if projects.is_empty() {
+        return writeln!(out, "No registered projects. Run phub create or phub init.");
+    }
+    let name_width = projects
+        .iter()
+        .map(|project| project.name.len())
+        .max()
+        .unwrap_or(0)
+        .max(4);
+    let template_width = projects
+        .iter()
+        .filter_map(|project| project.template.as_ref().map(String::len))
+        .max()
+        .unwrap_or(0)
+        .max(8);
+    let image_width = projects
+        .iter()
+        .filter_map(|project| project.image.as_ref().map(String::len))
+        .max()
+        .unwrap_or(0)
+        .max(5);
+    let state_width = projects
+        .iter()
+        .map(|project| project.state.len())
+        .max()
+        .unwrap_or(0)
+        .max(5);
+    writeln!(
+        out,
+        "{:<name_width$}  {:<template_width$}  {:<image_width$}  {:<state_width$}  HOME",
+        "NAME", "TEMPLATE", "IMAGE", "STATE"
+    )?;
+    for project in projects {
+        let usage = project.home_bytes.map_or_else(|| "—".into(), human_bytes);
+        writeln!(
+            out,
+            "{:<name_width$}  {:<template_width$}  {:<image_width$}  {:<state_width$}  {usage}",
+            project.name,
+            project.template.as_deref().unwrap_or("-"),
+            project.image.as_deref().unwrap_or("-"),
+            project.state
+        )?;
+    }
+    Ok(())
+}
+
+fn human_bytes(bytes: u64) -> String {
+    let (scale, unit) = [
+        (1 << 40, "TiB"),
+        (1 << 30, "GiB"),
+        (1 << 20, "MiB"),
+        (1 << 10, "KiB"),
+    ]
+    .into_iter()
+    .find(|(scale, _)| bytes >= *scale)
+    .unwrap_or((1, "B"));
+    if scale == 1 {
+        format!("{bytes} {unit}")
+    } else {
+        let tenths = (bytes % scale) * 10 / scale;
+        format!("{}.{tenths} {unit}", bytes / scale)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn forwards_flags_and_preserves_explicit_project_selection() {
+        for (input, direct, expected_name, expected_args, expected_root) in [
+            (
+                vec!["run", "echo", "-n", "hello"],
+                false,
+                None,
+                vec!["echo", "-n", "hello"],
+                false,
+            ),
+            (
+                vec!["run", "demo", "--root", "--", "id", "-u"],
+                false,
+                Some("demo"),
+                vec!["id", "-u"],
+                true,
+            ),
+            (
+                vec!["run", "--root", "--", "demo", "--"],
+                true,
+                None,
+                vec!["demo", "--"],
+                true,
+            ),
+            (
+                vec!["run", "demo", "cat"],
+                false,
+                Some("demo"),
+                vec!["cat"],
+                false,
+            ),
+        ] {
+            let cli = Cli::try_parse_from(std::iter::once("phub").chain(input)).unwrap();
+            let Command::Run { root, words } = cli.command else {
+                panic!("expected run");
+            };
+            let (project, root, args) =
+                run_target(direct, root, &words, |name| Ok(name == "demo")).unwrap();
+            assert_eq!(
+                (project, args, root),
+                (
+                    expected_name,
+                    expected_args
+                        .iter()
+                        .map(|arg| (*arg).to_owned())
+                        .collect::<Vec<_>>()
+                        .as_slice(),
+                    expected_root
+                )
+            );
+        }
+    }
+}
