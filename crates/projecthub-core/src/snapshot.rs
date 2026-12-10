@@ -80,7 +80,11 @@ impl<R: CommandRunner> Hub<R> {
             )));
         }
         let config = self.load_config(entry)?;
-        let container = self.ensure_started(entry, &config, &mut self.host()?, notify)?;
+        let container = if let Some(container) = self.inspect(entry)? {
+            container.id
+        } else {
+            self.ensure_started(entry, &config, &mut self.host()?, notify)?
+        };
         private_dir(&self.data.join("snapshots"))?;
         tags.insert(tag.to_owned());
         write_json(&index, &tags)?;
@@ -144,8 +148,22 @@ impl<R: CommandRunner> Hub<R> {
         } else {
             None
         };
-        let was_running = previous.is_some_and(|container| container.state.status == "running");
-        let container = self.ensure_started(entry, &config, &mut self.host()?, &notify)?;
+        let was_running = previous
+            .as_ref()
+            .is_some_and(|container| container.state.status == "running");
+        let (container, needs_stop) = if let Some(container) = previous {
+            if !self.meta(entry)?.is_some_and(|meta| meta.setup_completed) {
+                return Err(invalid(
+                    "Project setup is incomplete. Run phub shell to finish setup before exporting.",
+                ));
+            }
+            (container.id, was_running)
+        } else {
+            (
+                self.ensure_started(entry, &config, &mut self.host()?, &notify)?,
+                true,
+            )
+        };
         let pod = if config.services.is_empty() {
             None
         } else {
@@ -154,7 +172,12 @@ impl<R: CommandRunner> Hub<R> {
         let (kind, unit) = pod
             .as_deref()
             .map_or((None, container.as_str()), |pod| (Some("pod"), pod));
-        let result = self.runtime_action(kind, "stop", unit).and_then(|()| {
+        let quiesced = if needs_stop {
+            self.runtime_action(kind, "stop", unit)
+        } else {
+            Ok(())
+        };
+        let result = quiesced.and_then(|()| {
             self.export_stopped(
                 entry,
                 &config,
