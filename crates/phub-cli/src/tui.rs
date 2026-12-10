@@ -200,13 +200,31 @@ fn render(frame: &mut Frame<'_>, state: &mut Dashboard) {
         return;
     }
 
-    let wide = area.width >= 76;
-    let mut bottom = if state.confirming {
-        vec![
-            Line::styled("Remove isolated HOME and runtime?", notice),
+    if state.confirming
+        && let Some(project) = state.selected()
+    {
+        let mut lines = vec![Line::styled(
+            "Clean project",
+            notice.add_modifier(Modifier::BOLD),
+        )];
+        let columns = usize::from(area.width);
+        // Registered project names are ASCII. Show every character before accepting a destructive action.
+        for start in (0..project.name.len()).step_by(columns) {
+            lines.push(Line::styled(
+                &project.name[start..(start + columns).min(project.name.len())],
+                base.add_modifier(Modifier::BOLD),
+            ));
+        }
+        lines.extend([
+            Line::raw(""),
+            Line::styled("Remove isolated HOME and runtime?", secondary),
             Line::styled("[y] Clean  [Esc] Cancel", notice),
-        ]
-    } else if area.width >= 68 {
+        ]);
+        frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), area);
+        return;
+    }
+    let wide = area.width >= 76;
+    let mut bottom = if area.width >= 68 {
         vec![Line::styled(
             "[↑↓] Select  [Enter] Shell  [s] Stop  [c] Clean  [r] Refresh  [Esc] Quit",
             secondary,
@@ -231,7 +249,13 @@ fn render(frame: &mut Frame<'_>, state: &mut Dashboard) {
                 .div_ceil(area.width)
         })
         .sum::<u16>();
-    let status_lines = if state.message.is_some() { 2 } else { 0 };
+    let status_lines = state.message.as_ref().map_or(0, |(_, message)| {
+        let wrapped = Paragraph::new(message.as_str()).wrap(Wrap { trim: true });
+        let room = area.height.saturating_sub(action_rows + 4);
+        u16::try_from(wrapped.line_count(area.width))
+            .unwrap_or(u16::MAX)
+            .min(room)
+    });
     let footer_rows = action_rows + status_lines;
     let [title, body, footer] = Layout::vertical([
         Constraint::Length(2),
@@ -350,6 +374,34 @@ fn render(frame: &mut Frame<'_>, state: &mut Dashboard) {
 mod tests {
     use super::*;
     use ratatui::backend::TestBackend;
+
+    #[test]
+    fn clean_confirmation_shows_full_project_identity_at_minimum_size() {
+        let mut terminal = Terminal::new(TestBackend::new(24, 8)).unwrap();
+        let mut state = Dashboard {
+            projects: vec![ProjectSummary {
+                name: "shared-prefix-for-two-projects-alpha".into(),
+                template: None,
+                image: None,
+                config_error: None,
+                state: "running".into(),
+                home_bytes: None,
+            }],
+            confirming: true,
+            ..Default::default()
+        };
+        state.selection.select(Some(0));
+        terminal.draw(|frame| render(frame, &mut state)).unwrap();
+        let screen = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>();
+        assert!(screen.contains("shared-prefix-for-two-projects-alpha"));
+        assert!(screen.contains("[y] Clean"));
+    }
 
     #[test]
     fn renders_keyboard_actions_and_environment_at_two_widths() {

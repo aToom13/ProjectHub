@@ -121,7 +121,7 @@ impl<R: CommandRunner> Hub<R> {
             program,
         ]));
         let result = self.capture(&args)?;
-        if result.exit_code == 1 {
+        if matches!(result.exit_code, 1 | 127) {
             return Err(invalid(format!(
                 "{program} is unavailable in the container. Install it and retry."
             )));

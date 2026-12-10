@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use crate::{
     build::{Recipe, image_for, image_tag},
     config::{CONFIG_FILE, ProjectConfig, validate_name},
-    error::{CoreError, invalid, io_error},
+    error::{CoreError, after_recovery, invalid, io_error},
     podman_spec::{SHELL, create_args, exec_args, mount_path, strings, with_ros},
     probe::{HostEnvironment, prepare_xauthority},
     registry::{
@@ -499,19 +499,14 @@ impl<R: CommandRunner> Hub<R> {
         let config = self.load_config(entry)?;
         let mut host = self.host()?;
         check_devices(&config)?;
-        let build_hash = self.prepare_image(entry, &config, true, &notify)?;
+        let build_hash = self.prepare_image(entry, &config, &notify)?;
         self.prepare_service_images(&config, None, &notify)?;
         self.remove_runtime(entry)?;
         let runtime = self.create_runtime(entry, &config, &mut host, build_hash, None);
         if let Err(err) = runtime.and_then(|(id, meta)| {
             self.start_runtime(entry, &config, &host, (&id, false), meta, notify)
         }) {
-            self.stop_runtime(entry).map_err(|stop| {
-                invalid(format!(
-                    "{err}. Stopping the incomplete environment also failed: {stop}"
-                ))
-            })?;
-            return Err(err);
+            return after_recovery(Err(err), self.stop_runtime(entry));
         }
         self.retire_seed(entry)
     }
@@ -717,7 +712,6 @@ impl<R: CommandRunner> Hub<R> {
         &self,
         entry: &ProjectEntry,
         config: &ProjectConfig,
-        rebuild: bool,
         notify: &impl Fn(&str),
     ) -> Result<Option<String>, CoreError> {
         let Some(build) = &config.build else {
@@ -726,31 +720,21 @@ impl<R: CommandRunner> Hub<R> {
         };
         let recipe = Recipe::read(&entry.workspace_path, build)?;
         let tag = image_tag(entry);
-        let previous = self.build_labels(entry, &tag)?;
-        if rebuild
-            || previous
-                .as_ref()
-                .and_then(|labels| labels.get("projecthub.build.hash"))
-                != Some(&recipe.hash)
-        {
-            private_dir(&self.data.join("builds"))?;
-            write_json(&self.data.join("builds").join(&entry.id), &tag)?;
-            notify(&format!("Building {tag}"));
-            self.runner
-                .run_progress("podman", &recipe.args(entry, build)?)?
-                .checked("Build project image")?;
-        }
+        self.owned_build_exists(entry, &tag)?;
+        private_dir(&self.data.join("builds"))?;
+        write_json(&self.data.join("builds").join(&entry.id), &tag)?;
+        notify(&format!("Building {tag}"));
+        // Podman tracks COPY/ADD inputs and ignore rules when reusing cached layers.
+        self.runner
+            .run_progress("podman", &recipe.args(entry, build)?)?
+            .checked("Build project image")?;
         Ok(Some(recipe.hash))
     }
 
-    fn build_labels(
-        &self,
-        entry: &ProjectEntry,
-        tag: &str,
-    ) -> Result<Option<std::collections::BTreeMap<String, String>>, CoreError> {
+    fn owned_build_exists(&self, entry: &ProjectEntry, tag: &str) -> Result<bool, CoreError> {
         let exists = self.capture(&strings(["image", "exists", "--", tag]))?;
         if exists.exit_code == 1 {
-            return Ok(None);
+            return Ok(false);
         }
         exists.checked("Check project build image")?;
         let output = self
@@ -769,7 +753,7 @@ impl<R: CommandRunner> Hub<R> {
         if labels.get("projecthub.build.owner") != Some(&entry.id) {
             return Err(invalid(format!("Image {tag} is not owned by this project")));
         }
-        Ok(Some(labels))
+        Ok(true)
     }
 
     fn remove_build(&self, entry: &ProjectEntry) -> Result<(), CoreError> {
@@ -778,7 +762,7 @@ impl<R: CommandRunner> Hub<R> {
             return Ok(());
         }
         let tag = image_tag(entry);
-        if self.build_labels(entry, &tag)?.is_some() {
+        if self.owned_build_exists(entry, &tag)? {
             self.capture(&strings(["rmi", "--", &tag]))?
                 .checked("Remove local build image")?;
         }
@@ -818,7 +802,7 @@ impl<R: CommandRunner> Hub<R> {
             let build_hash = if let Some(seed) = &seed {
                 seed.build_hash.clone()
             } else {
-                self.prepare_image(entry, config, false, &notify)?
+                self.prepare_image(entry, config, &notify)?
             };
             self.prepare_service_images(config, seed.as_ref(), &notify)?;
             let (id, meta) = self.create_runtime(entry, config, host, build_hash, seed.as_ref())?;
@@ -860,20 +844,28 @@ impl<R: CommandRunner> Hub<R> {
         }
         write_json(&self.env_dir(entry).join("meta.json"), &meta)?;
         let pod = self.create_pod(entry, config, seed)?;
-        let args = create_args(
+        let created = create_args(
             config,
             entry,
             host,
             &home,
             pod.as_deref(),
             seed.map(|seed| seed.main_image.as_str()),
-        )?;
-        let output = self.capture(&args)?.checked("Create container")?;
-        let id = output.stdout.trim().to_owned();
-        if id.is_empty() {
-            return Err(invalid("Podman did not return a container ID"));
+        )
+        .and_then(|args| self.capture(&args))
+        .and_then(|out| out.checked("Create container"))
+        .and_then(|out| {
+            let id = out.stdout.trim().to_owned();
+            if id.is_empty() {
+                Err(invalid("Podman did not return a container ID"))
+            } else {
+                Ok(id)
+            }
+        });
+        if pod.is_some() && created.is_err() {
+            return after_recovery(created, self.remove_pod(entry)).map(|id| (id, meta));
         }
-        Ok((id, meta))
+        Ok((created?, meta))
     }
 
     fn start_runtime(

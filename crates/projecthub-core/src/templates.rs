@@ -118,6 +118,8 @@ pub struct TemplateSummary {
     pub source: String,
     /// Template purpose or source file path.
     pub description: String,
+    /// Validation error for a template that could not be read.
+    pub error: Option<String>,
 }
 
 pub(crate) fn config_home(home: &Path) -> PathBuf {
@@ -146,24 +148,28 @@ pub(crate) fn configure_project(
 }
 
 pub(crate) fn catalog(home: &Path) -> Result<Vec<TemplateSummary>, CoreError> {
+    catalog_from(&config_home(home).join("projecthub/templates"))
+}
+
+fn catalog_from(directory: &Path) -> Result<Vec<TemplateSummary>, CoreError> {
     let mut catalog: Vec<_> = TEMPLATES
         .iter()
         .map(|entry| TemplateSummary {
             name: entry.name.into(),
             source: entry.image.into(),
             description: entry.description.into(),
+            error: None,
         })
         .collect();
-    let directory = config_home(home).join("projecthub/templates");
-    let entries = match fs::read_dir(&directory) {
+    let entries = match fs::read_dir(directory) {
         Ok(entries) => entries,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(catalog),
-        Err(err) => return Err(io_error("Read template directory", &directory, err)),
+        Err(err) => return Err(io_error("Read template directory", directory, err)),
     };
     let mut local = Vec::new();
     for entry in entries {
         let path = entry
-            .map_err(|err| io_error("Read template directory entry", &directory, err))?
+            .map_err(|err| io_error("Read template directory entry", directory, err))?
             .path();
         if path.extension().is_none_or(|ext| ext != "yaml") {
             continue;
@@ -174,16 +180,25 @@ pub(crate) fn catalog(home: &Path) -> Result<Vec<TemplateSummary>, CoreError> {
         if validate_name(name).is_err() || TEMPLATES.iter().any(|entry| entry.name == name) {
             continue;
         }
-        let config = read_template(&path, name, name, None)?;
-        let source = config.image.unwrap_or_else(|| {
-            config.build.map_or_else(String::new, |build| {
-                build.containerfile.display().to_string()
-            })
-        });
+        let (source, error) = match read_template(&path, name, name, None) {
+            Ok(config) => (
+                config
+                    .image
+                    .or_else(|| {
+                        config
+                            .build
+                            .map(|build| build.containerfile.display().to_string())
+                    })
+                    .unwrap_or_default(),
+                None,
+            ),
+            Err(err) => ("invalid".into(), Some(err.to_string())),
+        };
         local.push(TemplateSummary {
             name: name.into(),
             source,
             description: path.display().to_string(),
+            error,
         });
     }
     local.sort_by(|left, right| left.name.cmp(&right.name));
@@ -228,6 +243,45 @@ fn read_template(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn custom_templates_merge_defaults_and_report_invalid_entries_individually() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("robotics.yaml");
+        fs::write(
+            &path,
+            "image: ubuntu\nname: ignored\nenv: { MODE: dev }\nsetup: [install]\n",
+        )
+        .unwrap();
+        fs::write(dir.path().join("invalid.yaml"), "image: [").unwrap();
+        let catalog = catalog_from(dir.path()).unwrap();
+        assert!(
+            catalog
+                .iter()
+                .any(|item| item.name == "ubuntu" && item.error.is_none())
+        );
+        assert!(catalog.iter().any(|item| item.name == "robotics"
+            && item.source == "ubuntu"
+            && item.error.is_none()));
+        assert!(
+            catalog
+                .iter()
+                .any(|item| item.name == "invalid" && item.error.is_some())
+        );
+        let custom = read_template(&path, "robotics", "sample", Some("alpine")).unwrap();
+        assert_eq!(
+            (
+                custom.version,
+                custom.name.as_str(),
+                custom.template.as_deref(),
+                custom.image.as_deref()
+            ),
+            (1, "sample", Some("robotics"), Some("alpine"))
+        );
+        assert!(custom.setup.is_empty());
+        assert_eq!(custom.env["MODE"], "dev");
+        assert!(configure_project(dir.path(), "sample", Some("../robotics"), None).is_err());
+    }
 
     #[test]
     fn custom_images_preserve_template_env_without_running_distro_setup() {

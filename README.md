@@ -123,6 +123,10 @@ köküne, `build.containerfile` bağlama göre göreli olmalıdır. Kullanıcı
 kullanır. Şablonda `name` ve `version` isteğe bağlıdır. `services` alanındaki
 yan konteynerler ana çalışma ortamıyla aynı `localhost` adresini paylaşır.
 Veri hedefi tek OCI volume olarak bildirilmemişse `data_path` verin.
+Proje yeniden oluşturulurken Podman `COPY` ve `ADD` girdilerini denetler.
+Çalışan ortamın derleme girdilerini yenilemek için `phub apply` kullanın.
+Başlatıcı ikonu için `--icon` ana sistemdeki dosyayı, `--container-icon`
+konteynerdeki dosyayı seçer.
 
 ```sh
 phub snapshot drone-sim --tag before-upgrade
@@ -133,7 +137,9 @@ phub import drone.phub.tar.zst --path ./restored-drone
 Arşivler proje dosyalarını, imajları, izole ev dizinini ve servis verilerini
 içerir. Dışa aktarım tutarlı kopya için çalışan ortamı geçici olarak durdurur.
 İçe aktarım aynı proje adını kullanır. Adın henüz kayıtlı olmaması ve hedef
-dizinin yeni olması gerekir. Arşiv işlemleri için GNU `tar` gerekir.
+dizinin yeni olması gerekir. Arşiv işlemleri için GNU `tar` gerekir. Arşiv
+ACL’leri ve `user.*` dosya özniteliklerini korur. Açık Unix soketleri servis
+başlatıldığında yeniden oluşturulur.
 
 `clean` masaüstü kısayollarını, ikonları, pod'u ve servis verilerini siler.
 `--prune-image` yerel derleme imajını da kaldırır. `delete` proje dosyalarını,

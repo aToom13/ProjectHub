@@ -316,6 +316,35 @@ mod tests {
     }
 
     #[test]
+    fn pod_inherits_namespaces_and_uses_archived_image_with_usb_bus() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = configure("sample", None, None).unwrap();
+        config.capabilities.usb_bus = true;
+        let entry = ProjectEntry::new(&config, dir.path().into(), &[]).unwrap();
+        let args = create_args(
+            &config,
+            &entry,
+            &host(),
+            Path::new("/isolated/home"),
+            Some("phub-pod-test"),
+            Some("localhost/archived:test"),
+        )
+        .unwrap();
+        assert!(
+            args.windows(2)
+                .any(|pair| pair == ["--pod", "phub-pod-test"])
+        );
+        assert!(
+            args.windows(2)
+                .any(|pair| pair == ["-v", "/dev/bus/usb:/dev/bus/usb"])
+        );
+        assert!(args.iter().any(|arg| arg == "localhost/archived:test"));
+        assert!(!args.iter().any(|arg| arg.starts_with("--userns")
+            || arg.starts_with("--network")
+            || arg == "docker.io/library/ubuntu:24.04"));
+    }
+
+    #[test]
     fn nvidia_cdi_and_disabled_capabilities_change_only_requested_flags() {
         let dir = tempfile::tempdir().unwrap();
         let mut config = configure("sample", None, None).unwrap();

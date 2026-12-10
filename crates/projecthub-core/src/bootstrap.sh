@@ -18,6 +18,10 @@ if [ -f "$marker" ]; then
         printf '%s:%s:%s\n' "$uid" "$gid" "$username" > "$marker"
         exit 0
     fi
+    if [ ! -s "$marker" ]; then
+        previous_uid=$(awk -F: '$1 == ENVIRON["username"] && $6 == ENVIRON["home"] {print $3; exit}' /etc/passwd)
+        [ -z "$previous_uid" ] || previous_user=$username
+    fi
 fi
 
 old=$(awk -F: '$3 == ENVIRON["uid"] {print $1; exit}' /etc/passwd)
@@ -37,7 +41,7 @@ rewrite() {
     target=$1
     program=$2
     temp=$(mktemp "${target}.phub.XXXXXX")
-    if mode=$(stat -c '%a' "$target") && owner=$(stat -c '%u:%g' "$target") &&
+    if mode=$(stat -L -c '%a' "$target") && owner=$(stat -L -c '%u:%g' "$target") &&
         awk -F: -v OFS=: "$program" "$target" > "$temp" &&
         chown "$owner" "$temp" &&
         chmod "$mode" "$temp" &&
@@ -70,12 +74,13 @@ rewrite /etc/group '
 
 if [ -f /etc/shadow ]; then
     rewrite /etc/shadow '
-        ENVIRON["rebind"] != "" && ENVIRON["old"] != "" && $1 == ENVIRON["username"] { next }
-        $1 == ENVIRON["old"] { $1=ENVIRON["username"]; found=1 }
-        $1 == ENVIRON["username"] { found=1 }
+        $1 == ENVIRON["username"] { target=$0; next }
+        $1 == ENVIRON["old"] { $1=ENVIRON["username"]; previous=$0; next }
         { print }
         END {
-            if (!found) print ENVIRON["username"], "!", "0", "0", "99999", "7", "", "", ""
+            if (target != "") print target
+            else if (previous != "") print previous
+            else print ENVIRON["username"], "!", "0", "0", "99999", "7", "", "", ""
         }'
 fi
 

@@ -310,6 +310,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn atomic_writes_install_the_requested_modes() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("launcher");
+        for mode in [0o700, 0o644] {
+            write_bytes(&file, b"data", mode).unwrap();
+            assert_eq!(fs::metadata(&file).unwrap().mode() & 0o777, mode);
+            assert_eq!(fs::read(&file).unwrap(), b"data");
+        }
+    }
+
+    #[test]
     fn registry_atomic_replace_add_and_remove() {
         let data = tempfile::tempdir().unwrap();
         let workspace = tempfile::tempdir().unwrap();

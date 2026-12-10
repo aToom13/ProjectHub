@@ -178,6 +178,11 @@ impl<R: CommandRunner> Hub<R> {
                     path.display()
                 ))
             })?;
+        if device.kind == "USB" {
+            return Err(invalid(
+                "Raw USB addresses can change after reconnecting. Enable capabilities.usb_bus in projecthub.yaml for libusb access, or attach a stable serial, video or HID path.",
+            ));
+        }
         if !device.accessible {
             return Err(invalid(format!(
                 "No read/write access to {}; check device permissions or group membership",
@@ -294,6 +299,25 @@ fn edit_devices(
 mod tests {
     use super::*;
     use std::os::unix::fs::symlink;
+
+    #[test]
+    fn device_edits_keep_yaml_comments_settings_and_file_mode() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join(CONFIG_FILE);
+        fs::write(&path, "# project notes\nversion: 1\nname: robot\nimage: ubuntu\n# pass-through devices\ndevices: [] # add below\nenv: {MODE: audit}\n").unwrap();
+        let config = ProjectConfig::load(temp.path()).unwrap();
+        let entry = ProjectEntry::new(&config, temp.path().to_owned(), &[]).unwrap();
+        let camera = Path::new("/dev/video0");
+        edit_devices(&entry, &[], camera, true).unwrap();
+        assert!(edit_devices(&entry, &[], camera, true).is_err());
+        let updated = ProjectConfig::load(temp.path()).unwrap();
+        assert_eq!(updated.devices, [camera]);
+        edit_devices(&entry, &updated.devices, camera, false).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains("# project notes") && text.contains("# pass-through devices"));
+        assert!(text.contains("env: {MODE: audit}"));
+        assert!(ProjectConfig::load(temp.path()).unwrap().devices.is_empty());
+    }
 
     #[test]
     fn resolves_by_id_links_with_usb_identity_from_sysfs() {

@@ -7,7 +7,7 @@ use serde::Deserialize;
 use super::{Hub, Seed, parse_output};
 use crate::{
     config::{NetworkMode, ProjectConfig, Service, valid_data_path},
-    error::{CoreError, invalid},
+    error::{CoreError, after_recovery, invalid},
     podman_spec::{mount_path, strings},
     registry::{ProjectEntry, private_dir},
     runner::CommandRunner,
@@ -65,14 +65,19 @@ impl<R: CommandRunner> Hub<R> {
             return Err(invalid("Podman did not return a project pod ID"));
         }
         for (service_name, service) in &config.services {
-            let args = self.service_args(
-                entry,
-                pod,
-                service_name,
-                service,
-                service_image(service_name, service, seed),
-            )?;
-            self.capture(&args)?.checked("Create project sidecar")?;
+            let created = self
+                .service_args(
+                    entry,
+                    pod,
+                    service_name,
+                    service,
+                    service_image(service_name, service, seed),
+                )
+                .and_then(|args| self.capture(&args))
+                .and_then(|out| out.checked("Create project sidecar"));
+            if let Err(err) = created {
+                return after_recovery(Err(err), self.remove_pod(entry));
+            }
         }
         Ok(Some(pod.to_owned()))
     }

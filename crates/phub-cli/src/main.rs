@@ -14,7 +14,7 @@ use std::{
 use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use projecthub_core::{
-    desktop_export::AppOptions,
+    desktop_export::{AppIcon, AppOptions},
     devices,
     error::CoreError,
     ide::Editor,
@@ -117,9 +117,12 @@ enum Command {
         /// Menu display name
         #[arg(long)]
         label: Option<String>,
-        /// Host or absolute container icon path
-        #[arg(long)]
+        /// Icon file on the host
+        #[arg(long, conflicts_with = "container_icon")]
         icon: Option<PathBuf>,
+        /// Absolute icon path inside the container
+        #[arg(long)]
+        container_icon: Option<PathBuf>,
         /// Arguments to pass after --
         #[arg(last = true, num_args = 0..)]
         args: Vec<String>,
@@ -420,7 +423,12 @@ fn run() -> Result<i32> {
                 serde_json::to_writer_pretty(&mut out, &projects)?;
                 writeln!(out)?;
             } else {
-                print_list(&mut out, projects)?;
+                let columns = stdout
+                    .is_terminal()
+                    .then(|| crossterm::terminal::size().ok())
+                    .flatten()
+                    .map(|(width, _)| usize::from(width));
+                print_list(&mut out, projects, columns)?;
             }
         }
         Command::Status(args) => {
@@ -491,6 +499,7 @@ fn run() -> Result<i32> {
             program,
             label,
             icon,
+            container_icon,
             args,
         } => {
             let entry = resolve(target.name.as_deref())?;
@@ -500,7 +509,10 @@ fn run() -> Result<i32> {
                     program: &program,
                     args: &args,
                     label: label.as_deref(),
-                    icon: icon.as_deref(),
+                    icon: icon
+                        .as_deref()
+                        .map(AppIcon::Host)
+                        .or_else(|| container_icon.as_deref().map(AppIcon::Container)),
                 },
                 output,
             )?;
@@ -619,6 +631,9 @@ fn run() -> Result<i32> {
             for template in hub.templates()? {
                 writeln!(out, "{}  {}", template.name, template.source)?;
                 writeln!(out, "  {}", template.description)?;
+                if let Some(error) = template.error {
+                    eprintln!("{}: {error}", template.name);
+                }
             }
         }
         Command::Doctor | Command::Tui => {}
@@ -692,7 +707,11 @@ fn prompt(message: &str) -> Result<String> {
     Ok(input)
 }
 
-fn print_list(out: &mut impl Write, projects: Vec<ProjectSummary>) -> io::Result<()> {
+fn print_list(
+    out: &mut impl Write,
+    projects: Vec<ProjectSummary>,
+    columns: Option<usize>,
+) -> io::Result<()> {
     if projects.is_empty() {
         return writeln!(out, "No registered projects. Run phub create or phub init.");
     }
@@ -720,6 +739,26 @@ fn print_list(out: &mut impl Write, projects: Vec<ProjectSummary>) -> io::Result
         .max()
         .unwrap_or(0)
         .max(5);
+    if columns.is_some_and(|columns| {
+        name_width + template_width + image_width + state_width + 16 > columns
+    }) {
+        for project in projects {
+            writeln!(out, "{}", project.name)?;
+            writeln!(out, "  State  {}", project.state)?;
+            if let Some(image) = &project.image {
+                writeln!(out, "  Image  {image}")?;
+            }
+            if let Some(template) = &project.template {
+                writeln!(out, "  Template  {template}")?;
+            }
+            let usage = project
+                .home_bytes
+                .map(human_bytes)
+                .unwrap_or_else(|| "—".into());
+            writeln!(out, "  HOME  {usage}")?;
+        }
+        return Ok(());
+    }
     writeln!(
         out,
         "{:<name_width$}  {:<template_width$}  {:<image_width$}  {:<state_width$}  HOME",
@@ -762,10 +801,45 @@ mod tests {
     use clap::CommandFactory;
 
     #[test]
-    fn all_command_forms_have_valid_clap_arguments() {
+    fn clap_command_tree_has_no_conflicting_arguments() {
         super::Cli::command().debug_assert();
     }
     use super::*;
+
+    #[test]
+    fn parses_device_and_launcher_targets_with_or_without_project_names() {
+        for command in ["attach", "detach"] {
+            for project in [None, Some("robot")] {
+                let cli = Cli::try_parse_from(
+                    ["phub", "devices", command]
+                        .into_iter()
+                        .chain(project)
+                        .chain(["/dev/video0"]),
+                )
+                .unwrap();
+                let target = match cli.command {
+                    Command::Devices {
+                        command: DeviceCommand::Attach(target) | DeviceCommand::Detach(target),
+                    } => target,
+                    _ => panic!("expected device edit"),
+                };
+                assert_eq!(target.target(), (project, Path::new("/dev/video0")));
+            }
+        }
+        for (words, expected_first, expected_app) in [
+            (vec!["phub", "unexport-app", "demo"], "demo", None),
+            (
+                vec!["phub", "unexport-app", "robot", "demo"],
+                "robot",
+                Some("demo"),
+            ),
+        ] {
+            let command = Cli::try_parse_from(words).unwrap().command;
+            assert!(
+                matches!(command, Command::UnexportApp { first, app } if first == expected_first && app.as_deref() == expected_app)
+            );
+        }
+    }
 
     #[test]
     fn forwards_flags_and_preserves_explicit_project_selection() {

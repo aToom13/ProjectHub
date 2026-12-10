@@ -14,7 +14,7 @@ use uuid::Uuid;
 use super::{Hub, Recipe, canonical, exists, is_drifted, rename_no_replace};
 use crate::{
     config::{CONFIG_FILE, ProjectConfig},
-    error::{CoreError, invalid, io_error},
+    error::{CoreError, after_recovery, invalid, io_error},
     podman_spec::{mount_path, strings},
     registry::{ProjectEntry, Registry, lock_registry, private_dir, read_json, write_json},
     runner::CommandRunner,
@@ -84,7 +84,13 @@ impl<R: CommandRunner> Hub<R> {
         private_dir(&self.data.join("snapshots"))?;
         tags.insert(tag.to_owned());
         write_json(&index, &tags)?;
-        self.commit_image(&container, &image)?;
+        if let Err(err) = self.commit_image(&container, &image) {
+            let recovery = self.remove_images([image.as_str()]).and_then(|()| {
+                tags.remove(tag);
+                write_json(&index, &tags)
+            });
+            return after_recovery(Err(err), recovery);
+        }
         Ok(image)
     }
 
@@ -159,7 +165,14 @@ impl<R: CommandRunner> Hub<R> {
         });
         if was_running {
             let resumed = self.runtime_action(kind, "start", unit);
-            return finish_after(result, resumed);
+            return match (result, resumed) {
+                (Ok(()), Err(source)) => Err(CoreError::ExportRestart {
+                    archive: output.to_owned(),
+                    project: entry.name.clone(),
+                    source: Box::new(source),
+                }),
+                (result, resumed) => after_recovery(result, resumed),
+            };
         }
         result
     }
@@ -231,13 +244,15 @@ impl<R: CommandRunner> Hub<R> {
                 &["home"][..]
             };
             self.pack_tree(&env, &stage.path().join(PIECES[2]), members)?;
+            validate_tree(&stage.path().join(PIECES[1]), false)?;
+            validate_tree(&stage.path().join(PIECES[2]), true)?;
             manifest.files = PIECES
                 .into_iter()
                 .map(|name| Ok((name.to_owned(), hash_file(&stage.path().join(name))?)))
                 .collect::<Result<_, CoreError>>()?;
             write_bundle(stage.path(), output, &manifest)
         })();
-        finish_after(result, self.remove_images(manifest.seed.images()))
+        after_recovery(result, self.remove_images(manifest.seed.images()))
     }
 
     /// Restore an export as a registered project in a new directory.
@@ -324,14 +339,14 @@ impl<R: CommandRunner> Hub<R> {
                 });
             match result {
                 Ok(entry) => Ok(entry),
-                Err(err) => finish_after(Err(err), self.remove_images(manifest.seed.images())),
+                Err(err) => after_recovery(Err(err), self.remove_images(manifest.seed.images())),
             }
         })();
         // Rootless namespace owners may differ from the current user's UID.
         if let Err(err) = imported {
             let home_cleanup = self.remove_tree(&data);
             let workspace_cleanup = self.remove_tree(&workspace);
-            return finish_after(Err(err), finish_after(home_cleanup, workspace_cleanup));
+            return after_recovery(Err(err), after_recovery(home_cleanup, workspace_cleanup));
         }
         imported
     }
@@ -389,6 +404,9 @@ impl<R: CommandRunner> Hub<R> {
             "--create",
             "--format=posix",
             "--numeric-owner",
+            "--acls",
+            "--xattrs",
+            "--xattrs-include=user.*",
             "--one-file-system",
             "--file",
             mount_path(archive)?,
@@ -410,6 +428,9 @@ impl<R: CommandRunner> Hub<R> {
             "--numeric-owner",
             "--same-owner",
             "--same-permissions",
+            "--acls",
+            "--xattrs",
+            "--xattrs-include=user.*",
             "--keep-old-files",
             "--delay-directory-restore",
             "--file",
@@ -543,19 +564,6 @@ impl<R: CommandRunner> Hub<R> {
             fs::remove_file(&path).map_err(|err| io_error("Remove import record", &path, err))?;
         }
         Ok(())
-    }
-}
-
-fn finish_after<T>(
-    primary: Result<T, CoreError>,
-    followup: Result<(), CoreError>,
-) -> Result<T, CoreError> {
-    match (primary, followup) {
-        (Err(err), Err(followup)) => {
-            Err(invalid(format!("{err}. Recovery also failed: {followup}")))
-        }
-        (Err(err), _) | (_, Err(err)) => Err(err),
-        (Ok(value), Ok(())) => Ok(value),
     }
 }
 
@@ -733,10 +741,10 @@ fn validate_images(path: &Path, seed: &Seed) -> Result<(), CoreError> {
     let archive_err = |err| io_error("Read OCI image archive", path, err);
     let mut entries = BTreeSet::new();
     let mut manifest = None;
-    for entry in archive.entries().map_err(archive_err)? {
+    for entry in archive.entries_with_seek().map_err(archive_err)? {
         let entry = entry.map_err(archive_err)?;
-        let path = normal_path(&entry.path().map_err(archive_err)?)?;
-        if !entries.insert(path.clone()) {
+        let member = normal_path(&entry.path().map_err(archive_err)?)?;
+        if !entries.insert(member.clone()) {
             return Err(invalid("Duplicate file in OCI image archive"));
         }
         let kind = entry.header().entry_type();
@@ -747,8 +755,8 @@ fn validate_images(path: &Path, seed: &Seed) -> Result<(), CoreError> {
                 .ok_or_else(|| invalid("Missing OCI layer link"))?;
             let mut parts = link.components();
             // Podman writes legacy Docker layer links in HASH/layer.tar pointing to ../HASH.tar.
-            if path.components().count() != 2
-                || path.file_name().is_none_or(|name| name != "layer.tar")
+            if member.components().count() != 2
+                || member.file_name().is_none_or(|name| name != "layer.tar")
                 || !matches!((parts.next(), parts.next(), parts.next()),
                     (Some(Component::ParentDir), Some(Component::Normal(name)), None)
                         if Path::new(name).extension().is_some_and(|ext| ext == "tar"))
@@ -758,15 +766,17 @@ fn validate_images(path: &Path, seed: &Seed) -> Result<(), CoreError> {
         } else if !kind.is_file() && !kind.is_dir() {
             return Err(invalid("Unsupported file type in OCI image archive"));
         }
-        if path != Path::new("manifest.json") {
+        if member != Path::new("manifest.json") {
             continue;
         }
         if !kind.is_file() || entry.size() > 1024 * 1024 {
             break;
         }
         manifest = Some(
-            serde_json::from_reader::<_, Vec<Image>>(entry)
-                .map_err(|source| CoreError::Json { path, source })?,
+            serde_json::from_reader::<_, Vec<Image>>(entry).map_err(|source| CoreError::Json {
+                path: path.to_owned(),
+                source,
+            })?,
         );
     }
     let contents =
@@ -806,11 +816,15 @@ fn validate_tree(path: &Path, isolated: bool) -> Result<(), CoreError> {
     let archive_err = |err| io_error("Read exported files", path, err);
     let mut types = BTreeMap::new();
     let mut home = false;
-    for entry in archive.entries().map_err(archive_err)? {
+    for entry in archive.entries_with_seek().map_err(archive_err)? {
         let entry = entry.map_err(archive_err)?;
         let kind = entry.header().entry_type();
         let path = normal_path(&entry.path().map_err(archive_err)?)?;
-        if !(kind.is_file() || kind.is_dir() || kind.is_symlink() || kind.is_hard_link())
+        if !(kind.is_file()
+            || kind.is_dir()
+            || kind.is_symlink()
+            || kind.is_hard_link()
+            || kind.is_fifo())
             || (path.as_os_str().is_empty() && !kind.is_dir())
         {
             return Err(invalid(format!(
@@ -836,10 +850,9 @@ fn validate_tree(path: &Path, isolated: bool) -> Result<(), CoreError> {
                 .map_err(archive_err)?
                 .ok_or_else(|| invalid("Missing hard link target"))?;
             let link = normal_path(&link)?;
-            if !types
-                .get(&link)
-                .is_some_and(|kind: &tar::EntryType| kind.is_file() || kind.is_hard_link())
-            {
+            if !types.get(&link).is_some_and(|kind: &tar::EntryType| {
+                kind.is_file() || kind.is_hard_link() || kind.is_fifo()
+            }) {
                 return Err(invalid(
                     "Archive hard link must target an earlier regular file",
                 ));

@@ -8,6 +8,26 @@ use std::{
 /// Configuration, filesystem or Podman failure.
 #[derive(Debug, thiserror::Error)]
 pub enum CoreError {
+    /// An operation failed and recovery also reported an error.
+    #[error("{operation}. Recovery also failed: {recovery}")]
+    Recovery {
+        /// Original operation error.
+        #[source]
+        operation: Box<CoreError>,
+        /// Error from the recovery operation.
+        recovery: Box<CoreError>,
+    },
+    /// An archive was saved, but the original runtime could not be restarted.
+    #[error("Exported archive to {archive}. Could not restart {project}: {source}")]
+    ExportRestart {
+        /// Successfully written archive path.
+        archive: PathBuf,
+        /// Project that remains stopped or partially running.
+        project: String,
+        /// Podman start failure.
+        #[source]
+        source: Box<CoreError>,
+    },
     /// An input violates the ProjectHub configuration contract.
     #[error("{0}")]
     Invalid(String),
@@ -61,6 +81,20 @@ pub enum CoreError {
         /// Additional diagnostic text.
         detail: String,
     },
+}
+
+pub(crate) fn after_recovery<T>(
+    result: Result<T, CoreError>,
+    recovery: Result<(), CoreError>,
+) -> Result<T, CoreError> {
+    match (result, recovery) {
+        (Err(operation), Err(recovery)) => Err(CoreError::Recovery {
+            operation: Box::new(operation),
+            recovery: Box::new(recovery),
+        }),
+        (Err(err), _) | (_, Err(err)) => Err(err),
+        (Ok(value), Ok(())) => Ok(value),
+    }
 }
 
 pub(crate) fn invalid(message: impl Into<String>) -> CoreError {

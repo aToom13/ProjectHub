@@ -32,8 +32,17 @@ pub struct AppOptions<'a> {
     pub args: &'a [String],
     /// Display name in the host application menu.
     pub label: Option<&'a str>,
-    /// Optional host file or absolute icon path inside the container.
-    pub icon: Option<&'a Path>,
+    /// Optional icon location.
+    pub icon: Option<AppIcon<'a>>,
+}
+
+/// Explicit source of a desktop launcher icon.
+#[derive(Debug, Clone, Copy)]
+pub enum AppIcon<'a> {
+    /// Icon file on the host.
+    Host(&'a Path),
+    /// Absolute icon path inside the container.
+    Container(&'a Path),
 }
 
 /// A tracked launcher in the host desktop menu.
@@ -222,16 +231,11 @@ impl<R: CommandRunner> Hub<R> {
         id: &str,
         host: &HostEnvironment,
         name: &str,
-        requested: Option<&Path>,
+        requested: Option<AppIcon<'_>>,
     ) -> Result<Option<PathBuf>, CoreError> {
-        let explicit_host = match requested {
-            Some(path) => path
-                .try_exists()
-                .map_err(|err| io_error("Check requested icon", path, err))?,
-            None => false,
-        };
+        let explicit_host = matches!(requested, Some(AppIcon::Host(_)));
         let from_container;
-        let path = if let Some(path) = requested {
+        let path = if let Some(AppIcon::Host(path) | AppIcon::Container(path)) = requested {
             path
         } else {
             let mut args = exec_args(id, &identity(host, false), None, host);
@@ -371,7 +375,7 @@ fn desktop_entry(
     .join(" ");
     let label = desktop_value(label);
     let mut text = format!(
-        "[Desktop Entry]\nVersion=1.0\nType=Application\nName={label} ({})\nExec={exec}\nTerminal=false\nCategories=Development;\nX-ProjectHub-Id={}\n",
+        "[Desktop Entry]\nVersion=1.0\nType=Application\nName={label} ({})\nExec={exec}\nTerminal=false\nCategories=Development;Science;\nX-ProjectHub-Id={}\n",
         entry.name, entry.id
     );
     if let Some(icon) = icon {
