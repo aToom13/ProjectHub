@@ -2,6 +2,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
+    ffi::OsString,
     fs::{self, File},
     io::{self, Read},
     os::unix::{
@@ -15,12 +16,14 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use super::{Hub, Recipe, canonical, exists, is_drifted, rename_no_replace};
+use super::{Hub, Recipe, canonical, exists, is_drifted, open_directory, rename_no_replace};
 use crate::{
     config::{CONFIG_FILE, ProjectConfig},
     error::{CoreError, after_recovery, invalid, io_error},
     podman_spec::{mount_path, strings},
-    registry::{ProjectEntry, Registry, lock_registry, private_dir, read_json, write_json},
+    registry::{
+        ProjectEntry, Registry, lock_registry, open_lock, private_dir, read_json, write_json,
+    },
     runner::CommandRunner,
 };
 
@@ -420,6 +423,7 @@ impl<R: CommandRunner> Hub<R> {
                 self.restore_fifo_links(&data, &isolated_files, &acls.isolated_fifos)?;
             }
             private_dir(&data.join("home"))?;
+            let _transfer_lock = self.lock_transfer(&manifest.transfer)?;
             for image in manifest.seed.images() {
                 if self.image_exists(image)? {
                     return Err(invalid(format!(
@@ -451,6 +455,24 @@ impl<R: CommandRunner> Hub<R> {
         imported
     }
 
+    fn lock_transfer(&self, transfer: &str) -> Result<File, CoreError> {
+        let info = self
+            .capture(&strings(["info", "--format", "{{.Store.RunRoot}}"]))?
+            .checked("Read Podman runtime storage")?;
+        let runtime = Path::new(info.stdout.trim());
+        if !runtime.is_absolute() {
+            return Err(invalid("Podman returned an invalid runtime storage path"));
+        }
+        let locks = runtime.join("projecthub-import-locks");
+        private_dir(&locks)?;
+        let path = locks.join(transfer);
+        let lock = open_lock(&path)?;
+        // Different PROJECTHUB_DATA_DIR values can share the same Podman image store.
+        lock.lock()
+            .map_err(|err| io_error("Lock archive import", &path, err))?;
+        Ok(lock)
+    }
+
     fn install_import(
         &self,
         workspace: &Path,
@@ -462,32 +484,59 @@ impl<R: CommandRunner> Hub<R> {
         let _lock = lock_registry(&self.data)?;
         let mut registry = Registry::load(&self.data)?;
         self.check_registration(&registry, &config.name, destination)?;
+        private_dir(&self.data.join("imports"))?;
+        let original = open_directory(workspace)?;
         rename_no_replace(workspace, destination)?;
         let install = (|| {
             let entry = ProjectEntry::new(config, destination.to_owned(), &registry.projects)?;
             let env = self.env_dir(&entry);
             let seed_path = self.seed_path(&entry);
-            private_dir(&self.data.join("imports"))?;
-            write_json(&seed_path, seed)?;
-            if let Err(err) = rename_no_replace(data, &env) {
-                fs::remove_file(&seed_path)
-                    .map_err(|err| io_error("Remove import record", &seed_path, err))?;
-                return Err(err);
+            rename_no_replace(data, &env)?;
+            let rollback = || {
+                let move_back = rename_no_replace(&env, data);
+                let remove_seed = match fs::remove_file(&seed_path) {
+                    Ok(()) => Ok(()),
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+                    Err(err) => Err(io_error("Remove import record", &seed_path, err)),
+                };
+                after_recovery(move_back, remove_seed)
+            };
+            if let Err(err) = write_json(&seed_path, seed) {
+                return after_recovery(Err(err), rollback());
             }
+            let id = entry.id.clone();
             registry.projects.push(entry);
             if let Err(err) = registry.save(&self.data) {
-                rename_no_replace(&env, data)?;
-                fs::remove_file(&seed_path)
-                    .map_err(|err| io_error("Remove import record", &seed_path, err))?;
-                return Err(err);
+                // Atomic persistence can report a directory sync error after publishing.
+                let published = Registry::load(&self.data).is_ok_and(|actual| {
+                    actual.projects.iter().any(|registered| registered.id == id)
+                });
+                if !published {
+                    return after_recovery(Err(err), rollback());
+                }
             }
             registry
                 .projects
                 .pop()
                 .ok_or_else(|| invalid("Import registration is missing"))
         })();
-        if install.is_err() {
-            rename_no_replace(destination, workspace)?;
+        if let Err(err) = install {
+            let rollback = (|| {
+                let placed = fs::symlink_metadata(destination)
+                    .map_err(|err| io_error("Inspect imported workspace", destination, err))?;
+                let original = original
+                    .metadata()
+                    .map_err(|err| io_error("Inspect staged workspace", workspace, err))?;
+                if !placed.is_dir()
+                    || (placed.dev(), placed.ino()) != (original.dev(), original.ino())
+                {
+                    return Err(invalid(
+                        "Import workspace was moved or replaced during rollback",
+                    ));
+                }
+                rename_no_replace(destination, workspace)
+            })();
+            return after_recovery(Err(err), rollback);
         }
         install
     }
@@ -558,14 +607,18 @@ impl<R: CommandRunner> Hub<R> {
                 Ok(meta) => (meta.dev(), meta.ino()),
                 Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
                     let out = self
-                        .capture(&strings([
-                            "unshare",
-                            "stat",
-                            "-c",
-                            "%d:%i",
-                            "--",
-                            fifo_path(&path)?,
-                        ]))?
+                        .runner
+                        .run_capture_os(
+                            "podman",
+                            &[
+                                "unshare".into(),
+                                "stat".into(),
+                                "-c".into(),
+                                "%d:%i".into(),
+                                "--".into(),
+                                path.into_os_string(),
+                            ],
+                        )?
                         .checked("Read FIFO identity")?;
                     out.stdout
                         .trim()
@@ -605,16 +658,20 @@ impl<R: CommandRunner> Hub<R> {
             {
                 return Err(invalid("Invalid archived FIFO hard link"));
             }
-            self.capture(&strings([
-                "unshare",
-                "ln",
-                "--force",
-                "--no-dereference",
-                "--",
-                fifo_path(&root.join(target))?,
-                fifo_path(&root.join(path))?,
-            ]))?
-            .checked("Restore FIFO hard link")?;
+            self.runner
+                .run_capture_os(
+                    "podman",
+                    &[
+                        "unshare".into(),
+                        "ln".into(),
+                        "--force".into(),
+                        "--no-dereference".into(),
+                        "--".into(),
+                        root.join(target).into_os_string(),
+                        root.join(path).into_os_string(),
+                    ],
+                )?
+                .checked("Restore FIFO hard link")?;
         }
         Ok(())
     }
@@ -1127,17 +1184,12 @@ fn apply_host_acls(
 }
 
 fn archive_file_path(raw: &[u8]) -> Result<PathBuf, CoreError> {
-    let path = PathBuf::from(std::ffi::OsString::from_vec(raw.to_vec()));
+    let path = PathBuf::from(OsString::from_vec(raw.to_vec()));
     if normal_path(&path)? == path {
         Ok(path)
     } else {
         Err(invalid("Invalid archived file metadata path"))
     }
-}
-
-fn fifo_path(path: &Path) -> Result<&str, CoreError> {
-    path.to_str()
-        .ok_or_else(|| invalid("Rootless FIFO metadata requires a UTF-8 path"))
 }
 
 #[cfg(test)]

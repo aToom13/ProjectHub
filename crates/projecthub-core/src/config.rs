@@ -184,6 +184,9 @@ impl ProjectConfig {
     }
 
     /// Check the schema version, names, paths and reserved environment keys.
+    ///
+    /// # Errors
+    /// Returns an invalid-configuration error when a value falls outside the supported schema.
     pub fn validate(&self) -> Result<(), CoreError> {
         if self.version != 1 {
             return Err(invalid(format!(

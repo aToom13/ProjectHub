@@ -1,6 +1,7 @@
 //! Injectable subprocess execution for Podman and diagnostic probes.
 
 use std::{
+    ffi::{OsStr, OsString},
     fs::File,
     os::unix::process::ExitStatusExt,
     process::{Command, ExitStatus, Stdio},
@@ -23,6 +24,21 @@ pub struct CommandOutput {
 pub trait CommandRunner: Send + Sync {
     /// Run without stdin and capture the output.
     fn run_capture(&self, program: &str, args: &[String]) -> Result<CommandOutput, CoreError>;
+
+    /// Capture output while preserving native argument bytes, including file names.
+    fn run_capture_os(&self, program: &str, args: &[OsString]) -> Result<CommandOutput, CoreError> {
+        let args = args
+            .iter()
+            .map(|arg| {
+                arg.to_str().map(str::to_owned).ok_or_else(|| {
+                    crate::error::invalid(format!(
+                        "{program} runner cannot pass non-UTF-8 arguments"
+                    ))
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        self.run_capture(program, &args)
+    }
 
     /// Capture output while supplying an open directory as file descriptor zero.
     fn run_capture_with_directory(
@@ -51,6 +67,10 @@ pub struct SystemRunner;
 
 impl CommandRunner for SystemRunner {
     fn run_capture(&self, program: &str, args: &[String]) -> Result<CommandOutput, CoreError> {
+        capture(program, args, Stdio::null())
+    }
+
+    fn run_capture_os(&self, program: &str, args: &[OsString]) -> Result<CommandOutput, CoreError> {
         capture(program, args, Stdio::null())
     }
 
@@ -100,7 +120,11 @@ impl CommandRunner for SystemRunner {
     }
 }
 
-fn capture(program: &str, args: &[String], stdin: Stdio) -> Result<CommandOutput, CoreError> {
+fn capture(
+    program: &str,
+    args: &[impl AsRef<OsStr>],
+    stdin: Stdio,
+) -> Result<CommandOutput, CoreError> {
     let output = host_command(program, args)
         .args(args)
         .stdin(stdin)
@@ -145,12 +169,12 @@ impl CommandOutput {
     }
 }
 
-fn host_command(program: &str, args: &[String]) -> Command {
+fn host_command(program: &str, args: &[impl AsRef<OsStr>]) -> Command {
     let mut command = Command::new(program);
     if program == "podman" {
         command.arg("--remote=false");
         // runc ignores the annotation used by keep-groups.
-        if args.first().is_some_and(|arg| arg == "create") {
+        if args.first().is_some_and(|arg| arg.as_ref() == "create") {
             command.arg("--runtime=crun");
         }
     }

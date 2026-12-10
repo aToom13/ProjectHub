@@ -480,6 +480,9 @@ impl<R: CommandRunner> Hub<R> {
     }
 
     /// Reset an environment, optionally pruning its locally built image.
+    ///
+    /// # Errors
+    /// Returns cleanup errors and retains the project registration for a retry.
     pub fn clean_with_image(
         &self,
         entry: &ProjectEntry,
@@ -494,6 +497,10 @@ impl<R: CommandRunner> Hub<R> {
     }
 
     /// Recreate the runtime from the YAML and Containerfile, retaining isolated files.
+    ///
+    /// # Errors
+    /// Build and configuration failures detected before replacement leave the current runtime intact.
+    /// A startup or setup failure after replacement may leave the new runtime stopped and unfinished.
     pub fn apply(&self, entry: &ProjectEntry, notify: impl Fn(&str)) -> Result<(), CoreError> {
         let _lock = self.lock_project(entry)?;
         let config = self.load_config(entry)?;
@@ -508,9 +515,7 @@ impl<R: CommandRunner> Hub<R> {
         }) {
             return after_recovery(Err(err), self.stop_runtime(entry));
         }
-        if config.build.is_some()
-            && let Err(err) = self.prune_builds(entry)
-        {
+        if let Err(err) = self.cleanup_builds(entry, &config) {
             notify(&format!("Could not prune superseded project builds: {err}"));
         }
         self.retire_seed(entry)
@@ -720,7 +725,11 @@ impl<R: CommandRunner> Hub<R> {
         notify: &impl Fn(&str),
     ) -> Result<Option<String>, CoreError> {
         let Some(build) = &config.build else {
-            self.ensure_image(&image_for(config, entry), notify)?;
+            let image = config
+                .image
+                .as_deref()
+                .ok_or_else(|| invalid("Project has no image or build recipe"))?;
+            self.ensure_image(image, notify)?;
             return Ok(None);
         };
         let recipe = Recipe::read(&entry.workspace_path, build)?;
@@ -787,6 +796,20 @@ impl<R: CommandRunner> Hub<R> {
         Ok(())
     }
 
+    fn cleanup_builds(
+        &self,
+        entry: &ProjectEntry,
+        config: &ProjectConfig,
+    ) -> Result<(), CoreError> {
+        if config.build.is_some() {
+            self.prune_builds(entry)
+        } else if config.image.as_deref() != Some(&image_tag(entry)) {
+            self.remove_build(entry)
+        } else {
+            Ok(())
+        }
+    }
+
     fn ensure_started(
         &self,
         entry: &ProjectEntry,
@@ -817,8 +840,7 @@ impl<R: CommandRunner> Hub<R> {
             self.prepare_service_images(config, seed.as_ref(), &notify)?;
             let (id, meta) = self.create_runtime(entry, config, host, build_hash, seed.as_ref())?;
             if seed.is_none()
-                && config.build.is_some()
-                && let Err(err) = self.prune_builds(entry)
+                && let Err(err) = self.cleanup_builds(entry, config)
             {
                 notify(&format!("Could not prune superseded project builds: {err}"));
             }

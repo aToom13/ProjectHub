@@ -264,6 +264,41 @@ pub(crate) fn write_json(path: &Path, data: &impl Serialize) -> Result<(), CoreE
 }
 
 pub(crate) fn write_bytes(path: &Path, bytes: &[u8], mode: u32) -> Result<(), CoreError> {
+    stage_bytes(path, bytes, mode)?
+        .persist(path)
+        .map_err(|err| io_error("Replace", path, err.error))?;
+    sync_parent(path)
+}
+
+pub(crate) fn write_bytes_if_unchanged(
+    path: &Path,
+    bytes: &[u8],
+    mode: u32,
+    original: Option<&str>,
+) -> Result<(), CoreError> {
+    let staged = stage_bytes(path, bytes, mode)?;
+    if let Some(original) = original {
+        let meta = fs::symlink_metadata(path)
+            .map_err(|err| io_error("Inspect before saving", path, err))?;
+        if !meta.is_file()
+            || meta.mode() & 0o777 != mode
+            || fs::read_to_string(path).map_err(|err| io_error("Read before saving", path, err))?
+                != original
+        {
+            return Err(invalid(format!(
+                "{} changed during the update. Retry the command.",
+                path.display()
+            )));
+        }
+        staged.persist(path)
+    } else {
+        staged.persist_noclobber(path)
+    }
+    .map_err(|err| io_error("Save without overwriting another edit at", path, err.error))?;
+    sync_parent(path)
+}
+
+fn stage_bytes(path: &Path, bytes: &[u8], mode: u32) -> Result<tempfile::NamedTempFile, CoreError> {
     let parent = path
         .parent()
         .ok_or_else(|| invalid("State file has no parent directory"))?;
@@ -285,8 +320,13 @@ pub(crate) fn write_bytes(path: &Path, bytes: &[u8], mode: u32) -> Result<(), Co
         })
         .and_then(|()| tmp.as_file().sync_all())
         .map_err(|err| io_error("Write temporary state for", path, err))?;
-    tmp.persist(path)
-        .map_err(|err| io_error("Replace", path, err.error))?;
+    Ok(tmp)
+}
+
+fn sync_parent(path: &Path) -> Result<(), CoreError> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| invalid("State file has no parent directory"))?;
     File::open(parent)
         .and_then(|dir| dir.sync_all())
         .map_err(|err| io_error("Sync directory", parent, err))
@@ -318,6 +358,19 @@ mod tests {
             assert_eq!(fs::metadata(&file).unwrap().mode() & 0o777, mode);
             assert_eq!(fs::read(&file).unwrap(), b"data");
         }
+    }
+
+    #[test]
+    fn conditional_save_preserves_a_concurrent_creation_or_edit() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("settings.json");
+        write_bytes(&file, b"user save", 0o644).unwrap();
+        for previous in [None, Some("old version")] {
+            assert!(write_bytes_if_unchanged(&file, b"generated save", 0o644, previous).is_err());
+            assert_eq!(fs::read(&file).unwrap(), b"user save");
+        }
+        write_bytes_if_unchanged(&file, b"merged save", 0o644, Some("user save")).unwrap();
+        assert_eq!(fs::read(&file).unwrap(), b"merged save");
     }
 
     #[test]

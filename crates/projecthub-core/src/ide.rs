@@ -13,7 +13,7 @@ use crate::{
     error::{CoreError, invalid, io_error},
     podman_spec::{exec_args, mount_path, strings, with_ros},
     probe::HostEnvironment,
-    registry::{ProjectEntry, private_dir, write_bytes},
+    registry::{ProjectEntry, private_dir, write_bytes, write_bytes_if_unchanged},
     runner::CommandRunner,
 };
 
@@ -176,10 +176,12 @@ fn install_profile(entry: &ProjectEntry, data: &str) -> Result<(), CoreError> {
         Err(err) => return Err(io_error("Create VS Code settings directory", &dir, err)),
     }
     let path = dir.join("settings.json");
-    let (text, mode) = match fs::symlink_metadata(&path) {
+    let (previous, mode) = match fs::symlink_metadata(&path) {
         Ok(meta) if meta.is_file() => (
-            fs::read_to_string(&path)
-                .map_err(|err| io_error("Read VS Code settings", &path, err))?,
+            Some(
+                fs::read_to_string(&path)
+                    .map_err(|err| io_error("Read VS Code settings", &path, err))?,
+            ),
             meta.permissions().mode() & 0o777,
         ),
         Ok(_) => {
@@ -188,12 +190,13 @@ fn install_profile(entry: &ProjectEntry, data: &str) -> Result<(), CoreError> {
                 path.display()
             )));
         }
-        Err(err) if err.kind() == io::ErrorKind::NotFound => ("{}\n".into(), 0o644),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => (None, 0o644),
         Err(err) => return Err(io_error("Inspect VS Code settings", &path, err)),
     };
-    let merged = merge_profile(&text, &path, &entry.name, &executable()?, data)?;
+    let text = previous.as_deref().unwrap_or("{}\n");
+    let merged = merge_profile(text, &path, &entry.name, &executable()?, data)?;
     if merged != text {
-        write_bytes(&path, merged.as_bytes(), mode)?;
+        write_bytes_if_unchanged(&path, merged.as_bytes(), mode, previous.as_deref())?;
     }
     Ok(())
 }

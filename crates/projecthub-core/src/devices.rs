@@ -10,7 +10,7 @@ use super::Hub;
 use crate::{
     config::{CONFIG_FILE, ProjectConfig},
     error::{CoreError, invalid, io_error},
-    registry::{ProjectEntry, write_bytes},
+    registry::{ProjectEntry, write_bytes_if_unchanged},
     runner::CommandRunner,
 };
 
@@ -287,12 +287,7 @@ fn edit_devices(
             "Could not preserve the other YAML settings; edit devices by hand",
         ));
     }
-    if fs::read_to_string(&path).map_err(|err| io_error("Read", &path, err))? != source {
-        return Err(invalid(
-            "projecthub.yaml changed while editing devices; retry the command",
-        ));
-    }
-    write_bytes(&path, edited.as_bytes(), meta.mode() & 0o777)
+    write_bytes_if_unchanged(&path, edited.as_bytes(), meta.mode() & 0o777, Some(&source))
 }
 
 #[cfg(test)]
