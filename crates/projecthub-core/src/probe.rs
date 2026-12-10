@@ -122,9 +122,8 @@ pub(crate) fn prepare_xauthority(
     hostname: &str,
     target: &Path,
 ) -> Result<PathBuf, CoreError> {
-    let Some(number) = local_display_number(display) else {
-        return Ok(source.to_owned());
-    };
+    let number = local_display_number(display)
+        .ok_or_else(|| invalid("Xauthority requires a local X11 display"))?;
     let data =
         fs::read(source).map_err(|err| io_error("Read X11 credentials from", source, err))?;
     let host_path = Path::new("/proc/sys/kernel/hostname");
@@ -147,9 +146,6 @@ pub(crate) fn prepare_xauthority(
             output.extend(hostname.as_bytes());
             output.extend(record.trailing);
         }
-    }
-    if output.is_empty() {
-        return Ok(source.to_owned());
     }
     let parent = target
         .parent()
@@ -417,6 +413,12 @@ mod tests {
         assert_eq!(record.host, b"phub-sample");
         assert_eq!(record.display, b"1");
         assert!(rest.is_empty());
+        let empty = dir.path().join("unmatched");
+        assert_eq!(
+            prepare_xauthority(&source, ":2", "phub-sample", &empty).unwrap(),
+            empty
+        );
+        assert!(fs::read(&empty).unwrap().is_empty());
         assert_eq!(fs::read(source).unwrap(), credentials);
     }
 
