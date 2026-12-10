@@ -116,8 +116,10 @@ phub tui
 `Containerfile` dışında elle kurulan sistem paketleri yeniden oluşturulan
 konteynerde sıfırlanır. `devices detach` kayıtlı yolu cihaz takılı değilken
 de kaldırabilir. `capabilities.usb_bus: true` ham USB veri yolunu bağlar.
-Bir cihaz listesi veya mevcut VS Code ayarları değiştirildiğinde önceki
-dosya aynı dizinde korunur. Komut bu dosyanın yolunu bildirir.
+Cihaz değişikliklerinde önceki `projecthub.yaml` aynı dizinde korunur.
+`--terminal-profile` mevcut VS Code ayarlarını değiştirirse önceki
+`settings.json` da korunur. Komut önceki dosyanın yolunu bildirir.
+ProjectHub bu dosyaları `Containerfile` derleme girdilerinden hariç tutar.
 
 `projecthub.yaml` içinde `image` veya `build` kullanın. `build.context` proje
 köküne, `build.containerfile` bağlama göre göreli olmalıdır. Kullanıcı

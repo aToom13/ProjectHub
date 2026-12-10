@@ -734,6 +734,7 @@ impl<R: CommandRunner> Hub<R> {
             return Ok(None);
         };
         let recipe = Recipe::read(&entry.workspace_path, build)?;
+        let ignore = recipe.ignore_file(&self.data)?;
         let tag = image_tag(entry);
         self.owned_build_exists(entry, &tag)?;
         private_dir(&self.data.join("builds"))?;
@@ -741,7 +742,7 @@ impl<R: CommandRunner> Hub<R> {
         notify(&format!("Building {tag}"));
         // Podman tracks COPY/ADD inputs and ignore rules when reusing cached layers.
         self.runner
-            .run_progress("podman", &recipe.args(entry, build)?)?
+            .run_progress("podman", &recipe.args(entry, build, ignore.path())?)?
             .checked("Build project image")?;
         Ok(Some(recipe.hash))
     }

@@ -38,7 +38,7 @@ pub enum CoreError {
         source: Box<CoreError>,
     },
     /// A state file was installed, but its containing directory could not be synced.
-    #[error("Sync directory {path}: {source}")]
+    #[error("State saved in {path}. Directory sync failed: {source}")]
     StateSync {
         /// State directory already containing the new file.
         path: PathBuf,
