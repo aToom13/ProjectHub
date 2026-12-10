@@ -22,8 +22,7 @@ use crate::{
     error::{CoreError, after_recovery, invalid, io_error},
     podman_spec::{mount_path, strings},
     registry::{
-        ProjectEntry, Registry, SYNC_DIRECTORY, lock_registry, open_lock, private_dir, read_json,
-        write_json,
+        ProjectEntry, Registry, lock_registry, open_lock, private_dir, read_json, write_json,
     },
     runner::CommandRunner,
 };
@@ -354,6 +353,8 @@ impl<R: CommandRunner> Hub<R> {
     ///
     /// # Errors
     /// Rejects invalid archives and existing project names, images or target paths.
+    /// [`CoreError::ImportPublished`] means the workspace and registration are available,
+    /// but syncing the registry directory failed after persistence.
     pub fn import_project(
         &self,
         archive: &Path,
@@ -509,13 +510,7 @@ impl<R: CommandRunner> Hub<R> {
             registry.projects.push(entry);
             if let Err(err) = registry.save(&self.data) {
                 // Atomic persistence can report a directory sync error after publishing.
-                if matches!(
-                    err,
-                    CoreError::Io {
-                        action: SYNC_DIRECTORY,
-                        ..
-                    }
-                ) {
+                if matches!(err, CoreError::StateSync { .. }) {
                     return Err(CoreError::ImportPublished {
                         workspace: destination.to_owned(),
                         source: Box::new(err),

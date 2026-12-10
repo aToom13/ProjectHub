@@ -264,7 +264,7 @@ pub(crate) fn write_json(path: &Path, data: &impl Serialize) -> Result<(), CoreE
 }
 
 pub(crate) fn write_bytes(path: &Path, bytes: &[u8], mode: u32) -> Result<(), CoreError> {
-    stage_bytes(path, bytes, mode)?
+    stage_bytes(path, bytes, mode, "tmp")?
         .persist(path)
         .map_err(|err| io_error("Replace", path, err.error))?;
     sync_parent(path)
@@ -275,13 +275,14 @@ pub(crate) fn write_bytes_if_unchanged(
     bytes: &[u8],
     mode: u32,
     original: Option<&str>,
-) -> Result<(), CoreError> {
-    let staged = stage_bytes(path, bytes, mode)?;
+) -> Result<Option<PathBuf>, CoreError> {
+    let staged = stage_bytes(path, bytes, mode, "phub-previous")?;
     let Some(original) = original else {
         staged
             .persist_noclobber(path)
             .map_err(|err| io_error("Create", path, err.error))?;
-        return sync_parent(path);
+        sync_parent(path)?;
+        return Ok(None);
     };
 
     let generated = staged
@@ -291,7 +292,11 @@ pub(crate) fn write_bytes_if_unchanged(
     let mut exchanged = staged.into_temp_path();
     exchange_files(&exchanged, path)?;
     if file_matches(&exchanged, original.as_bytes(), mode).unwrap_or(false) {
-        return sync_parent(path);
+        // A process with the old inode open can still finish writing through that handle.
+        // Keep its inode reachable without overwriting the new configuration.
+        exchanged.disable_cleanup(true);
+        sync_parent(path)?;
+        return Ok(Some(exchanged.to_path_buf()));
     }
 
     // The exchange captures exactly what was present at replacement. Restore it if the
@@ -304,7 +309,7 @@ pub(crate) fn write_bytes_if_unchanged(
     if generated_at(path) && exchange_files(&exchanged, path).is_ok() && generated_at(&exchanged) {
         sync_parent(path)?;
         return Err(invalid(format!(
-            "{} changed during the update. Your edit was restored.",
+            "Retained the competing save at {}. Retry the ProjectHub update.",
             path.display()
         )));
     }
@@ -327,12 +332,17 @@ fn exchange_files(left: &Path, right: &Path) -> Result<(), CoreError> {
         .map_err(|err| io_error("Exchange saved version at", right, err.into()))
 }
 
-fn stage_bytes(path: &Path, bytes: &[u8], mode: u32) -> Result<tempfile::NamedTempFile, CoreError> {
+fn stage_bytes(
+    path: &Path,
+    bytes: &[u8],
+    mode: u32,
+    label: &str,
+) -> Result<tempfile::NamedTempFile, CoreError> {
     let parent = path
         .parent()
         .ok_or_else(|| invalid("State file has no parent directory"))?;
     let prefix = format!(
-        "{}.tmp.{}.",
+        "{}.{label}.{}.",
         path.file_name()
             .and_then(|name| name.to_str())
             .unwrap_or("state"),
@@ -352,15 +362,16 @@ fn stage_bytes(path: &Path, bytes: &[u8], mode: u32) -> Result<tempfile::NamedTe
     Ok(tmp)
 }
 
-pub(crate) const SYNC_DIRECTORY: &str = "Sync directory";
-
 fn sync_parent(path: &Path) -> Result<(), CoreError> {
     let parent = path
         .parent()
         .ok_or_else(|| invalid("State file has no parent directory"))?;
     File::open(parent)
         .and_then(|dir| dir.sync_all())
-        .map_err(|err| io_error(SYNC_DIRECTORY, parent, err))
+        .map_err(|source| CoreError::StateSync {
+            path: parent.to_owned(),
+            source,
+        })
 }
 
 pub(crate) fn find_workspace(directory: &Path) -> Result<Option<&Path>, CoreError> {
@@ -402,6 +413,22 @@ mod tests {
         }
         write_bytes_if_unchanged(&file, b"merged save", 0o644, Some("user save")).unwrap();
         assert_eq!(fs::read(&file).unwrap(), b"merged save");
+    }
+
+    #[test]
+    fn replacing_settings_keeps_an_open_writers_original_inode_reachable() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        write_bytes(&path, b"original", 0o644).unwrap();
+        let mut writer = File::options().write(true).open(&path).unwrap();
+        let backup = write_bytes_if_unchanged(&path, b"merged", 0o644, Some("original"))
+            .unwrap()
+            .unwrap();
+        writer.set_len(0).unwrap();
+        writer.write_all(b"late save").unwrap();
+        writer.sync_all().unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"merged");
+        assert_eq!(fs::read(&backup).unwrap(), b"late save");
     }
 
     #[test]

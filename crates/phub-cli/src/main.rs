@@ -569,7 +569,7 @@ fn run() -> Result<i32> {
             DeviceCommand::Attach(args) => {
                 let (name, path) = args.target();
                 let entry = resolve(name)?;
-                let path = hub.attach_device(&entry, path)?;
+                let path = hub.attach_device(&entry, path, output)?;
                 writeln!(
                     out,
                     "Configured {} for {}. Run 'phub apply {}'.",
@@ -581,7 +581,7 @@ fn run() -> Result<i32> {
             DeviceCommand::Detach(args) => {
                 let (name, path) = args.target();
                 let entry = resolve(name)?;
-                if hub.detach_device(&entry, path)? {
+                if hub.detach_device(&entry, path, output)? {
                     writeln!(
                         out,
                         "Removed {} from {}. Run 'phub apply {}'.",

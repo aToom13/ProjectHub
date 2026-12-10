@@ -37,6 +37,15 @@ pub enum CoreError {
         #[source]
         source: Box<CoreError>,
     },
+    /// A state file was installed, but its containing directory could not be synced.
+    #[error("Sync directory {path}: {source}")]
+    StateSync {
+        /// State directory already containing the new file.
+        path: PathBuf,
+        /// Original filesystem error.
+        #[source]
+        source: io::Error,
+    },
     /// An input violates the ProjectHub configuration contract.
     #[error("{0}")]
     Invalid(String),

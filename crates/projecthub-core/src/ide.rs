@@ -61,9 +61,12 @@ impl<R: CommandRunner> Hub<R> {
         {
             let _lock = self.lock_project(entry)?;
             let config = self.load_config(entry)?;
-            self.ensure_started(entry, &config, &mut self.host()?, notify)?;
-            if profile {
-                install_profile(entry, mount_path(&self.data)?)?;
+            self.ensure_started(entry, &config, &mut self.host()?, &notify)?;
+            if profile && let Some(backup) = install_profile(entry, mount_path(&self.data)?)? {
+                notify(&format!(
+                    "Previous editor settings preserved at {}",
+                    backup.display()
+                ));
             }
         }
         let path = entry
@@ -166,7 +169,7 @@ fn shell_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }
 
-fn install_profile(entry: &ProjectEntry, data: &str) -> Result<(), CoreError> {
+fn install_profile(entry: &ProjectEntry, data: &str) -> Result<Option<PathBuf>, CoreError> {
     let dir = entry.workspace_path.join(".vscode");
     match fs::create_dir(&dir) {
         Ok(()) => {}
@@ -196,9 +199,9 @@ fn install_profile(entry: &ProjectEntry, data: &str) -> Result<(), CoreError> {
     let text = previous.as_deref().unwrap_or("{}\n");
     let merged = merge_profile(text, &path, &entry.name, &executable()?, data)?;
     if merged != text {
-        write_bytes_if_unchanged(&path, merged.as_bytes(), mode, previous.as_deref())?;
+        return write_bytes_if_unchanged(&path, merged.as_bytes(), mode, previous.as_deref());
     }
-    Ok(())
+    Ok(None)
 }
 
 fn merge_profile(

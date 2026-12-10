@@ -165,7 +165,12 @@ impl<R: CommandRunner> Hub<R> {
     ///
     /// # Errors
     /// Fails if the device is unavailable, inaccessible or the configuration cannot be updated.
-    pub fn attach_device(&self, entry: &ProjectEntry, path: &Path) -> Result<PathBuf, CoreError> {
+    pub fn attach_device(
+        &self,
+        entry: &ProjectEntry,
+        path: &Path,
+        notify: impl Fn(&str),
+    ) -> Result<PathBuf, CoreError> {
         let _lock = self.lock_project(entry)?;
         let config = self.load_config(entry)?;
         let devices = scan()?;
@@ -190,7 +195,7 @@ impl<R: CommandRunner> Hub<R> {
             )));
         }
         if !config.devices.contains(&device.path) {
-            edit_devices(entry, &config.devices, &device.path, true)?;
+            edit_devices(entry, &config.devices, &device.path, true, notify)?;
         }
         Ok(device.path)
     }
@@ -199,13 +204,18 @@ impl<R: CommandRunner> Hub<R> {
     ///
     /// # Errors
     /// Returns errors reading or updating the project configuration.
-    pub fn detach_device(&self, entry: &ProjectEntry, path: &Path) -> Result<bool, CoreError> {
+    pub fn detach_device(
+        &self,
+        entry: &ProjectEntry,
+        path: &Path,
+        notify: impl Fn(&str),
+    ) -> Result<bool, CoreError> {
         let _lock = self.lock_project(entry)?;
         let config = self.load_config(entry)?;
         if !config.devices.iter().any(|device| device == path) {
             return Ok(false);
         }
-        edit_devices(entry, &config.devices, path, false)?;
+        edit_devices(entry, &config.devices, path, false, notify)?;
         Ok(true)
     }
 }
@@ -215,6 +225,7 @@ fn edit_devices(
     devices: &[PathBuf],
     device: &Path,
     attach: bool,
+    notify: impl Fn(&str),
 ) -> Result<(), CoreError> {
     let path = entry.workspace_path.join(CONFIG_FILE);
     let meta = fs::symlink_metadata(&path)
@@ -287,7 +298,15 @@ fn edit_devices(
             "Could not preserve the other YAML settings; edit devices by hand",
         ));
     }
-    write_bytes_if_unchanged(&path, edited.as_bytes(), meta.mode() & 0o777, Some(&source))
+    if let Some(backup) =
+        write_bytes_if_unchanged(&path, edited.as_bytes(), meta.mode() & 0o777, Some(&source))?
+    {
+        notify(&format!(
+            "Previous project configuration preserved at {}",
+            backup.display()
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -303,11 +322,11 @@ mod tests {
         let config = ProjectConfig::load(temp.path()).unwrap();
         let entry = ProjectEntry::new(&config, temp.path().to_owned(), &[]).unwrap();
         let camera = Path::new("/dev/video0");
-        edit_devices(&entry, &[], camera, true).unwrap();
-        assert!(edit_devices(&entry, &[], camera, true).is_err());
+        edit_devices(&entry, &[], camera, true, |_| {}).unwrap();
+        assert!(edit_devices(&entry, &[], camera, true, |_| {}).is_err());
         let updated = ProjectConfig::load(temp.path()).unwrap();
         assert_eq!(updated.devices, [camera]);
-        edit_devices(&entry, &updated.devices, camera, false).unwrap();
+        edit_devices(&entry, &updated.devices, camera, false, |_| {}).unwrap();
         let text = fs::read_to_string(&path).unwrap();
         assert!(text.contains("# project notes") && text.contains("# pass-through devices"));
         assert!(text.contains("env: {MODE: audit}"));
