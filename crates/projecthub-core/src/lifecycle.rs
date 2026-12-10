@@ -451,6 +451,10 @@ impl<R: CommandRunner> Hub<R> {
     /// Stop a running container while preserving its writable layer and isolated home.
     pub fn stop(&self, entry: &ProjectEntry) -> Result<(), CoreError> {
         let _lock = self.lock_project(entry)?;
+        self.stop_runtime(entry)
+    }
+
+    fn stop_runtime(&self, entry: &ProjectEntry) -> Result<(), CoreError> {
         if self.meta(entry)?.is_some_and(|meta| meta.pod)
             && let Some(pod) = self.pod_id(entry)?
         {
@@ -498,9 +502,18 @@ impl<R: CommandRunner> Hub<R> {
         let build_hash = self.prepare_image(entry, &config, true, &notify)?;
         self.prepare_service_images(&config, None, &notify)?;
         self.remove_runtime(entry)?;
-        let (id, meta) = self.create_runtime(entry, &config, &mut host, build_hash, None)?;
-        self.start_runtime(entry, &config, &host, (&id, false), meta, notify)?;
-        Ok(())
+        let runtime = self.create_runtime(entry, &config, &mut host, build_hash, None);
+        if let Err(err) = runtime.and_then(|(id, meta)| {
+            self.start_runtime(entry, &config, &host, (&id, false), meta, notify)
+        }) {
+            self.stop_runtime(entry).map_err(|stop| {
+                invalid(format!(
+                    "{err}. Stopping the incomplete environment also failed: {stop}"
+                ))
+            })?;
+            return Err(err);
+        }
+        self.retire_seed(entry)
     }
 
     /// Remove the environment, workspace and registry entry.
@@ -928,13 +941,17 @@ impl<R: CommandRunner> Hub<R> {
             return Ok(None);
         }
         exists.checked("Check container existence")?;
+        self.inspect_owned(entry, &entry.container_name).map(Some)
+    }
+
+    fn inspect_owned(&self, entry: &ProjectEntry, name: &str) -> Result<Container, CoreError> {
         let output = self
             .capture(&strings([
                 "container",
                 "inspect",
                 "--format",
                 "{{json .}}",
-                &entry.container_name,
+                name,
             ]))?
             .checked("Inspect container")?;
         let container: Container = parse_output(output.stdout.trim(), "podman container inspect")?;
@@ -944,10 +961,10 @@ impl<R: CommandRunner> Hub<R> {
         {
             return Err(invalid(format!(
                 "Container {} is not owned by this project",
-                entry.container_name
+                name
             )));
         }
-        Ok(Some(container))
+        Ok(container)
     }
 
     fn remove_runtime(&self, entry: &ProjectEntry) -> Result<(), CoreError> {

@@ -45,7 +45,7 @@ impl Recipe {
         let mut hasher = Sha256::new();
         for (name, value) in &build.args {
             for field in [name, value] {
-                hasher.update(field.len().to_le_bytes());
+                hasher.update((field.len() as u64).to_le_bytes());
                 hasher.update(field.as_bytes());
             }
         }

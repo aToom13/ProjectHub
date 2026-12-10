@@ -8,8 +8,9 @@ use std::{
 
 use super::Hub;
 use crate::{
+    config::{CONFIG_FILE, ProjectConfig},
     error::{CoreError, invalid, io_error},
-    registry::ProjectEntry,
+    registry::{ProjectEntry, write_bytes},
     runner::CommandRunner,
 };
 
@@ -166,7 +167,7 @@ impl<R: CommandRunner> Hub<R> {
     /// Fails if the device is unavailable, inaccessible or the configuration cannot be updated.
     pub fn attach_device(&self, entry: &ProjectEntry, path: &Path) -> Result<PathBuf, CoreError> {
         let _lock = self.lock_project(entry)?;
-        let mut config = self.load_config(entry)?;
+        let config = self.load_config(entry)?;
         let devices = scan()?;
         let device = devices
             .into_iter()
@@ -184,8 +185,7 @@ impl<R: CommandRunner> Hub<R> {
             )));
         }
         if !config.devices.contains(&device.path) {
-            config.devices.push(device.path.clone());
-            config.replace(&entry.workspace_path)?;
+            edit_devices(entry, &config.devices, &device.path, true)?;
         }
         Ok(device.path)
     }
@@ -196,15 +196,98 @@ impl<R: CommandRunner> Hub<R> {
     /// Returns errors reading or updating the project configuration.
     pub fn detach_device(&self, entry: &ProjectEntry, path: &Path) -> Result<bool, CoreError> {
         let _lock = self.lock_project(entry)?;
-        let mut config = self.load_config(entry)?;
-        let count = config.devices.len();
-        config.devices.retain(|device| device != path);
-        if config.devices.len() == count {
+        let config = self.load_config(entry)?;
+        if !config.devices.iter().any(|device| device == path) {
             return Ok(false);
         }
-        config.replace(&entry.workspace_path)?;
+        edit_devices(entry, &config.devices, path, false)?;
         Ok(true)
     }
+}
+
+fn edit_devices(
+    entry: &ProjectEntry,
+    devices: &[PathBuf],
+    device: &Path,
+    attach: bool,
+) -> Result<(), CoreError> {
+    let path = entry.workspace_path.join(CONFIG_FILE);
+    let meta = fs::symlink_metadata(&path)
+        .map_err(|err| io_error("Inspect device configuration at", &path, err))?;
+    if !meta.is_file() {
+        return Err(invalid(
+            "Device editing requires a regular projecthub.yaml file",
+        ));
+    }
+    let source = fs::read_to_string(&path).map_err(|err| io_error("Read", &path, err))?;
+    let parse = |source: &str| {
+        serde_yaml_ng::from_str::<ProjectConfig>(source).map_err(|source| CoreError::Yaml {
+            path: path.clone(),
+            source,
+        })
+    };
+    let mut expected = parse(&source)?;
+    if expected.name != entry.name || expected.devices != devices {
+        return Err(invalid(
+            "projecthub.yaml changed while editing devices; retry the command",
+        ));
+    }
+    let device_text = device
+        .to_str()
+        .ok_or_else(|| invalid("Device path must be UTF-8"))?;
+    let doc: yaml_edit::Document = source
+        .parse()
+        .map_err(|err| invalid(format!("Could not edit {}: {err}", path.display())))?;
+    let mapping = doc
+        .as_mapping()
+        .ok_or_else(|| invalid("projecthub.yaml must be a mapping"))?;
+    if attach {
+        expected.devices.push(device.to_owned());
+    } else {
+        expected.devices.retain(|item| item != device);
+    }
+    if let Some(sequence) = mapping.get_sequence("devices")
+        && !expected.devices.is_empty()
+    {
+        if attach {
+            sequence.push(device_text);
+        } else {
+            for (index, existing) in devices.iter().enumerate().rev() {
+                if existing == device {
+                    sequence.remove(index);
+                }
+            }
+        }
+    } else {
+        let values = expected
+            .devices
+            .iter()
+            .map(|path| {
+                let path = path
+                    .to_str()
+                    .ok_or_else(|| invalid("Device path must be UTF-8"))?;
+                Ok(yaml_edit::YamlValue::scalar(path))
+            })
+            .collect::<Result<Vec<_>, CoreError>>()?;
+        mapping.set("devices", yaml_edit::YamlValue::Sequence(values));
+    }
+    let edited = doc.to_string();
+    let actual = parse(&edited)?;
+    actual.validate()?;
+    if actual.digest()? != expected.digest()?
+        || actual.name != expected.name
+        || actual.template != expected.template
+    {
+        return Err(invalid(
+            "Could not preserve the other YAML settings; edit devices by hand",
+        ));
+    }
+    if fs::read_to_string(&path).map_err(|err| io_error("Read", &path, err))? != source {
+        return Err(invalid(
+            "projecthub.yaml changed while editing devices; retry the command",
+        ));
+    }
+    write_bytes(&path, edited.as_bytes(), meta.mode() & 0o777)
 }
 
 #[cfg(test)]

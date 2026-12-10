@@ -37,9 +37,10 @@ rewrite() {
     target=$1
     program=$2
     temp=$(mktemp "${target}.phub.XXXXXX")
-    if awk -F: -v OFS=: "$program" "$target" > "$temp" &&
-        chmod --reference="$target" "$temp" &&
-        chown --reference="$target" "$temp" &&
+    if mode=$(stat -c '%a' "$target") && owner=$(stat -c '%u:%g' "$target") &&
+        awk -F: -v OFS=: "$program" "$target" > "$temp" &&
+        chown "$owner" "$temp" &&
+        chmod "$mode" "$temp" &&
         mv -f "$temp" "$target"; then
         return
     fi

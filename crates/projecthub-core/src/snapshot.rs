@@ -29,6 +29,8 @@ pub(super) struct Seed {
     pub(super) services: BTreeMap<String, String>,
     pub(super) build_hash: Option<String>,
     digest: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    retired: bool,
 }
 
 impl Seed {
@@ -105,6 +107,16 @@ impl<R: CommandRunner> Hub<R> {
                 output.display()
             )));
         }
+        let parent = output
+            .parent()
+            .filter(|path| !path.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        if !parent.is_dir() {
+            return Err(invalid(format!(
+                "Archive output directory does not exist: {}",
+                parent.display()
+            )));
+        }
         let previous = self.inspect(entry)?;
         if previous.is_some() && is_drifted(self.meta(entry)?.as_ref(), &config, entry)? {
             return Err(invalid(
@@ -179,6 +191,7 @@ impl<R: CommandRunner> Hub<R> {
             services,
             build_hash: self.meta(entry)?.and_then(|meta| meta.build_hash),
             digest: config.digest()?,
+            retired: false,
         };
         let mut manifest = Bundle {
             version: 1,
@@ -196,7 +209,8 @@ impl<R: CommandRunner> Hub<R> {
             }
             for (service, image) in &seed.services {
                 let name = format!("phub-svc-{}-{service}", entry.id);
-                self.commit_image(&name, image)?;
+                let service = self.inspect_owned(entry, &name)?;
+                self.commit_image(&service.id, image)?;
             }
             let mut args = strings([
                 "save",
@@ -262,26 +276,6 @@ impl<R: CommandRunner> Hub<R> {
         let workspace = workspace_stage.path().join("workspace");
         fs::create_dir(&workspace)
             .map_err(|err| io_error("Create staged workspace", &workspace, err))?;
-        self.unpack_tree(&source_archive, &workspace)?;
-        let config_path = workspace.join(CONFIG_FILE);
-        if !fs::symlink_metadata(&config_path).is_ok_and(|meta| meta.is_file()) {
-            return Err(invalid("Archive is missing a regular projecthub.yaml"));
-        }
-        let config = ProjectConfig::load(&workspace)?;
-        if config.digest()? != manifest.seed.digest
-            || config.services.keys().ne(manifest.seed.services.keys())
-            || config
-                .build
-                .as_ref()
-                .map(|build| Recipe::read(&workspace, build).map(|recipe| recipe.hash))
-                .transpose()?
-                != manifest.seed.build_hash
-        {
-            return Err(invalid(
-                "Archived configuration does not match the image manifest",
-            ));
-        }
-        self.check_registration(&Registry::load(&self.data)?, &config.name, &destination)?;
         let environments = self.data.join("envs");
         private_dir(&environments)?;
         let data_stage = tempfile::tempdir_in(&environments)
@@ -289,6 +283,26 @@ impl<R: CommandRunner> Hub<R> {
         let data = data_stage.path().join("data");
         private_dir(&data)?;
         let imported = (|| {
+            self.unpack_tree(&source_archive, &workspace)?;
+            let config_path = workspace.join(CONFIG_FILE);
+            if !fs::symlink_metadata(&config_path).is_ok_and(|meta| meta.is_file()) {
+                return Err(invalid("Archive is missing a regular projecthub.yaml"));
+            }
+            let config = ProjectConfig::load(&workspace)?;
+            if config.digest()? != manifest.seed.digest
+                || config.services.keys().ne(manifest.seed.services.keys())
+                || config
+                    .build
+                    .as_ref()
+                    .map(|build| Recipe::read(&workspace, build).map(|recipe| recipe.hash))
+                    .transpose()?
+                    != manifest.seed.build_hash
+            {
+                return Err(invalid(
+                    "Archived configuration does not match the image manifest",
+                ));
+            }
+            self.check_registration(&Registry::load(&self.data)?, &config.name, &destination)?;
             self.unpack_tree(&data_archive, &data)?;
             private_dir(&data.join("home"))?;
             for image in manifest.seed.images() {
@@ -314,11 +328,10 @@ impl<R: CommandRunner> Hub<R> {
             }
         })();
         // Rootless namespace owners may differ from the current user's UID.
-        if imported.is_err() && data.exists() {
-            let _ = self.remove_tree(&data);
-        }
-        if imported.is_err() && workspace.exists() {
-            let _ = self.remove_tree(&workspace);
+        if let Err(err) = imported {
+            let home_cleanup = self.remove_tree(&data);
+            let workspace_cleanup = self.remove_tree(&workspace);
+            return finish_after(Err(err), finish_after(home_cleanup, workspace_cleanup));
         }
         imported
     }
@@ -482,7 +495,7 @@ impl<R: CommandRunner> Hub<R> {
         let Some(seed) = read_json::<Seed>(&self.seed_path(entry))? else {
             return Ok(None);
         };
-        if seed.digest != config.digest()? {
+        if seed.retired || seed.digest != config.digest()? {
             return Ok(None);
         }
         if let Some(build) = &config.build {
@@ -499,6 +512,17 @@ impl<R: CommandRunner> Hub<R> {
             }
         }
         Ok(Some(seed))
+    }
+
+    pub(super) fn retire_seed(&self, entry: &ProjectEntry) -> Result<(), CoreError> {
+        let path = self.seed_path(entry);
+        if let Some(mut seed) = read_json::<Seed>(&path)?
+            && !seed.retired
+        {
+            seed.retired = true;
+            write_json(&path, &seed)?;
+        }
+        Ok(())
     }
 
     pub(super) fn remove_snapshot_state(&self, entry: &ProjectEntry) -> Result<(), CoreError> {
@@ -679,6 +703,7 @@ fn read_bundle(path: &Path, stage: &Path) -> Result<Bundle, CoreError> {
 fn validate_manifest(manifest: &Bundle) -> Result<(), CoreError> {
     let transfer = &manifest.transfer;
     if manifest.version != 1
+        || manifest.seed.retired
         || transfer.len() != 32
         || !transfer.bytes().all(|c| c.is_ascii_hexdigit())
         || manifest.seed.main_image != transfer_image(transfer, "main")
@@ -706,32 +731,57 @@ fn validate_images(path: &Path, seed: &Seed) -> Result<(), CoreError> {
     }
     let mut archive = tar::Archive::new(open(path)?);
     let archive_err = |err| io_error("Read OCI image archive", path, err);
+    let mut entries = BTreeSet::new();
+    let mut manifest = None;
     for entry in archive.entries().map_err(archive_err)? {
         let entry = entry.map_err(archive_err)?;
-        if entry.path().map_err(archive_err)?.as_ref() != Path::new("manifest.json") {
+        let path = normal_path(&entry.path().map_err(archive_err)?)?;
+        if !entries.insert(path.clone()) {
+            return Err(invalid("Duplicate file in OCI image archive"));
+        }
+        let kind = entry.header().entry_type();
+        if kind.is_symlink() {
+            let link = entry
+                .link_name()
+                .map_err(archive_err)?
+                .ok_or_else(|| invalid("Missing OCI layer link"))?;
+            let mut parts = link.components();
+            // Podman writes legacy Docker layer links in HASH/layer.tar pointing to ../HASH.tar.
+            if path.components().count() != 2
+                || path.file_name().is_none_or(|name| name != "layer.tar")
+                || !matches!((parts.next(), parts.next(), parts.next()),
+                    (Some(Component::ParentDir), Some(Component::Normal(name)), None)
+                        if Path::new(name).extension().is_some_and(|ext| ext == "tar"))
+            {
+                return Err(invalid("Unexpected link in OCI image archive"));
+            }
+        } else if !kind.is_file() && !kind.is_dir() {
+            return Err(invalid("Unsupported file type in OCI image archive"));
+        }
+        if path != Path::new("manifest.json") {
             continue;
         }
-        if !entry.header().entry_type().is_file() || entry.size() > 1024 * 1024 {
+        if !kind.is_file() || entry.size() > 1024 * 1024 {
             break;
         }
-        let contents: Vec<Image> =
-            serde_json::from_reader(entry).map_err(|source| CoreError::Json {
-                path: path.to_owned(),
-                source,
-            })?;
-        let expected = seed.images().collect::<BTreeSet<_>>();
-        let actual = contents
-            .iter()
-            .flat_map(|image| image.repo_tags.iter().map(String::as_str))
-            .collect::<BTreeSet<_>>();
-        if actual != expected {
-            return Err(invalid(
-                "Archived OCI image tags do not match the project manifest",
-            ));
-        }
-        return Ok(());
+        manifest = Some(
+            serde_json::from_reader::<_, Vec<Image>>(entry)
+                .map_err(|source| CoreError::Json { path, source })?,
+        );
     }
-    Err(invalid("Archived OCI image manifest is missing or invalid"))
+    let contents =
+        manifest.ok_or_else(|| invalid("Archived OCI image manifest is missing or invalid"))?;
+    let expected = seed.images().collect::<BTreeSet<_>>();
+    let actual = contents
+        .iter()
+        .flat_map(|image| image.repo_tags.iter().map(String::as_str))
+        .collect::<BTreeSet<_>>();
+    if actual != expected {
+        return Err(invalid(
+            "Archived OCI image tags do not match the project manifest",
+        ));
+    }
+    Ok(())
 }
 
 fn normal_path(path: &Path) -> Result<PathBuf, CoreError> {

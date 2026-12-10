@@ -371,7 +371,7 @@ fn desktop_entry(
     .join(" ");
     let label = desktop_value(label);
     let mut text = format!(
-        "[Desktop Entry]\nVersion=1.0\nType=Application\nName={label} ({})\nExec={exec}\nTerminal=false\nCategories=Development;Science;\nX-ProjectHub-Id={}\n",
+        "[Desktop Entry]\nVersion=1.0\nType=Application\nName={label} ({})\nExec={exec}\nTerminal=false\nCategories=Development;\nX-ProjectHub-Id={}\n",
         entry.name, entry.id
     );
     if let Some(icon) = icon {
@@ -404,4 +404,80 @@ fn exec_word(word: &str) -> Result<String, CoreError> {
 
 fn desktop_value(value: &str) -> String {
     value.replace('\\', "\\\\")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runner::CommandOutput;
+
+    struct AbsentRuntime;
+
+    impl CommandRunner for AbsentRuntime {
+        fn run_capture(
+            &self,
+            _program: &str,
+            _args: &[String],
+        ) -> Result<CommandOutput, CoreError> {
+            Ok(CommandOutput {
+                exit_code: 1,
+                stdout: String::new(),
+                stderr: String::new(),
+            })
+        }
+
+        fn run_streaming(&self, _program: &str, _args: &[String]) -> Result<i32, CoreError> {
+            Err(invalid("Unexpected streaming command in cleanup"))
+        }
+    }
+
+    #[test]
+    fn clean_removes_tracked_launcher_and_icon_but_keeps_sources() {
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("data");
+        let hub = Hub::with_runner(AbsentRuntime, root.path(), &data).unwrap();
+        let workspace = root.path().join("work");
+        let project = hub
+            .create("robot", &workspace, &Default::default(), |_| {})
+            .unwrap();
+        let environment = hub.env_dir(&project);
+        let desktop = root.path().join(filename(&project, "demo"));
+        let dir = environment.join("icons");
+        private_dir(&dir).unwrap();
+        let icon = dir.join("demo.svg");
+        fs::write(&icon, b"<svg/>").unwrap();
+        let options = AppOptions {
+            program: "demo",
+            args: &["100% $safe".into()],
+            label: None,
+            icon: None,
+        };
+        let content = desktop_entry(
+            &project,
+            &options,
+            "/usr/bin/phub",
+            &data,
+            "Demo",
+            Some(&icon),
+        )
+        .unwrap();
+        assert!(content.contains("100%%"));
+        fs::write(&desktop, content).unwrap();
+        write_json(
+            &environment.join("exports.json"),
+            &BTreeMap::from([(
+                "demo",
+                ExportedApp {
+                    label: "Demo".into(),
+                    desktop: desktop.clone(),
+                },
+            )]),
+        )
+        .unwrap();
+        hub.clean(&project).unwrap();
+        assert!(!desktop.exists());
+        assert!(!icon.exists());
+        assert!(!environment.exists());
+        assert!(workspace.join(crate::config::CONFIG_FILE).is_file());
+    }
 }

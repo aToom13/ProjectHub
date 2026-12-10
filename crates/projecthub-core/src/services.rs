@@ -162,6 +162,10 @@ impl<R: CommandRunner> Hub<R> {
     }
 
     pub(super) fn pod_id(&self, entry: &ProjectEntry) -> Result<Option<String>, CoreError> {
+        Ok(self.inspect_pod(entry)?.map(|pod| pod.id))
+    }
+
+    fn inspect_pod(&self, entry: &ProjectEntry) -> Result<Option<Pod>, CoreError> {
         let name = pod_name(entry);
         let output = self.capture(&strings(["pod", "exists", &name]))?;
         if output.exit_code == 1 {
@@ -184,12 +188,17 @@ impl<R: CommandRunner> Hub<R> {
         {
             return Err(invalid(format!("Pod {name} is not owned by this project")));
         }
-        Ok(Some(pod.id))
+        for member in &pod.containers {
+            if member.id != pod.infra_container_id {
+                self.inspect_owned(entry, &member.id)?;
+            }
+        }
+        Ok(Some(pod))
     }
 
     pub(super) fn remove_pod(&self, entry: &ProjectEntry) -> Result<(), CoreError> {
-        if let Some(pod) = self.pod_id(entry)? {
-            self.capture(&strings(["pod", "rm", "--force", "--ignore", &pod]))?
+        if let Some(pod) = self.inspect_pod(entry)? {
+            self.capture(&strings(["pod", "rm", "--force", "--ignore", &pod.id]))?
                 .checked("Remove project pod and sidecars")?;
         }
         Ok(())
@@ -209,6 +218,16 @@ fn pod_name(entry: &ProjectEntry) -> String {
 #[serde(rename_all = "PascalCase")]
 struct Pod {
     id: String,
+    #[serde(rename = "InfraContainerID", default)]
+    infra_container_id: String,
+    #[serde(default)]
+    containers: Vec<PodMember>,
     #[serde(default)]
     labels: BTreeMap<String, String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct PodMember {
+    id: String,
 }

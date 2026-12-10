@@ -19,4 +19,5 @@ tar.workspace = true
 thiserror.workspace = true
 time.workspace = true
 uuid.workspace = true
+yaml-edit.workspace = true
 zstd.workspace = true

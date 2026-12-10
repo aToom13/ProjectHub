@@ -24,6 +24,7 @@ thiserror = "2"
 time = { version = "0.3", features = ["formatting"] }
 tar = { version = "0.4.46", default-features = false }
 uuid = { version = "1", features = ["v4"] }
+yaml-edit = { version = "0.3.6", default-features = false }
 zstd = "0.13"
 
 [workspace.lints.rust]

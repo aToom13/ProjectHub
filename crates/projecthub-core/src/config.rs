@@ -167,14 +167,6 @@ impl ProjectConfig {
 
     /// Write a new configuration without replacing an existing file.
     pub(crate) fn write_new(&self, workspace: &Path) -> Result<(), CoreError> {
-        self.write(workspace, false)
-    }
-
-    pub(crate) fn replace(&self, workspace: &Path) -> Result<(), CoreError> {
-        self.write(workspace, true)
-    }
-
-    fn write(&self, workspace: &Path, replace: bool) -> Result<(), CoreError> {
         self.validate()?;
         let path = workspace.join(CONFIG_FILE);
         let text = serde_yaml_ng::to_string(self).map_err(|source| CoreError::Yaml {
@@ -186,12 +178,8 @@ impl ProjectConfig {
         file.write_all(text.as_bytes())
             .and_then(|()| file.as_file().sync_all())
             .map_err(|err| io_error("Write", &path, err))?;
-        if replace {
-            file.persist(&path)
-        } else {
-            file.persist_noclobber(&path)
-        }
-        .map_err(|err| io_error("Install configuration at", &path, err.error))?;
+        file.persist_noclobber(&path)
+            .map_err(|err| io_error("Install configuration at", &path, err.error))?;
         Ok(())
     }
 

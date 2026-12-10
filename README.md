@@ -132,8 +132,8 @@ phub import drone.phub.tar.zst --path ./restored-drone
 
 Arşivler proje dosyalarını, imajları, izole ev dizinini ve servis verilerini
 içerir. Dışa aktarım tutarlı kopya için çalışan ortamı geçici olarak durdurur.
-İçe aktarım aynı proje adını kullanır ve boş bir kayıt adı ile yeni bir hedef
-dizin gerektirir. Arşiv işlemleri için GNU `tar` gerekir.
+İçe aktarım aynı proje adını kullanır. Adın henüz kayıtlı olmaması ve hedef
+dizinin yeni olması gerekir. Arşiv işlemleri için GNU `tar` gerekir.
 
 `clean` masaüstü kısayollarını, ikonları, pod'u ve servis verilerini siler.
 `--prune-image` yerel derleme imajını da kaldırır. `delete` proje dosyalarını,

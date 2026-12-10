@@ -133,10 +133,11 @@ impl Dashboard {
 fn interact(hub: &Hub, state: &mut Dashboard) -> Result<Option<String>> {
     let mut screen = Screen::open().context("Open ProjectHub terminal")?;
     loop {
-        screen
+        let area = screen
             .0
             .draw(|frame| render(frame, state))
-            .context("Draw ProjectHub terminal")?;
+            .context("Draw ProjectHub terminal")?
+            .area;
         let Event::Key(key) = event::read().context("Read terminal input")? else {
             continue;
         };
@@ -145,6 +146,12 @@ fn interact(hub: &Hub, state: &mut Dashboard) -> Result<Option<String>> {
         }
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
             return Ok(None);
+        }
+        if area.width < 24 || area.height < 8 {
+            if matches!(key.code, KeyCode::Esc | KeyCode::Char('q')) {
+                return Ok(None);
+            }
+            continue;
         }
         if state.confirming {
             match key.code {
@@ -194,17 +201,38 @@ fn render(frame: &mut Frame<'_>, state: &mut Dashboard) {
     }
 
     let wide = area.width >= 76;
-    let footer_text = if state.confirming {
-        let name = state.selected().map_or("project", |project| &project.name);
-        format!("Clean {name}? Removes the container and isolated HOME. [y] Clean  [Esc] Cancel")
+    let mut bottom = if state.confirming {
+        vec![
+            Line::styled("Remove isolated HOME and runtime?", notice),
+            Line::styled("[y] Clean  [Esc] Cancel", notice),
+        ]
+    } else if area.width >= 68 {
+        vec![Line::styled(
+            "[↑↓] Select  [Enter] Shell  [s] Stop  [c] Clean  [r] Refresh  [Esc] Quit",
+            secondary,
+        )]
+    } else if area.width >= 47 {
+        vec![
+            Line::styled("[↑↓] Select  [Enter] Shell  [s] Stop", secondary),
+            Line::styled("[c] Clean  [r] Refresh  [Esc] Quit", secondary),
+        ]
     } else {
-        "[↑↓] Select  [Enter] Shell  [s] Stop  [c] Clean  [r] Refresh  [Esc] Quit".into()
+        vec![
+            Line::styled("[↑↓] Select [Esc] Quit", secondary),
+            Line::styled("[Enter] Shell [s] Stop", secondary),
+            Line::styled("[c] Clean [r] Refresh", secondary),
+        ]
     };
+    let action_rows = bottom
+        .iter()
+        .map(|line| {
+            u16::try_from(line.width())
+                .unwrap_or(u16::MAX)
+                .div_ceil(area.width)
+        })
+        .sum::<u16>();
     let status_lines = if state.message.is_some() { 2 } else { 0 };
-    let footer_rows = u16::try_from(footer_text.chars().count())
-        .unwrap_or(u16::MAX)
-        .div_ceil(area.width)
-        + status_lines;
+    let footer_rows = action_rows + status_lines;
     let [title, body, footer] = Layout::vertical([
         Constraint::Length(2),
         Constraint::Min(1),
@@ -222,7 +250,13 @@ fn render(frame: &mut Frame<'_>, state: &mut Dashboard) {
     );
 
     let [catalog, detail] = if wide {
-        Layout::horizontal([Constraint::Percentage(44), Constraint::Percentage(56)]).areas(body)
+        let [catalog, _, detail] = Layout::horizontal([
+            Constraint::Percentage(43),
+            Constraint::Length(2),
+            Constraint::Min(1),
+        ])
+        .areas(body);
+        [catalog, detail]
     } else {
         Layout::vertical([Constraint::Percentage(57), Constraint::Percentage(43)]).areas(body)
     };
@@ -245,7 +279,14 @@ fn render(frame: &mut Frame<'_>, state: &mut Dashboard) {
             if show_state {
                 ListItem::new(format!("{}  [{}]", project.name, project.state))
             } else {
-                ListItem::new(project.name.as_str())
+                let available = usize::from(catalog.width.saturating_sub(2));
+                if project.name.len() > available {
+                    let end = available.saturating_sub(1);
+                    // Project identifiers are ASCII by schema.
+                    ListItem::new(format!("{}…", &project.name[..end]))
+                } else {
+                    ListItem::new(project.name.as_str())
+                }
             }
         });
         let list = List::new(rows)
@@ -296,10 +337,6 @@ fn render(frame: &mut Frame<'_>, state: &mut Dashboard) {
             detail,
         );
     }
-    let mut bottom = vec![Line::styled(
-        footer_text,
-        if state.confirming { notice } else { secondary },
-    )];
     if let Some((error, message)) = &state.message {
         bottom.push(Line::styled(
             message.as_str(),
