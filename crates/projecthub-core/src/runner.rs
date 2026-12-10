@@ -1,0 +1,158 @@
+//! Injectable subprocess execution for Podman and diagnostic probes.
+
+use std::{
+    fs::File,
+    os::unix::process::ExitStatusExt,
+    process::{Command, ExitStatus, Stdio},
+};
+
+use crate::error::CoreError;
+
+/// A subprocess result with captured output.
+#[derive(Debug)]
+pub struct CommandOutput {
+    /// Exit status, or 128 plus the terminating signal.
+    pub exit_code: i32,
+    /// Standard output.
+    pub stdout: String,
+    /// Standard error.
+    pub stderr: String,
+}
+
+/// Execute host commands using captured or inherited streams.
+pub trait CommandRunner: Send + Sync {
+    /// Run without stdin and capture the output.
+    fn run_capture(&self, program: &str, args: &[String]) -> Result<CommandOutput, CoreError>;
+
+    /// Capture output while supplying an open directory as file descriptor zero.
+    fn run_capture_with_directory(
+        &self,
+        program: &str,
+        _args: &[String],
+        _directory: &File,
+    ) -> Result<CommandOutput, CoreError> {
+        Err(crate::error::invalid(format!(
+            "{program} runner cannot pass a directory descriptor"
+        )))
+    }
+
+    /// Run with the caller's stdin, stdout and stderr.
+    fn run_streaming(&self, program: &str, args: &[String]) -> Result<i32, CoreError>;
+
+    /// Run unattended and forward progress to the caller's stderr.
+    fn run_progress(&self, program: &str, args: &[String]) -> Result<CommandOutput, CoreError> {
+        self.run_capture(program, args)
+    }
+}
+
+/// Execute commands using the operating system.
+#[derive(Debug, Default)]
+pub struct SystemRunner;
+
+impl CommandRunner for SystemRunner {
+    fn run_capture(&self, program: &str, args: &[String]) -> Result<CommandOutput, CoreError> {
+        capture(program, args, Stdio::null())
+    }
+
+    fn run_capture_with_directory(
+        &self,
+        program: &str,
+        args: &[String],
+        directory: &File,
+    ) -> Result<CommandOutput, CoreError> {
+        let stdin = directory.try_clone().map_err(|source| CoreError::Execute {
+            program: program.into(),
+            source,
+        })?;
+        capture(program, args, Stdio::from(stdin))
+    }
+
+    fn run_streaming(&self, program: &str, args: &[String]) -> Result<i32, CoreError> {
+        host_command(program, args)
+            .args(args)
+            .status()
+            .map(exit_code)
+            .map_err(|source| CoreError::Execute {
+                program: program.into(),
+                source,
+            })
+    }
+
+    fn run_progress(&self, program: &str, args: &[String]) -> Result<CommandOutput, CoreError> {
+        let stderr = rustix::io::dup(std::io::stderr()).map_err(|source| CoreError::Execute {
+            program: program.into(),
+            source: source.into(),
+        })?;
+        let status = host_command(program, args)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(stderr))
+            .status()
+            .map_err(|source| CoreError::Execute {
+                program: program.into(),
+                source,
+            })?;
+        Ok(CommandOutput {
+            exit_code: exit_code(status),
+            stdout: String::new(),
+            stderr: String::new(),
+        })
+    }
+}
+
+fn capture(program: &str, args: &[String], stdin: Stdio) -> Result<CommandOutput, CoreError> {
+    let output = host_command(program, args)
+        .args(args)
+        .stdin(stdin)
+        .output()
+        .map_err(|source| CoreError::Execute {
+            program: program.into(),
+            source,
+        })?;
+    Ok(CommandOutput {
+        exit_code: exit_code(output.status),
+        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+    })
+}
+
+fn exit_code(status: ExitStatus) -> i32 {
+    status
+        .code()
+        .or_else(|| status.signal().map(|signal| 128 + signal))
+        .unwrap_or(1)
+}
+
+impl CommandOutput {
+    pub(crate) fn checked(self, operation: &'static str) -> Result<Self, CoreError> {
+        if self.exit_code == 0 {
+            return Ok(self);
+        }
+        let detail = if self.stderr.trim().is_empty() {
+            self.stdout.trim()
+        } else {
+            self.stderr.trim()
+        };
+        Err(CoreError::Command {
+            operation,
+            code: self.exit_code,
+            detail: if detail.is_empty() {
+                String::new()
+            } else {
+                format!(": {detail}")
+            },
+        })
+    }
+}
+
+fn host_command(program: &str, args: &[String]) -> Command {
+    let mut command = Command::new(program);
+    if program == "podman" {
+        command.arg("--remote=false");
+        // runc ignores the annotation used by keep-groups.
+        if args.first().is_some_and(|arg| arg == "create") {
+            command.arg("--runtime=crun");
+        }
+    }
+    command
+}

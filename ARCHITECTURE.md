@@ -41,7 +41,7 @@ Bu doküman ProjectHub'ın altında yatan kritik sistem kararlarını, alternati
 - **Donanım Sınıflandırması:**
   1. **Intel / AMD (Mesa DRI):**
      - Host üzerindeki `/dev/dri` (`card*` ve `renderD*`) aygıtları `--device /dev/dri` ile konteynere geçirilir.
-     - `--group-add keep-groups` sayesinde kullanıcının host üzerindeki `video` ve `render` grup üyelikleri konteyner içine taşınır.
+     - `--group-add keep-groups` sayesinde kullanıcının host üzerindeki `video` ve `render` grup üyelikleri konteyner içine taşınır. ProjectHub bu bayrağın çalışması için Podman ile `crun` çalıştırır.
      - Konteyner içinde ilgili OpenGL/Vulkan Mesa sürücüleri kurulu olduğunda render işlemi sanallaştırma olmadan doğrudan host GPU çekirdek sürücüsü (`i915`, `xe`, `amdgpu`) üzerinden çalışır.
   2. **NVIDIA (CDI — Container Device Interface):**
      - Podman, Docker'ın `--gpus all` bayrağı yerine standart **CDI** kullanır.
@@ -64,7 +64,7 @@ Modern Linux masaüstlerinin büyük bölümü (örneğin CachyOS/Arch üzerinde
   - **X11 / XWayland:**
     - `/tmp/.X11-unix:/tmp/.X11-unix` bind mount
     - `-e DISPLAY=$DISPLAY`
-    - Eğer `XAUTHORITY` ortam değişkeni doluysa ve dosya mevcutsa, dosya konteynere `/run/user/<uid>/xauthority` olarak bağlanır ve `XAUTHORITY` env olarak atanır.
+    - `XAUTHORITY` veya varsayılan `~/.Xauthority` mevcutsa, etkin ekrana ait yerel kimlik bilgisi konteyner hostname’iyle eşleştirilir. İzole kopya `/run/user/<uid>/xauthority` yoluna salt okunur bağlanır ve `XAUTHORITY` bu yola ayarlanır.
   - **Wayland:**
     - `$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY` soketi konteynerdeki `/run/user/<uid>/$WAYLAND_DISPLAY` yoluna bağlanır.
     - `-e XDG_RUNTIME_DIR=/run/user/<uid>` ve `-e WAYLAND_DISPLAY=$WAYLAND_DISPLAY` atanır.

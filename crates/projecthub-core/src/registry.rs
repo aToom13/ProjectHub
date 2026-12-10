@@ -1,0 +1,333 @@
+//! Versioned local project index and atomic state storage.
+
+use std::{
+    collections::HashSet,
+    env, fs,
+    fs::File,
+    io::{self, Write},
+    os::unix::fs::{DirBuilderExt, MetadataExt},
+    path::{Path, PathBuf},
+};
+
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use time::{OffsetDateTime, format_description::well_known::Rfc3339};
+use uuid::Uuid;
+
+use crate::{
+    config::{CONFIG_FILE, ProjectConfig, validate_name},
+    error::{CoreError, invalid, io_error},
+};
+
+/// A registered workspace and its stable environment identity.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectEntry {
+    /// Eight-character local project ID.
+    pub id: String,
+    /// Unique project name.
+    pub name: String,
+    /// Absolute workspace path.
+    pub workspace_path: PathBuf,
+    /// Stable Podman container name.
+    pub container_name: String,
+    /// Registered template identifier.
+    pub template: Option<String>,
+    /// Registration time in UTC.
+    pub created_at: String,
+    // Optional for registry records without a recorded filesystem identity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    workspace_identity: Option<(u64, u64)>,
+}
+
+impl ProjectEntry {
+    pub(crate) fn new(
+        config: &ProjectConfig,
+        workspace_path: PathBuf,
+        projects: &[Self],
+    ) -> Result<Self, CoreError> {
+        let id = loop {
+            let candidate = Uuid::new_v4().simple().to_string()[..8].to_owned();
+            if projects.iter().all(|entry| entry.id != candidate) {
+                break candidate;
+            }
+        };
+        let workspace_identity = identity(&workspace_path)?;
+        Ok(Self {
+            container_name: format!("phub-{}-{id}", config.name),
+            id,
+            name: config.name.clone(),
+            template: config.template.clone(),
+            workspace_path,
+            created_at: OffsetDateTime::now_utc()
+                .format(&Rfc3339)
+                .map_err(|err| invalid(format!("Format registration time: {err}")))?,
+            workspace_identity: Some(workspace_identity),
+        })
+    }
+
+    pub(crate) fn verify_workspace(&self) -> Result<(), CoreError> {
+        self.verify_workspace_at(&self.workspace_path, false)
+    }
+
+    pub(crate) fn verify_deletion_target(&self, path: &Path) -> Result<(), CoreError> {
+        self.verify_workspace_at(path, true)
+    }
+
+    pub(crate) fn verify_deletion_file(&self, path: &Path, file: &File) -> Result<(), CoreError> {
+        let metadata = file
+            .metadata()
+            .map_err(|err| io_error("Read workspace at", path, err))?;
+        if self.workspace_identity != Some((metadata.dev(), metadata.ino())) {
+            return Err(invalid(format!(
+                "Workspace identity changed at {}",
+                path.display()
+            )));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn record_identity(&mut self) -> Result<bool, CoreError> {
+        self.verify_workspace()?;
+        if self.workspace_identity.is_some() {
+            return Ok(false);
+        }
+        self.workspace_identity = Some(identity(&self.workspace_path)?);
+        Ok(true)
+    }
+
+    fn verify_workspace_at(&self, path: &Path, deleting: bool) -> Result<(), CoreError> {
+        if deleting && self.workspace_identity.is_none() {
+            return Err(invalid(
+                "Workspace identity is missing; run phub init in the original workspace before deleting it",
+            ));
+        }
+        let actual = identity(path)?;
+        if self
+            .workspace_identity
+            .is_some_and(|identity| identity != actual)
+        {
+            return Err(invalid(format!(
+                "Workspace identity changed at {}",
+                path.display()
+            )));
+        }
+        Ok(())
+    }
+}
+
+fn identity(path: &Path) -> Result<(u64, u64), CoreError> {
+    let canonical = fs::canonicalize(path).map_err(|err| io_error("Resolve", path, err))?;
+    let metadata =
+        fs::symlink_metadata(path).map_err(|err| io_error("Read workspace at", path, err))?;
+    if canonical != path || !metadata.is_dir() {
+        return Err(invalid(format!(
+            "Workspace is no longer a directory at its registered path {}",
+            path.display()
+        )));
+    }
+    Ok((metadata.dev(), metadata.ino()))
+}
+
+/// The on-disk project index.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Registry {
+    version: u32,
+    /// Registered projects.
+    pub projects: Vec<ProjectEntry>,
+}
+
+impl Default for Registry {
+    fn default() -> Self {
+        Self {
+            version: 1,
+            projects: Vec::new(),
+        }
+    }
+}
+
+impl Registry {
+    pub(crate) fn load(data: &Path) -> Result<Self, CoreError> {
+        let path = data.join("registry.json");
+        let Some(registry) = read_json::<Self>(&path)? else {
+            return Ok(Self::default());
+        };
+        if registry.version != 1 {
+            return Err(invalid(format!(
+                "Unsupported registry.json version {}",
+                registry.version
+            )));
+        }
+
+        let (mut ids, mut names, mut paths) = (HashSet::new(), HashSet::new(), HashSet::new());
+        for entry in &registry.projects {
+            validate_name(&entry.name)?;
+            if entry.id.len() != 8
+                || !entry
+                    .id
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+                || entry.container_name != format!("phub-{}-{}", entry.name, entry.id)
+                || !entry.workspace_path.is_absolute()
+                || !ids.insert(&entry.id)
+                || !names.insert(&entry.name)
+                || !paths.insert(&entry.workspace_path)
+            {
+                return Err(invalid(format!(
+                    "Invalid or duplicate project entry in {}",
+                    path.display()
+                )));
+            }
+        }
+        Ok(registry)
+    }
+
+    pub(crate) fn save(&self, data: &Path) -> Result<(), CoreError> {
+        write_json(&data.join("registry.json"), self)
+    }
+}
+
+pub(crate) fn data_directory(home: &Path) -> Result<PathBuf, CoreError> {
+    let Some(dir) = env::var_os("PROJECTHUB_DATA_DIR").map(PathBuf::from) else {
+        return Ok(home.join(".local/share/projecthub"));
+    };
+    if !dir.is_absolute() {
+        return Err(invalid("PROJECTHUB_DATA_DIR must be an absolute path"));
+    }
+    Ok(dir)
+}
+
+pub(crate) fn private_dir(path: &Path) -> Result<(), CoreError> {
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(path)
+        .or_else(|err| {
+            if err.kind() != io::ErrorKind::AlreadyExists {
+                return Err(err);
+            }
+            let metadata = fs::symlink_metadata(path)?;
+            if metadata.is_dir()
+                && metadata.uid() == rustix::process::geteuid().as_raw()
+                && metadata.mode() & 0o077 == 0
+            {
+                Ok(())
+            } else {
+                Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "Expected a user-owned directory with private permissions (0700)",
+                ))
+            }
+        })
+        .map_err(|err| io_error("Open state directory", path, err))
+}
+
+pub(crate) fn lock_registry(data: &Path) -> Result<File, CoreError> {
+    let path = data.join("registry.lock");
+    let lock = open_lock(&path)?;
+    lock.lock()
+        .map_err(|err| io_error("Lock registry", &path, err))?;
+    Ok(lock)
+}
+
+pub(crate) fn open_lock(path: &Path) -> Result<File, CoreError> {
+    use rustix::fs::{Mode, OFlags, open};
+
+    open(
+        path,
+        OFlags::CREATE | OFlags::WRONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::RUSR | Mode::WUSR,
+    )
+    .map(File::from)
+    .map_err(|err| io_error("Open lock", path, err.into()))
+}
+
+pub(crate) fn read_json<T: DeserializeOwned>(path: &Path) -> Result<Option<T>, CoreError> {
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(io_error("Read", path, err)),
+    };
+    serde_json::from_slice(&bytes)
+        .map(Some)
+        .map_err(|source| CoreError::Json {
+            path: path.to_owned(),
+            source,
+        })
+}
+
+pub(crate) fn write_json(path: &Path, data: &impl Serialize) -> Result<(), CoreError> {
+    let bytes = serde_json::to_vec_pretty(data).map_err(|source| CoreError::Json {
+        path: path.to_owned(),
+        source,
+    })?;
+    let parent = path
+        .parent()
+        .ok_or_else(|| invalid("State file has no parent directory"))?;
+    let prefix = format!(
+        "{}.tmp.{}.",
+        path.file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("state"),
+        std::process::id()
+    );
+    let mut tmp = tempfile::Builder::new()
+        .prefix(&prefix)
+        .tempfile_in(parent)
+        .map_err(|err| io_error("Create temporary state for", path, err))?;
+    tmp.write_all(&bytes)
+        .and_then(|()| tmp.as_file().sync_all())
+        .map_err(|err| io_error("Write temporary state for", path, err))?;
+    tmp.persist(path)
+        .map_err(|err| io_error("Replace", path, err.error))?;
+    File::open(parent)
+        .and_then(|dir| dir.sync_all())
+        .map_err(|err| io_error("Sync directory", parent, err))
+}
+
+pub(crate) fn find_workspace(directory: &Path) -> Result<Option<&Path>, CoreError> {
+    for dir in directory.ancestors() {
+        let config = dir.join(CONFIG_FILE);
+        if config
+            .try_exists()
+            .map_err(|err| io_error("Find", &config, err))?
+        {
+            return Ok(Some(dir));
+        }
+    }
+    Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn registry_atomic_replace_add_and_remove() {
+        let data = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let mut registry = Registry::load(data.path()).unwrap();
+        let config = crate::templates::configure("drone", None, None).unwrap();
+        registry
+            .projects
+            .push(ProjectEntry::new(&config, workspace.path().into(), &[]).unwrap());
+        registry.save(data.path()).unwrap();
+        let mut registry = Registry::load(data.path()).unwrap();
+        assert_eq!(registry.projects[0].name, "drone");
+        registry.projects.clear();
+        registry.save(data.path()).unwrap();
+        assert!(Registry::load(data.path()).unwrap().projects.is_empty());
+        assert_eq!(fs::read_dir(data.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn resolves_workspace_from_a_nested_directory() {
+        let workspace = tempfile::tempdir().unwrap();
+        let nested = workspace.path().join("src/deep");
+        fs::create_dir_all(&nested).unwrap();
+        crate::templates::configure("drone", None, None)
+            .unwrap()
+            .write_new(workspace.path())
+            .unwrap();
+        assert_eq!(find_workspace(&nested).unwrap(), Some(workspace.path()));
+    }
+}

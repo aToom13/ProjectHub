@@ -1,0 +1,11 @@
+//! Rootless Podman project environments and their local registry.
+
+#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
+pub mod config;
+pub mod error;
+pub mod lifecycle;
+pub mod podman_spec;
+pub mod probe;
+pub mod registry;
+pub mod runner;
+pub mod templates;

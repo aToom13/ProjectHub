@@ -1,0 +1,335 @@
+//! Deterministic Podman create and exec argument construction.
+
+use std::path::Path;
+
+use crate::{
+    config::{IpcMode, NetworkMode, ProjectConfig},
+    error::{CoreError, invalid},
+    probe::{HostEnvironment, validate_username, wayland_socket},
+    registry::ProjectEntry,
+};
+
+const KEEP_ALIVE: &str = "trap 'exit 0' TERM INT; while :; do sleep 3600 & wait $!; done";
+const ROS_EXEC: &str = "if [ -n \"${ROS_DISTRO:-}\" ] && [ -x /ros_entrypoint.sh ]; then exec /ros_entrypoint.sh \"$@\"; fi; exec \"$@\"";
+pub(crate) const SHELL: &str = "if [ -x /bin/bash ]; then exec /bin/bash --rcfile /etc/projecthub.bashrc -i; fi; PS1=\"[phub:$PHUB_PROJECT] ${PS1:-\\$ }\"; export PS1; exec /bin/sh -i";
+
+/// Build an isolated container's Podman create arguments.
+pub fn build_create_args(
+    config: &ProjectConfig,
+    entry: &ProjectEntry,
+    host: &HostEnvironment,
+    isolated_home: &Path,
+) -> Result<Vec<String>, CoreError> {
+    config.validate()?;
+    validate_username(&host.username)?;
+    let home = format!("/home/{}", host.username);
+    let runtime = format!("/run/user/{}", host.uid);
+    let mut args = strings([
+        "create",
+        "--name",
+        &entry.container_name,
+        "--hostname",
+        &format!("phub-{}", config.name),
+        "--label",
+        "managed-by=projecthub",
+        "--label",
+        &format!("projecthub.id={}", entry.id),
+        "--label",
+        &format!("projecthub.name={}", config.name),
+        "--userns=keep-id",
+        "--group-add=keep-groups",
+        "--security-opt",
+        "label=disable",
+        "--image-volume=ignore",
+        "--pull=never",
+        "--stop-signal=TERM",
+    ])
+    .to_vec();
+    // An explicit hostname maps to the container's identity even with host networking.
+    args.push(
+        if config.capabilities.network == NetworkMode::Host {
+            "--network=host"
+        } else {
+            "--network=private"
+        }
+        .into(),
+    );
+    if config.capabilities.ipc == IpcMode::Host {
+        args.push("--ipc=host".into());
+    } else {
+        args.extend(strings(["--ipc=private", "--shm-size=2g"]));
+    }
+    let target = mount_path(&config.workspace.container_path)?;
+    bind(&mut args, &entry.workspace_path, target, false)?;
+    bind(&mut args, isolated_home, &home, false)?;
+    args.extend(strings(["-w", target]));
+
+    if config.capabilities.gpu {
+        if host.dri_available {
+            args.extend(strings(["--device", "/dev/dri"]));
+        }
+        if host.nvidia_cdi_available {
+            args.extend(strings(["--device", "nvidia.com/gpu=all"]));
+        }
+    }
+    for device in &config.devices {
+        args.extend(strings(["--device", mount_path(device)?]));
+    }
+    for (key, value) in &config.env {
+        env_arg(&mut args, key, value);
+    }
+    env_arg(&mut args, "HOME", &home);
+    env_arg(&mut args, "USER", &host.username);
+    env_arg(&mut args, "LOGNAME", &host.username);
+    env_arg(&mut args, "PHUB_PROJECT", &config.name);
+
+    if config.capabilities.gui {
+        if host.x11_socket_dir_exists
+            && let Some(display) = &host.display
+        {
+            bind(
+                &mut args,
+                Path::new("/tmp/.X11-unix"),
+                "/tmp/.X11-unix",
+                false,
+            )?;
+            env_arg(&mut args, "DISPLAY", display);
+            if let Some(auth) = &host.xauthority {
+                let auth_target = format!("{runtime}/xauthority");
+                bind(&mut args, auth, &auth_target, true)?;
+                env_arg(&mut args, "XAUTHORITY", &auth_target);
+            }
+        }
+        if let Some(display) = &host.wayland_display
+            && let Some((source, display)) =
+                wayland_socket(display, host.xdg_runtime_dir.as_deref())
+        {
+            bind(&mut args, &source, &format!("{runtime}/{display}"), false)?;
+            env_arg(&mut args, "WAYLAND_DISPLAY", display);
+            env_arg(&mut args, "XDG_RUNTIME_DIR", &runtime);
+        }
+    }
+    if config.capabilities.audio {
+        if let Some(pipewire) = &host.pipewire_socket {
+            bind(&mut args, pipewire, &format!("{runtime}/pipewire-0"), false)?;
+        }
+        if let Some(pulse) = &host.pulse_socket {
+            let target = format!("{runtime}/pulse/native");
+            bind(&mut args, pulse, &target, false)?;
+            env_arg(&mut args, "PULSE_SERVER", &format!("unix:{target}"));
+        }
+        if host.pipewire_socket.is_some()
+            && (!config.capabilities.gui || host.wayland_display.is_none())
+        {
+            env_arg(&mut args, "XDG_RUNTIME_DIR", &runtime);
+        }
+    }
+    args.extend(strings([
+        "--entrypoint",
+        "/bin/sh",
+        &config.image,
+        "-c",
+        KEEP_ALIVE,
+    ]));
+    Ok(args)
+}
+
+pub(crate) fn mount_path(path: &Path) -> Result<&str, CoreError> {
+    path.to_str()
+        .filter(|value| !value.contains([':', '\0']))
+        .ok_or_else(|| {
+            invalid(format!(
+                "Podman mount paths must be UTF-8 and cannot contain a colon: {}",
+                path.display()
+            ))
+        })
+}
+
+fn bind(
+    args: &mut Vec<String>,
+    source: &Path,
+    target: &str,
+    read_only: bool,
+) -> Result<(), CoreError> {
+    let source = mount_path(source)?;
+    let options = if read_only { ":ro" } else { "" };
+    args.extend(strings(["-v", &format!("{source}:{target}{options}")]));
+    Ok(())
+}
+
+pub(crate) fn strings<const N: usize>(words: [&str; N]) -> [String; N] {
+    words.map(str::to_owned)
+}
+
+fn env_arg(args: &mut Vec<String>, key: &str, value: &str) {
+    args.extend(strings(["-e", &format!("{key}={value}")]));
+}
+
+pub(crate) fn exec_args(
+    container: &str,
+    identity: &str,
+    streams: Option<bool>,
+    host: &HostEnvironment,
+) -> Vec<String> {
+    let mut args = strings(["exec", "--user", identity]).to_vec();
+    if let Some(tty) = streams {
+        args.push("-i".into());
+        if tty {
+            args.push("-t".into());
+            if let Some(term) = &host.term {
+                env_arg(&mut args, "TERM", term);
+            }
+            if let Some(colorterm) = &host.colorterm {
+                env_arg(&mut args, "COLORTERM", colorterm);
+            }
+        }
+    }
+    args.push(container.into());
+    args
+}
+
+pub(crate) fn with_ros(args: &mut Vec<String>) {
+    args.extend(strings(["/bin/sh", "-c", ROS_EXEC, "phub"]));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::templates::configure;
+
+    fn host() -> HostEnvironment {
+        HostEnvironment {
+            uid: 1000,
+            gid: 1000,
+            username: "dev".into(),
+            dri_available: true,
+            nvidia_cdi_available: false,
+            nvidia_gpu_detected: false,
+            display: Some(":1".into()),
+            x11_socket_dir_exists: true,
+            xauthority: Some("/home/dev/.Xauthority".into()),
+            wayland_display: Some("wayland-1".into()),
+            xdg_runtime_dir: Some("/run/user/1000".into()),
+            pipewire_socket: Some("/run/user/1000/pipewire-0".into()),
+            pulse_socket: Some("/run/user/1000/pulse/native".into()),
+            term: Some("xterm".into()),
+            colorterm: None,
+        }
+    }
+
+    #[test]
+    fn mesa_and_desktop_args_mount_only_project_home_and_sockets() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = configure("sample", None, None).unwrap();
+        config.devices.push("/dev/ttyUSB0".into());
+        let entry = ProjectEntry::new(&config, dir.path().into(), &[]).unwrap();
+        let args =
+            build_create_args(&config, &entry, &host(), Path::new("/data/envs/id/home")).unwrap();
+
+        assert_eq!(
+            args,
+            strings([
+                "create",
+                "--name",
+                &entry.container_name,
+                "--hostname",
+                "phub-sample",
+                "--label",
+                "managed-by=projecthub",
+                "--label",
+                &format!("projecthub.id={}", entry.id),
+                "--label",
+                "projecthub.name=sample",
+                "--userns=keep-id",
+                "--group-add=keep-groups",
+                "--security-opt",
+                "label=disable",
+                "--image-volume=ignore",
+                "--pull=never",
+                "--stop-signal=TERM",
+                "--network=host",
+                "--ipc=host",
+                "-v",
+                &format!("{}:/workspace", dir.path().display()),
+                "-v",
+                "/data/envs/id/home:/home/dev",
+                "-w",
+                "/workspace",
+                "--device",
+                "/dev/dri",
+                "--device",
+                "/dev/ttyUSB0",
+                "-e",
+                "HOME=/home/dev",
+                "-e",
+                "USER=dev",
+                "-e",
+                "LOGNAME=dev",
+                "-e",
+                "PHUB_PROJECT=sample",
+                "-v",
+                "/tmp/.X11-unix:/tmp/.X11-unix",
+                "-e",
+                "DISPLAY=:1",
+                "-v",
+                "/home/dev/.Xauthority:/run/user/1000/xauthority:ro",
+                "-e",
+                "XAUTHORITY=/run/user/1000/xauthority",
+                "-v",
+                "/run/user/1000/wayland-1:/run/user/1000/wayland-1",
+                "-e",
+                "WAYLAND_DISPLAY=wayland-1",
+                "-e",
+                "XDG_RUNTIME_DIR=/run/user/1000",
+                "-v",
+                "/run/user/1000/pipewire-0:/run/user/1000/pipewire-0",
+                "-v",
+                "/run/user/1000/pulse/native:/run/user/1000/pulse/native",
+                "-e",
+                "PULSE_SERVER=unix:/run/user/1000/pulse/native",
+                "--entrypoint",
+                "/bin/sh",
+                "docker.io/library/ubuntu:24.04",
+                "-c",
+                KEEP_ALIVE,
+            ])
+        );
+    }
+
+    #[test]
+    fn nvidia_cdi_and_disabled_capabilities_change_only_requested_flags() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = configure("sample", None, None).unwrap();
+        let entry = ProjectEntry::new(&config, dir.path().into(), &[]).unwrap();
+        let host = HostEnvironment {
+            dri_available: false,
+            nvidia_cdi_available: true,
+            ..host()
+        };
+        let home = Path::new("/data/envs/id/home");
+        let args = build_create_args(&config, &entry, &host, home).unwrap();
+        assert!(
+            args.windows(2)
+                .any(|pair| pair == ["--device", "nvidia.com/gpu=all"])
+        );
+        assert!(!args.iter().any(|arg| arg == "/dev/dri"));
+
+        config.capabilities.gpu = false;
+        config.capabilities.gui = false;
+        config.capabilities.audio = false;
+        config.capabilities.network = NetworkMode::Isolated;
+        config.capabilities.ipc = IpcMode::Private;
+        let args = build_create_args(&config, &entry, &host, home).unwrap();
+        for flag in [
+            "--device",
+            "--network=host",
+            "--ipc=host",
+            "DISPLAY=:1",
+            "WAYLAND_DISPLAY=wayland-1",
+        ] {
+            assert!(!args.iter().any(|arg| arg == flag), "{flag}");
+        }
+        assert!(args.iter().any(|arg| arg == "--network=private"));
+        assert!(args.iter().any(|arg| arg == "--shm-size=2g"));
+    }
+}
