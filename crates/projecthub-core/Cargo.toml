@@ -8,12 +8,15 @@ rust-version.workspace = true
 workspace = true
 
 [dependencies]
+jsonc-parser.workspace = true
 rustix.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 serde_yaml_ng.workspace = true
 sha2.workspace = true
 tempfile.workspace = true
+tar.workspace = true
 thiserror.workspace = true
 time.workspace = true
 uuid.workspace = true
+zstd.workspace = true

@@ -97,3 +97,44 @@ projeler arasında paylaşılır.
 
 Varsayılan kayıt dizini `~/.local/share/projecthub` yoludur. Ayrı bir
 kayıt dizini için `PROJECTHUB_DATA_DIR` değişkenine mutlak bir yol verin.
+
+## 6. Faz 2 komutları
+
+```sh
+phub devices scan
+phub devices attach drone-sim /dev/video0
+phub apply drone-sim
+phub code drone-sim --editor code --terminal-profile
+phub lsp-shim drone-sim --bin clangd
+phub export-app drone-sim --bin rviz2 --label 'RViz 2'
+phub exported-apps drone-sim
+phub unexport-app drone-sim rviz2
+phub tui
+```
+
+`apply` izole ev dizinini ve servis verilerini korur. `setup` veya
+`Containerfile` dışında elle kurulan sistem paketleri yeniden oluşturulan
+konteynerde sıfırlanır. `devices detach` kayıtlı yolu cihaz takılı değilken
+de kaldırabilir. `capabilities.usb_bus: true` ham USB veri yolunu bağlar.
+
+`projecthub.yaml` içinde `image` veya `build` kullanın. `build.context` proje
+köküne, `build.containerfile` bağlama göre göreli olmalıdır. Kullanıcı
+şablonları `~/.config/projecthub/templates/*.yaml` altında aynı şemayı
+kullanır. Şablonda `name` ve `version` isteğe bağlıdır. `services` alanındaki
+yan konteynerler ana çalışma ortamıyla aynı `localhost` adresini paylaşır.
+Veri hedefi tek OCI volume olarak bildirilmemişse `data_path` verin.
+
+```sh
+phub snapshot drone-sim --tag before-upgrade
+phub export drone-sim --snapshot before-upgrade --output drone.phub.tar.zst
+phub import drone.phub.tar.zst --path ./restored-drone
+```
+
+Arşivler proje dosyalarını, imajları, izole ev dizinini ve servis verilerini
+içerir. Dışa aktarım tutarlı kopya için çalışan ortamı geçici olarak durdurur.
+İçe aktarım aynı proje adını kullanır ve boş bir kayıt adı ile yeni bir hedef
+dizin gerektirir. Arşiv işlemleri için GNU `tar` gerekir.
+
+`clean` masaüstü kısayollarını, ikonları, pod'u ve servis verilerini siler.
+`--prune-image` yerel derleme imajını da kaldırır. `delete` proje dosyalarını,
+yerel derlemeyi ve kayıtlı snapshot imajlarını siler.

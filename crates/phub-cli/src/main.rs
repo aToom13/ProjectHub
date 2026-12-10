@@ -1,6 +1,8 @@
 //! Command-line interface for ProjectHub.
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
+mod tui;
+
 use std::{
     env,
     ffi::OsString,
@@ -10,10 +12,12 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use projecthub_core::{
+    desktop_export::AppOptions,
     devices,
     error::CoreError,
+    ide::Editor,
     lifecycle::{Hub, ProjectSummary, RegisterOptions},
     probe::doctor,
     runner::SystemRunner,
@@ -84,6 +88,79 @@ enum Command {
     Stop(Target),
     /// Recreate the container from the current configuration, preserving the isolated home
     Apply(Removal),
+    /// Open the project in a host editor
+    Code {
+        #[command(flatten)]
+        target: Target,
+        /// Host editor executable
+        #[arg(long, value_enum, default_value = "code")]
+        editor: HostEditor,
+        /// Merge a ProjectHub terminal profile into .vscode/settings.json
+        #[arg(long)]
+        terminal_profile: bool,
+    },
+    /// Create an executable wrapper for a language server inside the project
+    LspShim {
+        #[command(flatten)]
+        target: Target,
+        /// Container language server executable
+        #[arg(long = "bin")]
+        program: String,
+    },
+    /// Add a container application to the desktop menu
+    ExportApp {
+        #[command(flatten)]
+        target: Target,
+        /// Application executable inside the container
+        #[arg(long = "bin")]
+        program: String,
+        /// Menu display name
+        #[arg(long)]
+        label: Option<String>,
+        /// Host or absolute container icon path
+        #[arg(long)]
+        icon: Option<PathBuf>,
+        /// Arguments to pass after --
+        #[arg(last = true, num_args = 0..)]
+        args: Vec<String>,
+    },
+    /// Remove a project application from the desktop menu
+    UnexportApp {
+        /// Application name, or project name if APP is supplied
+        #[arg(value_name = "PROJECT_OR_APP")]
+        first: String,
+        /// Application name when selecting a project explicitly
+        app: Option<String>,
+    },
+    /// List the project's desktop launchers
+    ExportedApps(Target),
+    /// Save the project's installed packages and writable container layer as an image
+    Snapshot {
+        #[command(flatten)]
+        target: Target,
+        /// Unique snapshot tag (generated when omitted)
+        #[arg(long)]
+        tag: Option<String>,
+    },
+    /// Save project files, images, isolated home and service data in a portable archive
+    Export {
+        #[command(flatten)]
+        target: Target,
+        /// Destination .phub.tar.zst file
+        #[arg(long)]
+        output: PathBuf,
+        /// Use this saved snapshot for the main image
+        #[arg(long)]
+        snapshot: Option<String>,
+    },
+    /// Restore an archive into a new workspace
+    Import {
+        /// Source .phub.tar.zst file
+        archive: PathBuf,
+        /// New workspace directory
+        #[arg(long)]
+        path: PathBuf,
+    },
     /// Discover and configure Linux devices
     Devices {
         #[command(subcommand)]
@@ -104,6 +181,27 @@ enum Command {
     Templates,
     /// Check Podman, permissions, graphics and desktop connections
     Doctor,
+    /// Browse projects and open, stop or clean their environments
+    Tui,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum HostEditor {
+    Code,
+    Cursor,
+    Zed,
+    Nvim,
+}
+
+impl From<HostEditor> for Editor {
+    fn from(value: HostEditor) -> Self {
+        match value {
+            HostEditor::Code => Self::Code,
+            HostEditor::Cursor => Self::Cursor,
+            HostEditor::Zed => Self::Zed,
+            HostEditor::Nvim => Self::Nvim,
+        }
+    }
 }
 
 #[derive(Subcommand)]
@@ -250,6 +348,10 @@ fn run() -> Result<i32> {
     }
 
     let hub = Hub::open()?;
+    if matches!(cli.command, Command::Tui) {
+        drop(out);
+        return tui::run(&hub);
+    }
     let output = |message: &str| eprintln!("{message}");
     let resolve = |name: Option<&str>| {
         let cwd = if name.is_some() {
@@ -371,6 +473,86 @@ fn run() -> Result<i32> {
             hub.apply(&entry, output)?;
             writeln!(out, "Applied configuration for {}", entry.name)?;
         }
+        Command::Code {
+            target,
+            editor,
+            terminal_profile,
+        } => {
+            let entry = resolve(target.name.as_deref())?;
+            return Ok(hub.code(&entry, editor.into(), terminal_profile, output)?);
+        }
+        Command::LspShim { target, program } => {
+            let entry = resolve(target.name.as_deref())?;
+            let path = hub.lsp_shim(&entry, &program, output)?;
+            writeln!(out, "{}", path.display())?;
+        }
+        Command::ExportApp {
+            target,
+            program,
+            label,
+            icon,
+            args,
+        } => {
+            let entry = resolve(target.name.as_deref())?;
+            let path = hub.export_app(
+                &entry,
+                &AppOptions {
+                    program: &program,
+                    args: &args,
+                    label: label.as_deref(),
+                    icon: icon.as_deref(),
+                },
+                output,
+            )?;
+            writeln!(out, "Exported launcher at {}", path.display())?;
+        }
+        Command::UnexportApp { first, app } => {
+            let (name, app) = app
+                .as_deref()
+                .map_or((None, first.as_str()), |app| (Some(first.as_str()), app));
+            let entry = resolve(name)?;
+            if hub.unexport_app(&entry, app)? {
+                writeln!(out, "Removed launcher {app}")?;
+            } else {
+                writeln!(out, "No launcher named {app}")?;
+            }
+        }
+        Command::ExportedApps(target) => {
+            let entry = resolve(target.name.as_deref())?;
+            let apps = hub.exported_apps(&entry)?;
+            if apps.is_empty() {
+                writeln!(out, "No exported apps for {}.", entry.name)?;
+            }
+            for (name, app) in apps {
+                writeln!(out, "{name}  {}\n  {}", app.label, app.desktop.display())?;
+            }
+        }
+        Command::Snapshot { target, tag } => {
+            let entry = resolve(target.name.as_deref())?;
+            let image = hub.snapshot(&entry, tag.as_deref(), output)?;
+            writeln!(out, "Saved snapshot {image}")?;
+        }
+        Command::Export {
+            target,
+            output: archive,
+            snapshot,
+        } => {
+            let entry = resolve(target.name.as_deref())?;
+            eprintln!(
+                "The environment stops temporarily while ProjectHub reads its files and service data."
+            );
+            hub.export_project(&entry, &archive, snapshot.as_deref(), output)?;
+            writeln!(out, "Exported {} to {}", entry.name, archive.display())?;
+        }
+        Command::Import { archive, path } => {
+            let entry = hub.import_project(&archive, &path)?;
+            writeln!(
+                out,
+                "Imported {} at {}",
+                entry.name,
+                entry.workspace_path.display()
+            )?;
+        }
         Command::Devices { command } => match command {
             DeviceCommand::Attach(args) => {
                 let (name, path) = args.target();
@@ -439,7 +621,7 @@ fn run() -> Result<i32> {
                 writeln!(out, "  {}", template.description)?;
             }
         }
-        Command::Doctor => {}
+        Command::Doctor | Command::Tui => {}
     }
     Ok(0)
 }

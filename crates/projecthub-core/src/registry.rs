@@ -5,7 +5,7 @@ use std::{
     env, fs,
     fs::File,
     io::{self, Write},
-    os::unix::fs::{DirBuilderExt, MetadataExt},
+    os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
 };
 
@@ -260,6 +260,10 @@ pub(crate) fn write_json(path: &Path, data: &impl Serialize) -> Result<(), CoreE
         path: path.to_owned(),
         source,
     })?;
+    write_bytes(path, &bytes, 0o600)
+}
+
+pub(crate) fn write_bytes(path: &Path, bytes: &[u8], mode: u32) -> Result<(), CoreError> {
     let parent = path
         .parent()
         .ok_or_else(|| invalid("State file has no parent directory"))?;
@@ -274,7 +278,11 @@ pub(crate) fn write_json(path: &Path, data: &impl Serialize) -> Result<(), CoreE
         .prefix(&prefix)
         .tempfile_in(parent)
         .map_err(|err| io_error("Create temporary state for", path, err))?;
-    tmp.write_all(&bytes)
+    tmp.write_all(bytes)
+        .and_then(|()| {
+            tmp.as_file()
+                .set_permissions(fs::Permissions::from_mode(mode))
+        })
         .and_then(|()| tmp.as_file().sync_all())
         .map_err(|err| io_error("Write temporary state for", path, err))?;
     tmp.persist(path)

@@ -2,7 +2,9 @@
 
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 mod build;
+pub use lifecycle::desktop_export;
 pub use lifecycle::devices;
+pub use lifecycle::ide;
 pub mod config;
 pub mod error;
 pub mod lifecycle;

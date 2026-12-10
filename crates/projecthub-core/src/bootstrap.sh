@@ -1,15 +1,32 @@
 set -eu
 
-[ ! -f /etc/.projecthub-bootstrapped ] || exit 0
-
 uid=$1 gid=$2 username=$3
 home=/home/$username runtime=/run/user/$uid
 shell=/bin/sh
 [ ! -x /bin/bash ] || shell=/bin/bash
 export uid gid username home shell
 
+marker=/etc/.projecthub-bootstrapped
+previous_uid= previous_gid= previous_user=
+if [ -f "$marker" ]; then
+    IFS=: read -r previous_uid previous_gid previous_user < "$marker" || :
+    if [ "$previous_uid:$previous_gid:$previous_user" = "$uid:$gid:$username" ]; then
+        exit 0
+    fi
+    # Faz 1 wrote an empty marker. Confirm the account before upgrading it.
+    if [ ! -s "$marker" ] && awk -F: '$1 == ENVIRON["username"] && $3 == ENVIRON["uid"] && $4 == ENVIRON["gid"] && $6 == ENVIRON["home"] {found=1} END {exit !found}' /etc/passwd; then
+        printf '%s:%s:%s\n' "$uid" "$gid" "$username" > "$marker"
+        exit 0
+    fi
+fi
+
 old=$(awk -F: '$3 == ENVIRON["uid"] {print $1; exit}' /etc/passwd)
-if awk -F: '$1 == ENVIRON["username"] && $3 != ENVIRON["uid"] {found=1} END {exit !found}' /etc/passwd; then
+rebind=
+if [ "$previous_user" = "$username" ] && [ "$previous_uid" != "$uid" ]; then
+    rebind=$previous_uid
+fi
+export rebind
+if awk -F: '$1 == ENVIRON["username"] && $3 != ENVIRON["uid"] && $3 != ENVIRON["rebind"] {found=1} END {exit !found}' /etc/passwd; then
     printf 'Image account %s already has another UID; cannot assign UID %s.\n' "$username" "$uid" >&2
     exit 1
 fi
@@ -52,6 +69,7 @@ rewrite /etc/group '
 
 if [ -f /etc/shadow ]; then
     rewrite /etc/shadow '
+        ENVIRON["rebind"] != "" && ENVIRON["old"] != "" && $1 == ENVIRON["username"] { next }
         $1 == ENVIRON["old"] { $1=ENVIRON["username"]; found=1 }
         $1 == ENVIRON["username"] { found=1 }
         { print }
@@ -61,6 +79,7 @@ if [ -f /etc/shadow ]; then
 fi
 
 rewrite /etc/passwd '
+    ENVIRON["rebind"] != "" && $1 == ENVIRON["username"] && $3 == ENVIRON["rebind"] { next }
     $3 == ENVIRON["uid"] {
         $1=ENVIRON["username"]; $4=ENVIRON["gid"]; $6=ENVIRON["home"]; found=1
     }
@@ -86,4 +105,4 @@ fi
 PS1="[phub:$PHUB_PROJECT] ${PS1:-\\u@\\h:\\w\\$ }"
 BASHRC
 
-touch /etc/.projecthub-bootstrapped
+printf '%s:%s:%s\n' "$uid" "$gid" "$username" > "$marker"

@@ -1,0 +1,407 @@
+//! Freedesktop launchers for commands inside a project.
+
+use std::{
+    collections::BTreeMap,
+    env, fs, io,
+    path::{Path, PathBuf},
+};
+
+use serde::{Deserialize, Serialize};
+
+use super::{
+    Hub,
+    ide::{app_name, executable},
+    identity,
+};
+use crate::{
+    error::{CoreError, invalid, io_error},
+    podman_spec::{exec_args, mount_path, strings},
+    probe::HostEnvironment,
+    registry::{ProjectEntry, private_dir, read_json, write_bytes, write_json},
+    runner::CommandRunner,
+};
+
+const ICON_TYPES: &[&str] = &["png", "svg", "xpm", "webp", "ico"];
+
+/// Parameters for creating a desktop launcher.
+#[derive(Debug)]
+pub struct AppOptions<'a> {
+    /// Command name or absolute path inside the container.
+    pub program: &'a str,
+    /// Literal arguments to pass to the command.
+    pub args: &'a [String],
+    /// Display name in the host application menu.
+    pub label: Option<&'a str>,
+    /// Optional host file or absolute icon path inside the container.
+    pub icon: Option<&'a Path>,
+}
+
+/// A tracked launcher in the host desktop menu.
+#[derive(Debug, Deserialize, Serialize)]
+pub struct ExportedApp {
+    /// Human-readable label before the project name.
+    pub label: String,
+    /// Absolute path of the generated desktop entry.
+    pub desktop: PathBuf,
+}
+
+impl<R: CommandRunner> Hub<R> {
+    /// Create or update a desktop launcher for a project command.
+    ///
+    /// # Errors
+    /// Fails if the program is unavailable, the resources cannot be written or the target is owned by another application.
+    pub fn export_app(
+        &self,
+        entry: &ProjectEntry,
+        options: &AppOptions<'_>,
+        notify: impl Fn(&str),
+    ) -> Result<PathBuf, CoreError> {
+        let name = app_name(options.program)?;
+        let label = options.label.unwrap_or(name);
+        if label.trim().is_empty()
+            || label.chars().any(char::is_control)
+            || options
+                .args
+                .iter()
+                .any(|arg| arg.chars().any(char::is_control))
+        {
+            return Err(invalid(
+                "Launcher labels and arguments must not contain control characters, and labels must not be empty",
+            ));
+        }
+        let exe = executable()?;
+        let _lock = self.lock_project(entry)?;
+        let config = self.load_config(entry)?;
+        let mut host = self.host()?;
+        let id = self.ensure_started(entry, &config, &mut host, &notify)?;
+        self.check_program(&id, &host, options.program)?;
+
+        let state = self.env_dir(entry).join("exports.json");
+        let mut exports = self.read_exports(entry)?;
+        let desktop = exports
+            .get(name)
+            .map(|app| app.desktop.clone())
+            .unwrap_or_else(|| applications_directory(&self.home).join(filename(entry, name)));
+        let directory = desktop
+            .parent()
+            .ok_or_else(|| invalid("Launcher requires an applications directory"))?;
+        fs::create_dir_all(directory)
+            .map_err(|err| io_error("Create applications directory", directory, err))?;
+        if let Some(meta) = launcher_metadata(&desktop)? {
+            if exports.contains_key(name) && meta.is_file() {
+                verify_launcher(&desktop, entry)?;
+            } else {
+                return Err(invalid(format!(
+                    "Launcher already exists at {}",
+                    desktop.display()
+                )));
+            }
+        }
+        let icon = self.find_icon(entry, &id, &host, name, options.icon)?;
+        let content = desktop_entry(entry, options, &exe, &self.data, label, icon.as_deref())?;
+        exports.insert(
+            name.into(),
+            ExportedApp {
+                label: label.into(),
+                desktop: desktop.clone(),
+            },
+        );
+        write_json(&state, &exports)?;
+        write_bytes(&desktop, content.as_bytes(), 0o644)?;
+        self.remove_icons(entry, name, icon.as_deref())?;
+        self.refresh_desktop(directory);
+        Ok(desktop)
+    }
+
+    /// List tracked desktop launchers for the project.
+    ///
+    /// # Errors
+    /// Returns errors reading or validating project state.
+    pub fn exported_apps(
+        &self,
+        entry: &ProjectEntry,
+    ) -> Result<BTreeMap<String, ExportedApp>, CoreError> {
+        let _lock = self.lock_project(entry)?;
+        self.read_exports(entry)
+    }
+
+    /// Delete one launcher and its managed icon.
+    ///
+    /// # Errors
+    /// Returns project-state, ownership or filesystem errors.
+    pub fn unexport_app(&self, entry: &ProjectEntry, name: &str) -> Result<bool, CoreError> {
+        let name = app_name(name)?;
+        let _lock = self.lock_project(entry)?;
+        let mut exports = self.read_exports(entry)?;
+        let Some(app) = exports.remove(name) else {
+            return Ok(false);
+        };
+        self.remove_launcher(entry, name, &app)?;
+        write_json(&self.env_dir(entry).join("exports.json"), &exports)?;
+        Ok(true)
+    }
+
+    fn read_exports(
+        &self,
+        entry: &ProjectEntry,
+    ) -> Result<BTreeMap<String, ExportedApp>, CoreError> {
+        let dir = self.env_dir(entry);
+        if launcher_metadata(&dir)?.is_none() {
+            return Ok(BTreeMap::new());
+        }
+        private_dir(&self.data.join("envs"))?;
+        private_dir(&dir)?;
+        let exports: BTreeMap<String, ExportedApp> =
+            read_json(&dir.join("exports.json"))?.unwrap_or_default();
+        for (name, app) in &exports {
+            if app_name(name)? != name
+                || !app.desktop.is_absolute()
+                || !app
+                    .desktop
+                    .file_name()
+                    .is_some_and(|file| file == filename(entry, name).as_str())
+            {
+                return Err(invalid("Invalid tracked desktop launcher path"));
+            }
+        }
+        Ok(exports)
+    }
+
+    pub(super) fn remove_exports(&self, entry: &ProjectEntry) -> Result<(), CoreError> {
+        for (name, app) in self.read_exports(entry)? {
+            self.remove_launcher(entry, &name, &app)?;
+        }
+        Ok(())
+    }
+
+    fn remove_launcher(
+        &self,
+        entry: &ProjectEntry,
+        name: &str,
+        app: &ExportedApp,
+    ) -> Result<(), CoreError> {
+        if let Some(meta) = launcher_metadata(&app.desktop)? {
+            if !meta.is_file() {
+                return Err(invalid(format!(
+                    "Invalid launcher at {}",
+                    app.desktop.display()
+                )));
+            }
+            verify_launcher(&app.desktop, entry)?;
+            remove_file(&app.desktop)?;
+        }
+        self.remove_icons(entry, name, None)?;
+        if let Some(directory) = app.desktop.parent() {
+            self.refresh_desktop(directory);
+        }
+        Ok(())
+    }
+
+    fn remove_icons(
+        &self,
+        entry: &ProjectEntry,
+        name: &str,
+        keep: Option<&Path>,
+    ) -> Result<(), CoreError> {
+        let directory = self.env_dir(entry).join("icons");
+        if launcher_metadata(&directory)?.is_some() {
+            private_dir(&directory)?;
+            for extension in ICON_TYPES {
+                let path = directory.join(format!("{name}.{extension}"));
+                if Some(path.as_path()) != keep {
+                    remove_file(&path)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn find_icon(
+        &self,
+        entry: &ProjectEntry,
+        id: &str,
+        host: &HostEnvironment,
+        name: &str,
+        requested: Option<&Path>,
+    ) -> Result<Option<PathBuf>, CoreError> {
+        let explicit_host = match requested {
+            Some(path) => path
+                .try_exists()
+                .map_err(|err| io_error("Check requested icon", path, err))?,
+            None => false,
+        };
+        let from_container;
+        let path = if let Some(path) = requested {
+            path
+        } else {
+            let mut args = exec_args(id, &identity(host, false), None, host);
+            args.extend(strings([
+                "/bin/sh", "-c",
+                "for dir in /usr/share/icons /usr/share/pixmaps; do [ -d \"$dir\" ] || continue; find \"$dir\" -type f \\( -name \"$1.png\" -o -name \"$1.svg\" -o -name \"$1.xpm\" \\) -print -quit; done",
+                "phub-find-icon", name,
+            ]));
+            let output = self.capture(&args)?.checked("Find application icon")?;
+            let Some(first) = output.stdout.lines().next() else {
+                return Ok(None);
+            };
+            from_container = PathBuf::from(first);
+            &from_container
+        };
+        let extension = path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .map(str::to_ascii_lowercase)
+            .filter(|ext| ICON_TYPES.contains(&ext.as_str()))
+            .ok_or_else(|| invalid("Icon must be PNG, SVG, XPM, WebP or ICO"))?;
+        let directory = self.env_dir(entry).join("icons");
+        private_dir(&directory)?;
+        let temp;
+        let copy;
+        let source = if explicit_host {
+            path
+        } else {
+            if !path.is_absolute()
+                || path
+                    .to_str()
+                    .is_none_or(|path| path.chars().any(char::is_control))
+            {
+                return Err(invalid(
+                    "Container icon path must be absolute and must not contain control characters",
+                ));
+            }
+            temp = tempfile::tempdir_in(&directory)
+                .map_err(|err| io_error("Create temporary icon directory", &directory, err))?;
+            copy = temp.path().join("icon");
+            self.capture(&strings([
+                "cp",
+                "--",
+                &format!("{id}:{}", mount_path(path)?),
+                mount_path(&copy)?,
+            ]))?
+            .checked("Copy container icon")?;
+            &copy
+        };
+        let metadata = if explicit_host {
+            fs::metadata(source)
+        } else {
+            fs::symlink_metadata(source)
+        }
+        .map_err(|err| io_error("Read icon metadata", source, err))?;
+        if !metadata.is_file() || metadata.len() > 8 * 1024 * 1024 {
+            return Err(invalid("Icon must be a regular file up to 8 MiB"));
+        }
+        let bytes = fs::read(source).map_err(|err| io_error("Read icon", source, err))?;
+        let destination = directory.join(format!("{name}.{extension}"));
+        write_bytes(&destination, &bytes, 0o644)?;
+        Ok(Some(destination))
+    }
+
+    fn refresh_desktop(&self, directory: &Path) {
+        // Some menu providers watch the files directly. The cache is optional.
+        if let Some(path) = directory.to_str() {
+            let _ = self
+                .runner
+                .run_capture("update-desktop-database", &strings([path]));
+        }
+    }
+}
+
+fn launcher_metadata(path: &Path) -> Result<Option<fs::Metadata>, CoreError> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => Ok(Some(meta)),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(io_error("Inspect", path, err)),
+    }
+}
+
+fn remove_file(path: &Path) -> Result<(), CoreError> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(io_error("Remove", path, err)),
+    }
+}
+
+fn verify_launcher(path: &Path, entry: &ProjectEntry) -> Result<(), CoreError> {
+    let text = fs::read_to_string(path).map_err(|err| io_error("Read launcher", path, err))?;
+    let marker = format!("X-ProjectHub-Id={}", entry.id);
+    if !text.lines().any(|line| line == marker) {
+        return Err(invalid(format!(
+            "Launcher at {} is not owned by this project",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+fn filename(entry: &ProjectEntry, name: &str) -> String {
+    format!("phub-{}-{name}.desktop", entry.id)
+}
+
+fn applications_directory(home: &Path) -> PathBuf {
+    env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .unwrap_or_else(|| home.join(".local/share"))
+        .join("applications")
+}
+
+fn desktop_entry(
+    entry: &ProjectEntry,
+    options: &AppOptions<'_>,
+    exe: &str,
+    data: &Path,
+    label: &str,
+    icon: Option<&Path>,
+) -> Result<String, CoreError> {
+    let data = format!("PROJECTHUB_DATA_DIR={}", mount_path(data)?);
+    let exec = [
+        "/usr/bin/env",
+        &data,
+        exe,
+        "run",
+        &entry.name,
+        "--",
+        options.program,
+    ]
+    .into_iter()
+    .chain(options.args.iter().map(String::as_str))
+    .map(exec_word)
+    .collect::<Result<Vec<_>, _>>()?
+    .join(" ");
+    let label = desktop_value(label);
+    let mut text = format!(
+        "[Desktop Entry]\nVersion=1.0\nType=Application\nName={label} ({})\nExec={exec}\nTerminal=false\nCategories=Development;Science;\nX-ProjectHub-Id={}\n",
+        entry.name, entry.id
+    );
+    if let Some(icon) = icon {
+        let icon = icon
+            .to_str()
+            .filter(|path| !path.chars().any(char::is_control))
+            .ok_or_else(|| invalid("Icon path must be UTF-8 without control characters"))?;
+        text.push_str(&format!("Icon={}\n", desktop_value(icon)));
+    }
+    Ok(text)
+}
+
+fn exec_word(word: &str) -> Result<String, CoreError> {
+    if word.chars().any(char::is_control) {
+        return Err(invalid(
+            "Launcher command must not contain control characters",
+        ));
+    }
+    let mut escaped = String::new();
+    for ch in word.chars() {
+        match ch {
+            '%' => escaped.push('%'),
+            '"' | '`' | '$' | '\\' => escaped.push('\\'),
+            _ => {}
+        }
+        escaped.push(ch);
+    }
+    Ok(format!("\"{}\"", desktop_value(&escaped)))
+}
+
+fn desktop_value(value: &str) -> String {
+    value.replace('\\', "\\\\")
+}

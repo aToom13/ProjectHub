@@ -22,8 +22,16 @@ use crate::{
     templates::{PYTHON_SETUP, TemplateSummary, catalog, configure_project},
 };
 
+#[path = "desktop_export.rs"]
+pub mod desktop_export;
+#[path = "snapshot.rs"]
+mod snapshot;
+
+use snapshot::Seed;
 #[path = "devices.rs"]
 pub mod devices;
+#[path = "ide.rs"]
+pub mod ide;
 #[path = "services.rs"]
 mod services;
 
@@ -333,6 +341,15 @@ impl<R: CommandRunner> Hub<R> {
 
     /// Return the current registry, Podman states and isolated home usage.
     pub fn list(&self) -> Result<Vec<ProjectSummary>, CoreError> {
+        self.project_summaries(true)
+    }
+
+    /// List project states without traversing the isolated home directories.
+    pub fn overview(&self) -> Result<Vec<ProjectSummary>, CoreError> {
+        self.project_summaries(false)
+    }
+
+    fn project_summaries(&self, measure_home: bool) -> Result<Vec<ProjectSummary>, CoreError> {
         let registry = Registry::load(&self.data)?;
         if registry.projects.is_empty() {
             return Ok(Vec::new());
@@ -364,7 +381,9 @@ impl<R: CommandRunner> Hub<R> {
                     })
                     .map_or("not-created", |container| &container.state)
                     .to_owned();
-                let home_bytes = self.home_usage(&self.env_dir(&entry).join("home"));
+                let home_bytes = measure_home
+                    .then(|| self.home_usage(&self.env_dir(&entry).join("home")))
+                    .flatten();
                 Ok(ProjectSummary {
                     name: entry.name,
                     template: entry.template,
@@ -477,9 +496,9 @@ impl<R: CommandRunner> Hub<R> {
         let mut host = self.host()?;
         check_devices(&config)?;
         let build_hash = self.prepare_image(entry, &config, true, &notify)?;
-        self.prepare_service_images(&config, &notify)?;
+        self.prepare_service_images(&config, None, &notify)?;
         self.remove_runtime(entry)?;
-        let (id, meta) = self.create_runtime(entry, &config, &mut host, build_hash)?;
+        let (id, meta) = self.create_runtime(entry, &config, &mut host, build_hash, None)?;
         self.start_runtime(entry, &config, &host, (&id, false), meta, notify)?;
         Ok(())
     }
@@ -509,6 +528,7 @@ impl<R: CommandRunner> Hub<R> {
 
         self.remove_environment(entry)?;
         self.remove_build(entry)?;
+        self.remove_snapshot_state(entry)?;
         if pending_exists || workspace_exists || exists(&staging)? {
             private_dir(&staging)?;
             let directory = open_directory(&staging)?;
@@ -781,9 +801,14 @@ impl<R: CommandRunner> Hub<R> {
             }
             (container.id, container.state.status == "running", meta)
         } else {
-            let build_hash = self.prepare_image(entry, config, false, &notify)?;
-            self.prepare_service_images(config, &notify)?;
-            let (id, meta) = self.create_runtime(entry, config, host, build_hash)?;
+            let seed = self.seed(entry, config)?;
+            let build_hash = if let Some(seed) = &seed {
+                seed.build_hash.clone()
+            } else {
+                self.prepare_image(entry, config, false, &notify)?
+            };
+            self.prepare_service_images(config, seed.as_ref(), &notify)?;
+            let (id, meta) = self.create_runtime(entry, config, host, build_hash, seed.as_ref())?;
             (id, false, meta)
         };
         self.start_runtime(entry, config, host, (&id, running), meta, notify)?;
@@ -796,6 +821,7 @@ impl<R: CommandRunner> Hub<R> {
         config: &ProjectConfig,
         host: &mut HostEnvironment,
         build_hash: Option<String>,
+        seed: Option<&Seed>,
     ) -> Result<(String, Meta), CoreError> {
         let home = self.prepare_home(entry)?;
         if config.capabilities.gui
@@ -811,7 +837,7 @@ impl<R: CommandRunner> Hub<R> {
         }
         let meta = Meta {
             digest: config.digest()?,
-            setup_completed: false,
+            setup_completed: seed.is_some(),
             setup_next: 0,
             build_hash,
             pod: !config.services.is_empty(),
@@ -820,8 +846,15 @@ impl<R: CommandRunner> Hub<R> {
             self.remove_pod(entry)?;
         }
         write_json(&self.env_dir(entry).join("meta.json"), &meta)?;
-        let pod = self.create_pod(entry, config)?;
-        let args = create_args(config, entry, host, &home, pod.as_deref())?;
+        let pod = self.create_pod(entry, config, seed)?;
+        let args = create_args(
+            config,
+            entry,
+            host,
+            &home,
+            pod.as_deref(),
+            seed.map(|seed| seed.main_image.as_str()),
+        )?;
         let output = self.capture(&args)?.checked("Create container")?;
         let id = output.stdout.trim().to_owned();
         if id.is_empty() {
@@ -947,6 +980,7 @@ impl<R: CommandRunner> Hub<R> {
         }
         private_dir(&self.data.join("envs"))?;
         private_dir(&dir)?;
+        self.remove_exports(entry)?;
         let removed = self
             .capture(&strings(["unshare", "rm", "-rf", "--", mount_path(&dir)?]))
             .and_then(|out| out.checked("Remove isolated home in Podman's user namespace"));

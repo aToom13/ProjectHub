@@ -21,7 +21,7 @@ pub fn build_create_args(
     host: &HostEnvironment,
     isolated_home: &Path,
 ) -> Result<Vec<String>, CoreError> {
-    create_args(config, entry, host, isolated_home, None)
+    create_args(config, entry, host, isolated_home, None, None)
 }
 
 pub(crate) fn create_args(
@@ -30,6 +30,7 @@ pub(crate) fn create_args(
     host: &HostEnvironment,
     isolated_home: &Path,
     pod: Option<&str>,
+    image_override: Option<&str>,
 ) -> Result<Vec<String>, CoreError> {
     config.validate()?;
     validate_username(&host.username)?;
@@ -145,7 +146,7 @@ pub(crate) fn create_args(
     args.extend(strings([
         "--entrypoint",
         "/bin/sh",
-        &image_for(config, entry),
+        image_override.unwrap_or(&image_for(config, entry)),
         "-c",
         KEEP_ALIVE,
     ]));

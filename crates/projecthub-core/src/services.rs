@@ -4,7 +4,7 @@ use std::{collections::BTreeMap, path::Path};
 
 use serde::Deserialize;
 
-use super::{Hub, parse_output};
+use super::{Hub, Seed, parse_output};
 use crate::{
     config::{NetworkMode, ProjectConfig, Service, valid_data_path},
     error::{CoreError, invalid},
@@ -17,12 +17,14 @@ impl<R: CommandRunner> Hub<R> {
     pub(super) fn prepare_service_images(
         &self,
         config: &ProjectConfig,
+        seed: Option<&Seed>,
         notify: &impl Fn(&str),
     ) -> Result<(), CoreError> {
-        for service in config.services.values() {
-            self.ensure_image(&service.image, notify)?;
+        for (name, service) in &config.services {
+            let image = service_image(name, service, seed);
+            self.ensure_image(image, notify)?;
             if service.data_volume {
-                self.service_data_path(service)?;
+                self.service_data_path(service, image)?;
             }
         }
         Ok(())
@@ -32,6 +34,7 @@ impl<R: CommandRunner> Hub<R> {
         &self,
         entry: &ProjectEntry,
         config: &ProjectConfig,
+        seed: Option<&Seed>,
     ) -> Result<Option<String>, CoreError> {
         if config.services.is_empty() {
             return Ok(None);
@@ -62,7 +65,13 @@ impl<R: CommandRunner> Hub<R> {
             return Err(invalid("Podman did not return a project pod ID"));
         }
         for (service_name, service) in &config.services {
-            let args = self.service_args(entry, pod, service_name, service)?;
+            let args = self.service_args(
+                entry,
+                pod,
+                service_name,
+                service,
+                service_image(service_name, service, seed),
+            )?;
             self.capture(&args)?.checked("Create project sidecar")?;
         }
         Ok(Some(pod.to_owned()))
@@ -74,6 +83,7 @@ impl<R: CommandRunner> Hub<R> {
         pod: &str,
         name: &str,
         service: &Service,
+        image: &str,
     ) -> Result<Vec<String>, CoreError> {
         let mut args = strings([
             "create",
@@ -93,7 +103,7 @@ impl<R: CommandRunner> Hub<R> {
             args.extend(strings(["--env", &format!("{key}={value}")]));
         }
         if service.data_volume {
-            let target = self.service_data_path(service)?;
+            let target = self.service_data_path(service, image)?;
             let volumes = self.env_dir(entry).join("volumes");
             private_dir(&volumes)?;
             let source = volumes.join(name);
@@ -118,11 +128,11 @@ impl<R: CommandRunner> Hub<R> {
                 &format!("{}:{target}", mount_path(&source)?),
             ]));
         }
-        args.extend(strings(["--", &service.image]));
+        args.extend(strings(["--", image]));
         Ok(args)
     }
 
-    fn service_data_path(&self, service: &Service) -> Result<String, CoreError> {
+    fn service_data_path(&self, service: &Service, image: &str) -> Result<String, CoreError> {
         if let Some(path) = &service.data_path {
             return Ok(mount_path(path)?.to_owned());
         }
@@ -133,7 +143,7 @@ impl<R: CommandRunner> Hub<R> {
                 "--format",
                 "{{json .Config.Volumes}}",
                 "--",
-                &service.image,
+                image,
             ]))?
             .checked("Inspect sidecar data directories")?;
         let volumes: Option<BTreeMap<String, serde_json::Value>> =
@@ -184,6 +194,11 @@ impl<R: CommandRunner> Hub<R> {
         }
         Ok(())
     }
+}
+
+fn service_image<'a>(name: &str, service: &'a Service, seed: Option<&'a Seed>) -> &'a str {
+    seed.and_then(|seed| seed.services.get(name))
+        .map_or(&service.image, String::as_str)
 }
 
 fn pod_name(entry: &ProjectEntry) -> String {
