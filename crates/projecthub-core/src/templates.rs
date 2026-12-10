@@ -1,8 +1,13 @@
-//! Built-in project template catalog.
+//! Built-in and user-defined project templates.
+
+use std::{
+    env, fs, io,
+    path::{Path, PathBuf},
+};
 
 use crate::{
-    config::ProjectConfig,
-    error::{CoreError, invalid},
+    config::{ProjectConfig, validate_name},
+    error::{CoreError, invalid, io_error},
 };
 
 pub(crate) const PYTHON_SETUP: &str = "apt-get update && apt-get install -y --no-install-recommends python3 python3-pip python3-venv python3-tk libgl1 libegl1";
@@ -82,8 +87,8 @@ pub fn configure(
         template: selected.map(|entry| entry.name.into()),
         image: image
             .or_else(|| selected.map(|entry| entry.image))
-            .unwrap_or_default()
-            .into(),
+            .map(str::to_owned),
+        build: None,
         workspace: Default::default(),
         capabilities: Default::default(),
         devices: Vec::new(),
@@ -98,8 +103,125 @@ pub fn configure(
             .flat_map(|entry| entry.setup)
             .map(|&command| command.into())
             .collect(),
+        services: Default::default(),
     };
     config.validate()?;
+    Ok(config)
+}
+
+/// Discoverable built-in or user-defined project template.
+#[derive(Debug)]
+pub struct TemplateSummary {
+    /// Identifier passed to `phub create --template`.
+    pub name: String,
+    /// OCI image or Containerfile used by the template.
+    pub source: String,
+    /// Template purpose or source file path.
+    pub description: String,
+}
+
+pub(crate) fn config_home(home: &Path) -> PathBuf {
+    env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .filter(|dir| dir.is_absolute())
+        .unwrap_or_else(|| home.join(".config"))
+}
+
+pub(crate) fn configure_project(
+    home: &Path,
+    name: &str,
+    template: Option<&str>,
+    image: Option<&str>,
+) -> Result<ProjectConfig, CoreError> {
+    if let Some(template) = template
+        && !TEMPLATES.iter().any(|entry| entry.name == template)
+    {
+        validate_name(template)?;
+        let path = config_home(home)
+            .join("projecthub/templates")
+            .join(format!("{template}.yaml"));
+        return read_template(&path, template, name, image);
+    }
+    configure(name, template, image)
+}
+
+pub(crate) fn catalog(home: &Path) -> Result<Vec<TemplateSummary>, CoreError> {
+    let mut catalog: Vec<_> = TEMPLATES
+        .iter()
+        .map(|entry| TemplateSummary {
+            name: entry.name.into(),
+            source: entry.image.into(),
+            description: entry.description.into(),
+        })
+        .collect();
+    let directory = config_home(home).join("projecthub/templates");
+    let entries = match fs::read_dir(&directory) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(catalog),
+        Err(err) => return Err(io_error("Read template directory", &directory, err)),
+    };
+    let mut local = Vec::new();
+    for entry in entries {
+        let path = entry
+            .map_err(|err| io_error("Read template directory entry", &directory, err))?
+            .path();
+        if path.extension().is_none_or(|ext| ext != "yaml") {
+            continue;
+        }
+        let Some(name) = path.file_stem().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        if validate_name(name).is_err() || TEMPLATES.iter().any(|entry| entry.name == name) {
+            continue;
+        }
+        let config = read_template(&path, name, name, None)?;
+        let source = config.image.unwrap_or_else(|| {
+            config.build.map_or_else(String::new, |build| {
+                build.containerfile.display().to_string()
+            })
+        });
+        local.push(TemplateSummary {
+            name: name.into(),
+            source,
+            description: path.display().to_string(),
+        });
+    }
+    local.sort_by(|left, right| left.name.cmp(&right.name));
+    catalog.extend(local);
+    Ok(catalog)
+}
+
+fn read_template(
+    path: &Path,
+    template: &str,
+    name: &str,
+    image: Option<&str>,
+) -> Result<ProjectConfig, CoreError> {
+    let text = fs::read_to_string(path).map_err(|err| {
+        if err.kind() == io::ErrorKind::NotFound {
+            invalid(format!("Unknown template {template:?}; see phub templates"))
+        } else {
+            io_error("Read template", path, err)
+        }
+    })?;
+    let yaml_error = |source| CoreError::Yaml {
+        path: path.to_owned(),
+        source,
+    };
+    let mut yaml: serde_yaml_ng::Mapping = serde_yaml_ng::from_str(&text).map_err(yaml_error)?;
+    yaml.entry("version".into()).or_insert(1.into());
+    yaml.insert("name".into(), name.into());
+    yaml.insert("template".into(), template.into());
+    let mut config: ProjectConfig = serde_yaml_ng::from_value(yaml.into()).map_err(yaml_error)?;
+    config.validate()?;
+    if let Some(image) = image
+        && config.image.as_deref() != Some(image)
+    {
+        config.image = Some(image.to_owned());
+        config.build = None;
+        config.setup.clear();
+        config.validate()?;
+    }
     Ok(config)
 }
 

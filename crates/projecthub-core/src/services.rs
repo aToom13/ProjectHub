@@ -1,0 +1,199 @@
+//! Podman sidecars and project-owned service data.
+
+use std::{collections::BTreeMap, path::Path};
+
+use serde::Deserialize;
+
+use super::{Hub, parse_output};
+use crate::{
+    config::{NetworkMode, ProjectConfig, Service, valid_data_path},
+    error::{CoreError, invalid},
+    podman_spec::{mount_path, strings},
+    registry::{ProjectEntry, private_dir},
+    runner::CommandRunner,
+};
+
+impl<R: CommandRunner> Hub<R> {
+    pub(super) fn prepare_service_images(
+        &self,
+        config: &ProjectConfig,
+        notify: &impl Fn(&str),
+    ) -> Result<(), CoreError> {
+        for service in config.services.values() {
+            self.ensure_image(&service.image, notify)?;
+            if service.data_volume {
+                self.service_data_path(service)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn create_pod(
+        &self,
+        entry: &ProjectEntry,
+        config: &ProjectConfig,
+    ) -> Result<Option<String>, CoreError> {
+        if config.services.is_empty() {
+            return Ok(None);
+        }
+        let name = pod_name(entry);
+        let owner = format!("projecthub.id={}", entry.id);
+        let network = match config.capabilities.network {
+            NetworkMode::Host => "--network=host",
+            NetworkMode::Isolated => "--network=bridge",
+        };
+        let output = self
+            .capture(&strings([
+                "pod",
+                "create",
+                "--name",
+                &name,
+                "--share=net",
+                "--userns=keep-id",
+                network,
+                "--label",
+                "managed-by=projecthub",
+                "--label",
+                &owner,
+            ]))?
+            .checked("Create project pod")?;
+        let pod = output.stdout.trim();
+        if pod.is_empty() {
+            return Err(invalid("Podman did not return a project pod ID"));
+        }
+        for (service_name, service) in &config.services {
+            let args = self.service_args(entry, pod, service_name, service)?;
+            self.capture(&args)?.checked("Create project sidecar")?;
+        }
+        Ok(Some(pod.to_owned()))
+    }
+
+    fn service_args(
+        &self,
+        entry: &ProjectEntry,
+        pod: &str,
+        name: &str,
+        service: &Service,
+    ) -> Result<Vec<String>, CoreError> {
+        let mut args = strings([
+            "create",
+            "--pod",
+            pod,
+            "--name",
+            &format!("phub-svc-{}-{name}", entry.id),
+            "--label",
+            "managed-by=projecthub",
+            "--label",
+            &format!("projecthub.id={}", entry.id),
+            "--image-volume=ignore",
+            "--pull=never",
+        ])
+        .to_vec();
+        for (key, value) in &service.env {
+            args.extend(strings(["--env", &format!("{key}={value}")]));
+        }
+        if service.data_volume {
+            let target = self.service_data_path(service)?;
+            let volumes = self.env_dir(entry).join("volumes");
+            private_dir(&volumes)?;
+            let source = volumes.join(name);
+            // Keep the host-owned parent stable when a service changes the data owner.
+            private_dir(&source)?;
+            let source = source.join("data");
+            match std::fs::create_dir(&source) {
+                Ok(()) => {}
+                Err(err)
+                    if err.kind() == std::io::ErrorKind::AlreadyExists
+                        && std::fs::symlink_metadata(&source).is_ok_and(|meta| meta.is_dir()) => {}
+                Err(err) => {
+                    return Err(crate::error::io_error(
+                        "Create service volume",
+                        &source,
+                        err,
+                    ));
+                }
+            }
+            args.extend(strings([
+                "--volume",
+                &format!("{}:{target}", mount_path(&source)?),
+            ]));
+        }
+        args.extend(strings(["--", &service.image]));
+        Ok(args)
+    }
+
+    fn service_data_path(&self, service: &Service) -> Result<String, CoreError> {
+        if let Some(path) = &service.data_path {
+            return Ok(mount_path(path)?.to_owned());
+        }
+        let output = self
+            .capture(&strings([
+                "image",
+                "inspect",
+                "--format",
+                "{{json .Config.Volumes}}",
+                "--",
+                &service.image,
+            ]))?
+            .checked("Inspect sidecar data directories")?;
+        let volumes: Option<BTreeMap<String, serde_json::Value>> =
+            parse_output(output.stdout.trim(), "podman image inspect volumes")?;
+        if let Some(volumes) = volumes
+            && volumes.len() == 1
+            && let Some((path, _)) = volumes.into_iter().next()
+            && valid_data_path(Path::new(&path))
+        {
+            return Ok(path);
+        }
+        Err(invalid(format!(
+            "Set data_path for service image {} with no single declared data volume",
+            service.image
+        )))
+    }
+
+    pub(super) fn pod_id(&self, entry: &ProjectEntry) -> Result<Option<String>, CoreError> {
+        let name = pod_name(entry);
+        let output = self.capture(&strings(["pod", "exists", &name]))?;
+        if output.exit_code == 1 {
+            return Ok(None);
+        }
+        output.checked("Check project pod")?;
+        let output = self
+            .capture(&strings([
+                "pod",
+                "inspect",
+                "--format",
+                "{{json .}}",
+                &name,
+            ]))?
+            .checked("Inspect project pod")?;
+        let pod: Pod = parse_output(output.stdout.trim(), "podman pod inspect")?;
+        if pod.labels.get("managed-by").map(String::as_str) != Some("projecthub")
+            || pod.labels.get("projecthub.id") != Some(&entry.id)
+            || pod.id.is_empty()
+        {
+            return Err(invalid(format!("Pod {name} is not owned by this project")));
+        }
+        Ok(Some(pod.id))
+    }
+
+    pub(super) fn remove_pod(&self, entry: &ProjectEntry) -> Result<(), CoreError> {
+        if let Some(pod) = self.pod_id(entry)? {
+            self.capture(&strings(["pod", "rm", "--force", "--ignore", &pod]))?
+                .checked("Remove project pod and sidecars")?;
+        }
+        Ok(())
+    }
+}
+
+fn pod_name(entry: &ProjectEntry) -> String {
+    format!("phub-pod-{}", entry.id)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct Pod {
+    id: String,
+    #[serde(default)]
+    labels: BTreeMap<String, String>,
+}

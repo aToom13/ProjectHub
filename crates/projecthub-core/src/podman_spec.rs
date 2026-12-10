@@ -3,6 +3,7 @@
 use std::path::Path;
 
 use crate::{
+    build::image_for,
     config::{IpcMode, NetworkMode, ProjectConfig},
     error::{CoreError, invalid},
     probe::{HostEnvironment, validate_username, wayland_socket},
@@ -20,6 +21,16 @@ pub fn build_create_args(
     host: &HostEnvironment,
     isolated_home: &Path,
 ) -> Result<Vec<String>, CoreError> {
+    create_args(config, entry, host, isolated_home, None)
+}
+
+pub(crate) fn create_args(
+    config: &ProjectConfig,
+    entry: &ProjectEntry,
+    host: &HostEnvironment,
+    isolated_home: &Path,
+    pod: Option<&str>,
+) -> Result<Vec<String>, CoreError> {
     config.validate()?;
     validate_username(&host.username)?;
     let home = format!("/home/{}", host.username);
@@ -36,7 +47,6 @@ pub fn build_create_args(
         &format!("projecthub.id={}", entry.id),
         "--label",
         &format!("projecthub.name={}", config.name),
-        "--userns=keep-id",
         "--group-add=keep-groups",
         "--security-opt",
         "label=disable",
@@ -46,14 +56,19 @@ pub fn build_create_args(
     ])
     .to_vec();
     // An explicit hostname maps to the container's identity even with host networking.
-    args.push(
-        if config.capabilities.network == NetworkMode::Host {
-            "--network=host"
-        } else {
-            "--network=private"
-        }
-        .into(),
-    );
+    if let Some(pod) = pod {
+        args.extend(strings(["--pod", pod]));
+    } else {
+        args.push("--userns=keep-id".into());
+        args.push(
+            if config.capabilities.network == NetworkMode::Host {
+                "--network=host"
+            } else {
+                "--network=private"
+            }
+            .into(),
+        );
+    }
     if config.capabilities.ipc == IpcMode::Host {
         args.push("--ipc=host".into());
     } else {
@@ -74,6 +89,9 @@ pub fn build_create_args(
     }
     for device in &config.devices {
         args.extend(strings(["--device", mount_path(device)?]));
+    }
+    if config.capabilities.usb_bus {
+        bind(&mut args, Path::new("/dev/bus/usb"), "/dev/bus/usb", false)?;
     }
     for (key, value) in &config.env {
         env_arg(&mut args, key, value);
@@ -127,7 +145,7 @@ pub fn build_create_args(
     args.extend(strings([
         "--entrypoint",
         "/bin/sh",
-        &config.image,
+        &image_for(config, entry),
         "-c",
         KEEP_ALIVE,
     ]));
@@ -240,13 +258,13 @@ mod tests {
                 &format!("projecthub.id={}", entry.id),
                 "--label",
                 "projecthub.name=sample",
-                "--userns=keep-id",
                 "--group-add=keep-groups",
                 "--security-opt",
                 "label=disable",
                 "--image-volume=ignore",
                 "--pull=never",
                 "--stop-signal=TERM",
+                "--userns=keep-id",
                 "--network=host",
                 "--ipc=host",
                 "-v",

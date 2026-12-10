@@ -12,11 +12,11 @@ use std::{
 use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand};
 use projecthub_core::{
+    devices,
     error::CoreError,
     lifecycle::{Hub, ProjectSummary, RegisterOptions},
     probe::doctor,
     runner::SystemRunner,
-    templates::TEMPLATES,
 };
 
 #[derive(Parser)]
@@ -82,15 +82,56 @@ enum Command {
     Status(Target),
     /// Stop the container while keeping the environment
     Stop(Target),
+    /// Recreate the container from the current configuration, preserving the isolated home
+    Apply(Removal),
+    /// Discover and configure Linux devices
+    Devices {
+        #[command(subcommand)]
+        command: DeviceCommand,
+    },
     /// Remove the container and isolated home, keeping the project files
-    Clean(Removal),
+    Clean {
+        #[command(flatten)]
+        args: Removal,
+        /// Remove the local Containerfile build image
+        #[arg(long)]
+        prune_image: bool,
+    },
     /// Permanently remove the environment and project files
     #[command(visible_alias = "rm")]
     Delete(Removal),
-    /// List built-in project templates
+    /// List built-in and user project templates
     Templates,
     /// Check Podman, permissions, graphics and desktop connections
     Doctor,
+}
+
+#[derive(Subcommand)]
+enum DeviceCommand {
+    /// List serial, video, joystick, HID and raw USB devices
+    Scan,
+    /// Add a device to projecthub.yaml without restarting the container
+    Attach(DeviceTarget),
+    /// Remove a configured device, including when disconnected
+    Detach(DeviceTarget),
+}
+
+#[derive(Args)]
+struct DeviceTarget {
+    /// Absolute device path, or the project name if PATH is supplied
+    #[arg(value_name = "PROJECT_OR_PATH")]
+    first: String,
+    /// Absolute device path when selecting a project explicitly
+    path: Option<PathBuf>,
+}
+
+impl DeviceTarget {
+    fn target(&self) -> (Option<&str>, &Path) {
+        match &self.path {
+            Some(path) => (Some(&self.first), path),
+            None => (None, Path::new(&self.first)),
+        }
+    }
 }
 
 #[derive(Args)]
@@ -119,7 +160,7 @@ struct Removal {
 
 #[derive(Args)]
 struct Source {
-    /// Built-in template (defaults to ubuntu when no image is supplied)
+    /// Built-in or user template (defaults to ubuntu when no image is supplied)
     #[arg(long)]
     template: Option<String>,
     /// OCI image reference
@@ -176,13 +217,34 @@ fn run() -> Result<i32> {
         }
         return Ok(0);
     }
-    if matches!(cli.command, Command::Templates) {
-        for template in TEMPLATES {
+    if matches!(
+        cli.command,
+        Command::Devices {
+            command: DeviceCommand::Scan
+        }
+    ) {
+        let devices = devices::scan()?;
+        if devices.is_empty() {
+            writeln!(out, "No supported devices found.")?;
+        }
+        for device in devices {
+            let status = if device.accessible {
+                "read/write"
+            } else {
+                "permission required"
+            };
             writeln!(
                 out,
-                "{:11}  {:43}  {}",
-                template.name, template.image, template.description
+                "{}  {}  [{status}]",
+                device.kind,
+                device.path.display()
             )?;
+            if device.path != device.target {
+                writeln!(out, "  Kernel node  {}", device.target.display())?;
+            }
+            if !device.description.is_empty() {
+                writeln!(out, "  {}", device.description)?;
+            }
         }
         return Ok(0);
     }
@@ -286,7 +348,7 @@ fn run() -> Result<i32> {
                 writeln!(out, "{label:11}  {value}")?;
             }
             let drift = if status.drift {
-                "projecthub.yaml changed; run phub clean to apply"
+                "Configuration changed; run phub apply"
             } else {
                 "No"
             };
@@ -297,8 +359,62 @@ fn run() -> Result<i32> {
             hub.stop(&entry)?;
             writeln!(out, "Stopped {}", entry.name)?;
         }
-        Command::Clean(ref args) | Command::Delete(ref args) => {
+        Command::Apply(args) => {
+            let entry = resolve(args.target.name.as_deref())?;
+            eprintln!(
+                "Applying recreates the container and keeps the isolated HOME. Packages installed manually in the container layer are reset. Put them in setup or Containerfile to keep them."
+            );
+            if !args.yes && !ask_yes("Apply configuration? [y/N] ")? {
+                eprintln!("Cancelled");
+                return Ok(1);
+            }
+            hub.apply(&entry, output)?;
+            writeln!(out, "Applied configuration for {}", entry.name)?;
+        }
+        Command::Devices { command } => match command {
+            DeviceCommand::Attach(args) => {
+                let (name, path) = args.target();
+                let entry = resolve(name)?;
+                let path = hub.attach_device(&entry, path)?;
+                writeln!(
+                    out,
+                    "Configured {} for {}. Run 'phub apply {}'.",
+                    path.display(),
+                    entry.name,
+                    entry.name
+                )?;
+            }
+            DeviceCommand::Detach(args) => {
+                let (name, path) = args.target();
+                let entry = resolve(name)?;
+                if hub.detach_device(&entry, path)? {
+                    writeln!(
+                        out,
+                        "Removed {} from {}. Run 'phub apply {}'.",
+                        path.display(),
+                        entry.name,
+                        entry.name
+                    )?;
+                } else {
+                    writeln!(
+                        out,
+                        "{} is not configured for {}.",
+                        path.display(),
+                        entry.name
+                    )?;
+                }
+            }
+            DeviceCommand::Scan => {}
+        },
+        Command::Clean { ref args, .. } | Command::Delete(ref args) => {
             let delete = matches!(cli.command, Command::Delete(_));
+            let prune_image = matches!(
+                cli.command,
+                Command::Clean {
+                    prune_image: true,
+                    ..
+                }
+            );
             let entry = resolve(args.target.name.as_deref())?;
             if !args.yes && !confirm(&entry.name, &entry.workspace_path, delete)? {
                 eprintln!("Cancelled");
@@ -308,7 +424,7 @@ fn run() -> Result<i32> {
                 hub.delete(&entry)?;
                 writeln!(out, "Deleted {}", entry.name)?;
             } else {
-                hub.clean(&entry)?;
+                hub.clean_with_image(&entry, prune_image)?;
                 writeln!(
                     out,
                     "Cleaned {}. Project files kept at {}",
@@ -317,7 +433,13 @@ fn run() -> Result<i32> {
                 )?;
             }
         }
-        Command::Templates | Command::Doctor => {}
+        Command::Templates => {
+            for template in hub.templates()? {
+                writeln!(out, "{}  {}", template.name, template.source)?;
+                writeln!(out, "  {}", template.description)?;
+            }
+        }
+        Command::Doctor => {}
     }
     Ok(0)
 }
@@ -357,31 +479,35 @@ fn run_target(
 }
 
 fn confirm(name: &str, path: &Path, delete: bool) -> Result<bool> {
+    if delete {
+        return Ok(prompt(&format!(
+            "Permanently delete {} and its environment? Type {name} to confirm: ",
+            path.display()
+        ))?
+        .trim_end_matches(['\r', '\n'])
+            == name);
+    }
+    ask_yes(&format!(
+        "Remove the environment for {name}? Project files will be kept. [y/N] "
+    ))
+}
+
+fn ask_yes(message: &str) -> Result<bool> {
+    let input = prompt(message)?;
+    Ok(input.trim().eq_ignore_ascii_case("y") || input.trim().eq_ignore_ascii_case("yes"))
+}
+
+fn prompt(message: &str) -> Result<String> {
     if !io::stdin().is_terminal() {
         bail!("Confirmation requires a terminal or --yes");
     }
     let stderr = io::stderr();
     let mut prompt = stderr.lock();
-    if delete {
-        write!(
-            prompt,
-            "Permanently delete {} and its environment? Type {name} to confirm: ",
-            path.display()
-        )?;
-    } else {
-        write!(
-            prompt,
-            "Remove the container and isolated home for {name}? Project files will be kept. [y/N] "
-        )?;
-    }
+    write!(prompt, "{message}")?;
     prompt.flush()?;
     let mut input = String::new();
     io::stdin().read_line(&mut input)?;
-    Ok(if delete {
-        input.trim_end_matches(['\r', '\n']) == name
-    } else {
-        input.trim().eq_ignore_ascii_case("y") || input.trim().eq_ignore_ascii_case("yes")
-    })
+    Ok(input)
 }
 
 fn print_list(out: &mut impl Write, projects: Vec<ProjectSummary>) -> io::Result<()> {
@@ -451,6 +577,12 @@ fn human_bytes(bytes: u64) -> String {
 
 #[cfg(test)]
 mod tests {
+    use clap::CommandFactory;
+
+    #[test]
+    fn all_command_forms_have_valid_clap_arguments() {
+        super::Cli::command().debug_assert();
+    }
     use super::*;
 
     #[test]

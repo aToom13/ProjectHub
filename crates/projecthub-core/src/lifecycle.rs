@@ -9,17 +9,23 @@ use std::{
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use crate::{
+    build::{Recipe, image_for, image_tag},
     config::{CONFIG_FILE, ProjectConfig, validate_name},
     error::{CoreError, invalid, io_error},
-    podman_spec::{SHELL, build_create_args, exec_args, mount_path, strings, with_ros},
+    podman_spec::{SHELL, create_args, exec_args, mount_path, strings, with_ros},
     probe::{HostEnvironment, prepare_xauthority},
     registry::{
         ProjectEntry, Registry, data_directory, find_workspace, lock_registry, open_lock,
         private_dir, read_json, write_json,
     },
     runner::{CommandOutput, CommandRunner, SystemRunner},
-    templates::{PYTHON_SETUP, configure},
+    templates::{PYTHON_SETUP, TemplateSummary, catalog, configure_project},
 };
+
+#[path = "devices.rs"]
+pub mod devices;
+#[path = "services.rs"]
+mod services;
 
 #[derive(Debug, Deserialize, Serialize)]
 struct Meta {
@@ -27,6 +33,10 @@ struct Meta {
     setup_completed: bool,
     #[serde(default)]
     setup_next: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    build_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pod: bool,
 }
 
 /// Summary of one project for CLI tables and JSON.
@@ -129,7 +139,7 @@ impl<R: CommandRunner> Hub<R> {
         options: &RegisterOptions<'_>,
         notify: impl Fn(&str),
     ) -> Result<ProjectEntry, CoreError> {
-        let config = configure(name, options.template, options.image)?;
+        let config = configure_project(&self.home, name, options.template, options.image)?;
         let lock = lock_registry(&self.data)?;
         let registry = Registry::load(&self.data)?;
         let leaf = path
@@ -197,7 +207,7 @@ impl<R: CommandRunner> Hub<R> {
                 let name = name
                     .or_else(|| workspace.file_name().and_then(|name| name.to_str()))
                     .ok_or_else(|| invalid("Pass --name to register this workspace"))?;
-                let config = configure(name, options.template, options.image)?;
+                let config = configure_project(&self.home, name, options.template, options.image)?;
                 self.check_registration(&registry, name, &workspace)?;
                 config.write_new(&workspace)?;
                 config
@@ -343,7 +353,7 @@ impl<R: CommandRunner> Hub<R> {
             .into_iter()
             .map(|entry| {
                 let (image, config_error) = match self.load_config(&entry) {
-                    Ok(config) => (Some(config.image), None),
+                    Ok(config) => (Some(image_for(&config, &entry)), None),
                     Err(err) => (None, Some(err.to_string())),
                 };
                 let state = containers
@@ -375,7 +385,7 @@ impl<R: CommandRunner> Hub<R> {
         let meta = self.meta(entry)?;
         let mut status = ProjectStatus {
             state: "not-created".into(),
-            image: config.image.clone(),
+            image: image_for(&config, entry),
             container_id: None,
             gpu: Vec::new(),
             gui: Vec::new(),
@@ -384,7 +394,7 @@ impl<R: CommandRunner> Hub<R> {
             drift: false,
         };
         if let Some(container) = container {
-            status.drift = is_drifted(meta.as_ref(), &config)?;
+            status.drift = is_drifted(meta.as_ref(), &config, entry)?;
             status.state = container.state.status;
             status.container_id = Some(container.id);
             for mount in container.mounts {
@@ -396,6 +406,8 @@ impl<R: CommandRunner> Hub<R> {
                     status.audio.push(mount.destination);
                 } else if path == Path::new("/tmp/.X11-unix") || path.starts_with("/run/user") {
                     status.gui.push(mount.destination);
+                } else if path == Path::new("/dev/bus/usb") {
+                    status.devices.push(mount.destination);
                 }
             }
             let mut args = container.config.create_command.iter();
@@ -420,6 +432,13 @@ impl<R: CommandRunner> Hub<R> {
     /// Stop a running container while preserving its writable layer and isolated home.
     pub fn stop(&self, entry: &ProjectEntry) -> Result<(), CoreError> {
         let _lock = self.lock_project(entry)?;
+        if self.meta(entry)?.is_some_and(|meta| meta.pod)
+            && let Some(pod) = self.pod_id(entry)?
+        {
+            self.capture(&strings(["pod", "stop", &pod]))?
+                .checked("Stop project pod")?;
+            return Ok(());
+        }
         if let Some(container) = self.inspect(entry)?
             && matches!(
                 container.state.status.as_str(),
@@ -434,8 +453,35 @@ impl<R: CommandRunner> Hub<R> {
 
     /// Remove runtime state while preserving the workspace.
     pub fn clean(&self, entry: &ProjectEntry) -> Result<(), CoreError> {
+        self.clean_with_image(entry, false)
+    }
+
+    /// Reset an environment, optionally pruning its locally built image.
+    pub fn clean_with_image(
+        &self,
+        entry: &ProjectEntry,
+        prune_image: bool,
+    ) -> Result<(), CoreError> {
         let _lock = self.lock_project(entry)?;
-        self.remove_environment(entry)
+        self.remove_environment(entry)?;
+        if prune_image {
+            self.remove_build(entry)?;
+        }
+        Ok(())
+    }
+
+    /// Recreate the runtime from the YAML and Containerfile, retaining isolated files.
+    pub fn apply(&self, entry: &ProjectEntry, notify: impl Fn(&str)) -> Result<(), CoreError> {
+        let _lock = self.lock_project(entry)?;
+        let config = self.load_config(entry)?;
+        let mut host = self.host()?;
+        check_devices(&config)?;
+        let build_hash = self.prepare_image(entry, &config, true, &notify)?;
+        self.prepare_service_images(&config, &notify)?;
+        self.remove_runtime(entry)?;
+        let (id, meta) = self.create_runtime(entry, &config, &mut host, build_hash)?;
+        self.start_runtime(entry, &config, &host, (&id, false), meta, notify)?;
+        Ok(())
     }
 
     /// Remove the environment, workspace and registry entry.
@@ -462,6 +508,7 @@ impl<R: CommandRunner> Hub<R> {
         }
 
         self.remove_environment(entry)?;
+        self.remove_build(entry)?;
         if pending_exists || workspace_exists || exists(&staging)? {
             private_dir(&staging)?;
             let directory = open_directory(&staging)?;
@@ -522,6 +569,11 @@ impl<R: CommandRunner> Hub<R> {
     /// Detect the current host session.
     pub fn host(&self) -> Result<HostEnvironment, CoreError> {
         HostEnvironment::detect(&self.runner)
+    }
+
+    /// Return built-in and locally configured templates.
+    pub fn templates(&self) -> Result<Vec<TemplateSummary>, CoreError> {
+        catalog(&self.home)
     }
 
     fn check_workspace_path(&self, path: &Path) -> Result<(), CoreError> {
@@ -615,6 +667,99 @@ impl<R: CommandRunner> Hub<R> {
         read_json(&dir.join("meta.json"))
     }
 
+    fn ensure_image(&self, image: &str, notify: &impl Fn(&str)) -> Result<(), CoreError> {
+        let output = self.capture(&strings(["image", "exists", "--", image]))?;
+        if output.exit_code == 1 {
+            notify(&format!("Pulling image {image}"));
+            self.runner
+                .run_progress("podman", &strings(["pull", "--", image]))?
+                .checked("Pull image")?;
+        } else {
+            output.checked("Check local image")?;
+        }
+        Ok(())
+    }
+
+    fn prepare_image(
+        &self,
+        entry: &ProjectEntry,
+        config: &ProjectConfig,
+        rebuild: bool,
+        notify: &impl Fn(&str),
+    ) -> Result<Option<String>, CoreError> {
+        let Some(build) = &config.build else {
+            self.ensure_image(&image_for(config, entry), notify)?;
+            return Ok(None);
+        };
+        let recipe = Recipe::read(&entry.workspace_path, build)?;
+        let tag = image_tag(entry);
+        let previous = self.build_labels(entry, &tag)?;
+        if rebuild
+            || previous
+                .as_ref()
+                .and_then(|labels| labels.get("projecthub.build.hash"))
+                != Some(&recipe.hash)
+        {
+            private_dir(&self.data.join("builds"))?;
+            write_json(&self.data.join("builds").join(&entry.id), &tag)?;
+            notify(&format!("Building {tag}"));
+            self.runner
+                .run_progress("podman", &recipe.args(entry, build)?)?
+                .checked("Build project image")?;
+        }
+        Ok(Some(recipe.hash))
+    }
+
+    fn build_labels(
+        &self,
+        entry: &ProjectEntry,
+        tag: &str,
+    ) -> Result<Option<std::collections::BTreeMap<String, String>>, CoreError> {
+        let exists = self.capture(&strings(["image", "exists", "--", tag]))?;
+        if exists.exit_code == 1 {
+            return Ok(None);
+        }
+        exists.checked("Check project build image")?;
+        let output = self
+            .capture(&strings([
+                "image",
+                "inspect",
+                "--format",
+                "{{json .Labels}}",
+                "--",
+                tag,
+            ]))?
+            .checked("Inspect project build image")?;
+        let labels: Option<std::collections::BTreeMap<String, String>> =
+            parse_output(output.stdout.trim(), "podman image inspect labels")?;
+        let labels = labels.unwrap_or_default();
+        if labels.get("projecthub.build.owner") != Some(&entry.id) {
+            return Err(invalid(format!("Image {tag} is not owned by this project")));
+        }
+        Ok(Some(labels))
+    }
+
+    fn remove_build(&self, entry: &ProjectEntry) -> Result<(), CoreError> {
+        let marker = self.data.join("builds").join(&entry.id);
+        if !exists(&marker)? {
+            return Ok(());
+        }
+        let tag = image_tag(entry);
+        if self.build_labels(entry, &tag)?.is_some() {
+            self.capture(&strings(["rmi", "--", &tag]))?
+                .checked("Remove local build image")?;
+        }
+        self.capture(&strings([
+            "image",
+            "prune",
+            "--force",
+            "--filter",
+            &format!("label=projecthub.build.owner={}", entry.id),
+        ]))?
+        .checked("Prune superseded project builds")?;
+        fs::remove_file(&marker).map_err(|err| io_error("Remove image state", &marker, err))
+    }
+
     fn ensure_started(
         &self,
         entry: &ProjectEntry,
@@ -622,19 +767,13 @@ impl<R: CommandRunner> Hub<R> {
         host: &mut HostEnvironment,
         notify: impl Fn(&str),
     ) -> Result<String, CoreError> {
-        // Always check configured devices, even when a previous container exists.
-        for device in &config.devices {
-            if !exists(device)? {
-                return Err(CoreError::MissingDevice(device.clone()));
-            }
-        }
-        let path = self.env_dir(entry).join("meta.json");
-        let (id, running, mut meta) = if let Some(container) = self.inspect(entry)? {
+        check_devices(config)?;
+        let (id, running, meta) = if let Some(container) = self.inspect(entry)? {
             let meta = self
                 .meta(entry)?
-                .ok_or_else(|| invalid("Missing container state; run phub clean and retry"))?;
-            if is_drifted(Some(&meta), config)? {
-                const DRIFT: &str = "projecthub.yaml changed. Run phub clean to apply it; installed packages and the isolated home will be reset.";
+                .ok_or_else(|| invalid("Missing container state; run phub apply to recreate it"))?;
+            if is_drifted(Some(&meta), config, entry)? {
+                const DRIFT: &str = "Project configuration changed. Run phub apply to recreate the container and keep the isolated HOME.";
                 if !meta.setup_completed {
                     return Err(invalid(format!("Setup is incomplete. {DRIFT}")));
                 }
@@ -642,48 +781,79 @@ impl<R: CommandRunner> Hub<R> {
             }
             (container.id, container.state.status == "running", meta)
         } else {
-            let home = self.prepare_home(entry)?;
-            if config.capabilities.gui
-                && host.x11_socket_dir_exists
-                && let (Some(source), Some(display)) = (&host.xauthority, &host.display)
-            {
-                host.xauthority = Some(prepare_xauthority(
-                    source,
-                    display,
-                    &format!("phub-{}", config.name),
-                    &self.env_dir(entry).join("xauthority"),
-                )?);
-            }
-            let args = build_create_args(config, entry, host, &home)?;
-            let image = self.capture(&strings(["image", "exists", "--", &config.image]))?;
-            if image.exit_code == 1 {
-                notify(&format!("Pulling image {}", config.image));
-                self.runner
-                    .run_progress("podman", &strings(["pull", "--", &config.image]))?
-                    .checked("Pull image")?;
-            } else {
-                image.checked("Check local image")?;
-            }
-            let meta = Meta {
-                digest: config.digest()?,
-                setup_completed: false,
-                setup_next: 0,
-            };
-            write_json(&path, &meta)?;
-            let output = self.capture(&args)?.checked("Create container")?;
-            let id = output.stdout.trim().to_owned();
-            if id.is_empty() {
-                return Err(invalid("Podman did not return a container ID"));
-            }
+            let build_hash = self.prepare_image(entry, config, false, &notify)?;
+            self.prepare_service_images(config, &notify)?;
+            let (id, meta) = self.create_runtime(entry, config, host, build_hash)?;
             (id, false, meta)
         };
+        self.start_runtime(entry, config, host, (&id, running), meta, notify)?;
+        Ok(id)
+    }
 
+    fn create_runtime(
+        &self,
+        entry: &ProjectEntry,
+        config: &ProjectConfig,
+        host: &mut HostEnvironment,
+        build_hash: Option<String>,
+    ) -> Result<(String, Meta), CoreError> {
+        let home = self.prepare_home(entry)?;
+        if config.capabilities.gui
+            && host.x11_socket_dir_exists
+            && let (Some(source), Some(display)) = (&host.xauthority, &host.display)
+        {
+            host.xauthority = Some(prepare_xauthority(
+                source,
+                display,
+                &format!("phub-{}", config.name),
+                &self.env_dir(entry).join("xauthority"),
+            )?);
+        }
+        let meta = Meta {
+            digest: config.digest()?,
+            setup_completed: false,
+            setup_next: 0,
+            build_hash,
+            pod: !config.services.is_empty(),
+        };
+        if self.meta(entry)?.is_some_and(|previous| previous.pod) {
+            self.remove_pod(entry)?;
+        }
+        write_json(&self.env_dir(entry).join("meta.json"), &meta)?;
+        let pod = self.create_pod(entry, config)?;
+        let args = create_args(config, entry, host, &home, pod.as_deref())?;
+        let output = self.capture(&args)?.checked("Create container")?;
+        let id = output.stdout.trim().to_owned();
+        if id.is_empty() {
+            return Err(invalid("Podman did not return a container ID"));
+        }
+        Ok((id, meta))
+    }
+
+    fn start_runtime(
+        &self,
+        entry: &ProjectEntry,
+        config: &ProjectConfig,
+        host: &HostEnvironment,
+        (id, running): (&str, bool),
+        mut meta: Meta,
+        notify: impl Fn(&str),
+    ) -> Result<(), CoreError> {
+        let path = self.env_dir(entry).join("meta.json");
         if !running {
-            self.capture(&strings(["start", &id]))?
-                .checked("Start container")?;
+            if meta.pod {
+                let pod = self
+                    .pod_id(entry)?
+                    .ok_or_else(|| invalid("Project pod is missing; run phub apply"))?;
+                self.capture(&strings(["pod", "start", &pod]))?
+                    .checked("Start project pod")?;
+            } else {
+                self.capture(&strings(["start", id]))?
+                    .checked("Start container")?;
+            }
         }
         // Bootstrap's marker also detects a replaced or manually reset container layer.
-        let mut bootstrap = exec_args(&id, "0:0", None, host);
+        let mut bootstrap = exec_args(id, "0:0", None, host);
         bootstrap.extend(strings([
             "/bin/sh",
             "-c",
@@ -699,7 +869,7 @@ impl<R: CommandRunner> Hub<R> {
             for (index, command) in config.setup.iter().enumerate().skip(meta.setup_next) {
                 // The bundled Python template installs distribution packages.
                 let root = config.template.as_deref() == Some("python") && command == PYTHON_SETUP;
-                let mut setup = exec_args(&id, &identity(host, root), None, host);
+                let mut setup = exec_args(id, &identity(host, root), None, host);
                 with_ros(&mut setup);
                 setup.extend(strings(["/bin/sh", "-c", command]));
                 notify(&format!(
@@ -716,7 +886,7 @@ impl<R: CommandRunner> Hub<R> {
             meta.setup_completed = true;
             write_json(&path, &meta)?;
         }
-        Ok(id)
+        Ok(())
     }
 
     fn inspect(&self, entry: &ProjectEntry) -> Result<Option<Container>, CoreError> {
@@ -747,7 +917,10 @@ impl<R: CommandRunner> Hub<R> {
         Ok(Some(container))
     }
 
-    fn remove_environment(&self, entry: &ProjectEntry) -> Result<(), CoreError> {
+    fn remove_runtime(&self, entry: &ProjectEntry) -> Result<(), CoreError> {
+        if self.meta(entry)?.is_some_and(|meta| meta.pod) {
+            self.remove_pod(entry)?;
+        }
         match self.inspect(entry) {
             Ok(Some(container)) => {
                 self.capture(&strings(["rm", "-f", "--ignore", &container.id]))?
@@ -763,6 +936,11 @@ impl<R: CommandRunner> Hub<R> {
             }
             Err(err) => return Err(err),
         }
+        Ok(())
+    }
+
+    fn remove_environment(&self, entry: &ProjectEntry) -> Result<(), CoreError> {
+        self.remove_runtime(entry)?;
         let dir = self.env_dir(entry);
         if !exists(&dir)? {
             return Ok(());
@@ -926,9 +1104,44 @@ fn allocated_bytes(
     Ok(total)
 }
 
-fn is_drifted(meta: Option<&Meta>, config: &ProjectConfig) -> Result<bool, CoreError> {
+fn is_drifted(
+    meta: Option<&Meta>,
+    config: &ProjectConfig,
+    entry: &ProjectEntry,
+) -> Result<bool, CoreError> {
     let digest = config.digest()?;
-    Ok(meta.is_none_or(|meta| meta.digest != digest))
+    let Some(meta) = meta.filter(|meta| meta.digest == digest) else {
+        return Ok(true);
+    };
+    let Some(build) = &config.build else {
+        return Ok(false);
+    };
+    let recipe = Recipe::read(&entry.workspace_path, build)?;
+    Ok(meta.build_hash.as_deref() != Some(&recipe.hash))
+}
+
+fn check_devices(config: &ProjectConfig) -> Result<(), CoreError> {
+    for device in &config.devices {
+        if !exists(device)? {
+            return Err(CoreError::MissingDevice(device.clone()));
+        }
+        rustix::fs::access(
+            device,
+            rustix::fs::Access::READ_OK | rustix::fs::Access::WRITE_OK,
+        )
+        .map_err(|err| {
+            io_error(
+                "Access device (check permissions or group membership)",
+                device,
+                err.into(),
+            )
+        })?;
+    }
+    let bus = Path::new("/dev/bus/usb");
+    if config.capabilities.usb_bus && !bus.is_dir() {
+        return Err(CoreError::MissingDevice(bus.into()));
+    }
+    Ok(())
 }
 
 fn exists(path: &Path) -> Result<bool, CoreError> {

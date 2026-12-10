@@ -1,0 +1,241 @@
+//! Linux device discovery and stable YAML attachments.
+
+use std::{
+    fs, io,
+    os::unix::fs::{FileTypeExt, MetadataExt},
+    path::{Path, PathBuf},
+};
+
+use super::Hub;
+use crate::{
+    error::{CoreError, invalid, io_error},
+    registry::ProjectEntry,
+    runner::CommandRunner,
+};
+
+/// A device the host can pass through to a project.
+#[derive(Debug)]
+pub struct Device {
+    /// Stable path when the kernel or udev provides one.
+    pub path: PathBuf,
+    /// The active kernel device node.
+    pub target: PathBuf,
+    /// Device category shown in the catalog.
+    pub kind: &'static str,
+    /// Manufacturer, product or device name from sysfs.
+    pub description: String,
+    /// Whether the current user has read and write permissions.
+    pub accessible: bool,
+}
+
+/// Discover serial ports, cameras, game controllers, HID and raw USB nodes.
+///
+/// # Errors
+/// Returns an I/O error if an existing device directory cannot be enumerated.
+pub fn scan() -> Result<Vec<Device>, CoreError> {
+    scan_at(Path::new("/dev"), Path::new("/sys"))
+}
+
+fn scan_at(dev: &Path, sys: &Path) -> Result<Vec<Device>, CoreError> {
+    let mut devices = Vec::new();
+    for (dir, prefix, kind) in [
+        ("serial/by-id", "", "Serial"),
+        ("", "ttyUSB", "Serial"),
+        ("", "ttyACM", "Serial"),
+        ("", "video", "Camera"),
+        ("input", "js", "Joystick"),
+        ("", "hidraw", "HID"),
+    ] {
+        for path in children(&dev.join(dir))? {
+            if path
+                .file_name()
+                .is_some_and(|name| name.as_encoded_bytes().starts_with(prefix.as_bytes()))
+                && let Some(device) = describe(path, kind, sys)
+                && (dir == "serial/by-id"
+                    || !devices
+                        .iter()
+                        .any(|other: &Device| other.target == device.target))
+            {
+                devices.push(device);
+            }
+        }
+    }
+    for bus in children(&dev.join("bus/usb"))? {
+        for path in children(&bus)? {
+            if let Some(device) = describe(path, "USB", sys) {
+                devices.push(device);
+            }
+        }
+    }
+    devices.sort_by(|left, right| left.path.cmp(&right.path));
+    Ok(devices)
+}
+
+fn children(path: &Path) -> Result<Vec<PathBuf>, CoreError> {
+    let entries = match fs::read_dir(path) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => return Err(io_error("Read device directory", path, err)),
+    };
+    entries
+        .map(|entry| {
+            entry
+                .map(|entry| entry.path())
+                .map_err(|err| io_error("Read device entry", path, err))
+        })
+        .collect()
+}
+
+fn describe(path: PathBuf, kind: &'static str, sys: &Path) -> Option<Device> {
+    let target = path.canonicalize().ok()?;
+    let metadata = fs::metadata(&target).ok()?;
+    if !metadata.file_type().is_char_device() {
+        return None;
+    }
+    let node = target.file_name()?;
+    let rdev = metadata.rdev();
+    let class = match kind {
+        "Serial" => Some("tty"),
+        "Camera" => Some("video4linux"),
+        "Joystick" => Some("input"),
+        "HID" => Some("hidraw"),
+        _ => None,
+    };
+    let info = class
+        .map(|class| sys.join("class").join(class).join(node))
+        .filter(|path| path.exists())
+        .unwrap_or_else(|| {
+            sys.join("dev/char").join(format!(
+                "{}:{}",
+                rustix::fs::major(rdev),
+                rustix::fs::minor(rdev)
+            ))
+        });
+    let mut description = attribute(&info, "name").unwrap_or_default();
+    if let Ok(real) = info.canonicalize() {
+        for parent in real
+            .ancestors()
+            .take_while(|parent| parent.starts_with(sys))
+        {
+            if let (Some(vendor), Some(product)) = (
+                attribute(parent, "idVendor"),
+                attribute(parent, "idProduct"),
+            ) {
+                let label = [
+                    attribute(parent, "manufacturer"),
+                    attribute(parent, "product"),
+                    Some(format!("{vendor}:{product}")),
+                ]
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>()
+                .join(" ");
+                if description.is_empty() {
+                    description = label;
+                } else {
+                    description.push_str(&format!(" ({label})"));
+                }
+                break;
+            }
+        }
+    }
+    let accessible = rustix::fs::access(
+        &path,
+        rustix::fs::Access::READ_OK | rustix::fs::Access::WRITE_OK,
+    )
+    .is_ok();
+    Some(Device {
+        path,
+        target,
+        kind,
+        description,
+        accessible,
+    })
+}
+
+fn attribute(path: &Path, name: &str) -> Option<String> {
+    let value = fs::read_to_string(path.join(name)).ok()?;
+    let value: String = value.trim().chars().filter(|c| !c.is_control()).collect();
+    (!value.is_empty()).then_some(value)
+}
+
+impl<R: CommandRunner> Hub<R> {
+    /// Add a discovered device to the desired configuration and return its saved path.
+    ///
+    /// # Errors
+    /// Fails if the device is unavailable, inaccessible or the configuration cannot be updated.
+    pub fn attach_device(&self, entry: &ProjectEntry, path: &Path) -> Result<PathBuf, CoreError> {
+        let _lock = self.lock_project(entry)?;
+        let mut config = self.load_config(entry)?;
+        let devices = scan()?;
+        let device = devices
+            .into_iter()
+            .find(|device| device.path == path || device.target == path)
+            .ok_or_else(|| {
+                invalid(format!(
+                    "No supported device at {}; run phub devices scan",
+                    path.display()
+                ))
+            })?;
+        if !device.accessible {
+            return Err(invalid(format!(
+                "No read/write access to {}; check device permissions or group membership",
+                device.path.display()
+            )));
+        }
+        if !config.devices.contains(&device.path) {
+            config.devices.push(device.path.clone());
+            config.replace(&entry.workspace_path)?;
+        }
+        Ok(device.path)
+    }
+
+    /// Remove the exact configured path, including when the device is disconnected.
+    ///
+    /// # Errors
+    /// Returns errors reading or updating the project configuration.
+    pub fn detach_device(&self, entry: &ProjectEntry, path: &Path) -> Result<bool, CoreError> {
+        let _lock = self.lock_project(entry)?;
+        let mut config = self.load_config(entry)?;
+        let count = config.devices.len();
+        config.devices.retain(|device| device != path);
+        if config.devices.len() == count {
+            return Ok(false);
+        }
+        config.replace(&entry.workspace_path)?;
+        Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn resolves_by_id_links_with_usb_identity_from_sysfs() {
+        let fixture = tempfile::tempdir().unwrap();
+        let dev = fixture.path().join("dev");
+        let sys = fixture.path().join("sys");
+        let serial = dev.join("serial/by-id");
+        let usb = sys.join("devices/usb1/1-2");
+        fs::create_dir_all(&serial).unwrap();
+        fs::create_dir_all(usb.join("tty/ttyUSB0")).unwrap();
+        fs::create_dir_all(sys.join("class/tty")).unwrap();
+        symlink("/dev/null", dev.join("ttyUSB0")).unwrap();
+        symlink("../../ttyUSB0", serial.join("usb-test-lidar")).unwrap();
+        symlink(
+            "../../devices/usb1/1-2/tty/ttyUSB0",
+            sys.join("class/tty/null"),
+        )
+        .unwrap();
+        fs::write(usb.join("idVendor"), "10c4\n").unwrap();
+        fs::write(usb.join("idProduct"), "ea60\n").unwrap();
+        fs::write(usb.join("manufacturer"), "Fixture Labs\n").unwrap();
+        let scan = scan_at(&dev, &sys).unwrap();
+        assert_eq!(scan.len(), 1);
+        assert_eq!(scan[0].path, serial.join("usb-test-lidar"));
+        assert_eq!(scan[0].target, Path::new("/dev/null"));
+        assert_eq!(scan[0].description, "Fixture Labs 10c4:ea60");
+    }
+}
