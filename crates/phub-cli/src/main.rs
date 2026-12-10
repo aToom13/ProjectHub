@@ -551,7 +551,7 @@ fn run() -> Result<i32> {
         } => {
             let entry = resolve(target.name.as_deref())?;
             eprintln!(
-                "The environment stops temporarily while ProjectHub reads its files and service data."
+                "ProjectHub temporarily stops running containers to archive files and service data."
             );
             hub.export_project(&entry, &archive, snapshot.as_deref(), output)?;
             writeln!(out, "Exported {} to {}", entry.name, archive.display())?;

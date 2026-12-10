@@ -33,6 +33,17 @@ const ACL_NAMES: [&str; 2] = ["system.posix_acl_access", "system.posix_acl_defau
 struct HostAcls {
     workspace: Vec<FileAcl>,
     isolated: Vec<FileAcl>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    workspace_fifos: Vec<FifoLink>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    isolated_fifos: Vec<FifoLink>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct FifoLink {
+    path: Vec<u8>,
+    target: Vec<u8>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -174,32 +185,46 @@ impl<R: CommandRunner> Hub<R> {
         } else {
             None
         };
-        let was_running = previous
-            .as_ref()
-            .is_some_and(|container| container.state.status == "running");
-        let (container, needs_stop) = if let Some(container) = previous {
+        let existed = previous.is_some();
+        let (container, main_running) = if let Some(container) = previous {
             if !self.meta(entry)?.is_some_and(|meta| meta.setup_completed) {
                 return Err(invalid(
                     "Project setup is incomplete. Run phub shell to finish setup before exporting.",
                 ));
             }
-            (container.id, was_running)
+            let running = match container.state.status.as_str() {
+                "running" => true,
+                "created" | "initialized" | "configured" | "exited" | "stopped" => false,
+                _ => {
+                    return Err(invalid(
+                        "Project container is paused or in transition. Stop it before exporting.",
+                    ));
+                }
+            };
+            (container.id, running)
         } else {
             (
                 self.ensure_started(entry, &config, &mut self.host()?, &notify)?,
                 true,
             )
         };
-        let pod = if config.services.is_empty() {
-            None
+        let (pod, running) = if config.services.is_empty() {
+            (
+                None,
+                main_running
+                    .then(|| container.clone())
+                    .into_iter()
+                    .collect::<Vec<_>>(),
+            )
         } else {
-            self.pod_id(entry)?
+            let (pod, running) = self.pod_running_members(entry)?;
+            (Some(pod), running)
         };
         let (kind, unit) = pod
             .as_deref()
             .map_or((None, container.as_str()), |pod| (Some("pod"), pod));
-        let quiesced = if needs_stop {
-            self.runtime_action(kind, "stop", unit)
+        let quiesced = if !running.is_empty() {
+            self.stop_for_export(kind, unit)
         } else {
             Ok(())
         };
@@ -212,8 +237,13 @@ impl<R: CommandRunner> Hub<R> {
                 selected_snapshot.as_deref(),
             )
         });
-        if was_running {
-            let resumed = self.runtime_action(kind, "start", unit);
+        if existed && !running.is_empty() {
+            let mut args = vec!["start".to_owned()];
+            args.extend(running);
+            let resumed = self
+                .capture(&args)
+                .and_then(|out| out.checked("Restart project containers after export"))
+                .map(|_| ());
             return match (result, resumed) {
                 (Ok(()), Err(source)) => Err(CoreError::ExportRestart {
                     archive: output.to_owned(),
@@ -302,6 +332,8 @@ impl<R: CommandRunner> Hub<R> {
                 &HostAcls {
                     workspace: read_host_acls(&entry.workspace_path, &workspace)?,
                     isolated: read_host_acls(&env, &isolated)?,
+                    workspace_fifos: self.read_fifo_links(&entry.workspace_path, &workspace)?,
+                    isolated_fifos: self.read_fifo_links(&env, &isolated)?,
                 },
             )?;
             manifest.files = PIECES
@@ -361,6 +393,7 @@ impl<R: CommandRunner> Hub<R> {
             self.unpack_tree(&source_archive, &workspace)?;
             if let Some(acls) = &acls {
                 apply_host_acls(&workspace, &source_files, &acls.workspace)?;
+                self.restore_fifo_links(&workspace, &source_files, &acls.workspace_fifos)?;
             }
             let config_path = workspace.join(CONFIG_FILE);
             if !fs::symlink_metadata(&config_path).is_ok_and(|meta| meta.is_file()) {
@@ -384,6 +417,7 @@ impl<R: CommandRunner> Hub<R> {
             self.unpack_tree(&data_archive, &data)?;
             if let Some(acls) = &acls {
                 apply_host_acls(&data, &isolated_files, &acls.isolated)?;
+                self.restore_fifo_links(&data, &isolated_files, &acls.isolated_fifos)?;
             }
             private_dir(&data.join("home"))?;
             for image in manifest.seed.images() {
@@ -508,22 +542,90 @@ impl<R: CommandRunner> Hub<R> {
         Ok(())
     }
 
-    fn runtime_action(
+    fn read_fifo_links(
         &self,
-        kind: Option<&str>,
-        action: &'static str,
-        id: &str,
+        root: &Path,
+        entries: &BTreeMap<PathBuf, tar::EntryType>,
+    ) -> Result<Vec<FifoLink>, CoreError> {
+        let mut pipes = BTreeMap::<(u64, u64), &Path>::new();
+        let mut links = Vec::new();
+        for (relative, kind) in entries {
+            if !kind.is_fifo() {
+                continue;
+            }
+            let path = root.join(relative);
+            let identity = match fs::symlink_metadata(&path) {
+                Ok(meta) => (meta.dev(), meta.ino()),
+                Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+                    let out = self
+                        .capture(&strings([
+                            "unshare",
+                            "stat",
+                            "-c",
+                            "%d:%i",
+                            "--",
+                            fifo_path(&path)?,
+                        ]))?
+                        .checked("Read FIFO identity")?;
+                    out.stdout
+                        .trim()
+                        .split_once(':')
+                        .and_then(|(dev, ino)| Some((dev.parse().ok()?, ino.parse().ok()?)))
+                        .ok_or_else(|| invalid("Invalid FIFO identity returned by stat"))?
+                }
+                Err(err) => return Err(io_error("Inspect archived FIFO", &path, err)),
+            };
+            if let Some(target) = pipes.get(&identity) {
+                links.push(FifoLink {
+                    path: relative.as_os_str().as_bytes().to_vec(),
+                    target: target.as_os_str().as_bytes().to_vec(),
+                });
+            } else {
+                pipes.insert(identity, relative);
+            }
+        }
+        Ok(links)
+    }
+
+    fn restore_fifo_links(
+        &self,
+        root: &Path,
+        entries: &BTreeMap<PathBuf, tar::EntryType>,
+        links: &[FifoLink],
     ) -> Result<(), CoreError> {
+        let mut seen = BTreeSet::new();
+        for link in links {
+            let path = archive_file_path(&link.path)?;
+            let target = archive_file_path(&link.target)?;
+            if path == target
+                || !seen.insert(path.clone())
+                || [&path, &target]
+                    .into_iter()
+                    .any(|name| !entries.get(name).is_some_and(|kind| kind.is_fifo()))
+            {
+                return Err(invalid("Invalid archived FIFO hard link"));
+            }
+            self.capture(&strings([
+                "unshare",
+                "ln",
+                "--force",
+                "--no-dereference",
+                "--",
+                fifo_path(&root.join(target))?,
+                fifo_path(&root.join(path))?,
+            ]))?
+            .checked("Restore FIFO hard link")?;
+        }
+        Ok(())
+    }
+
+    fn stop_for_export(&self, kind: Option<&str>, id: &str) -> Result<(), CoreError> {
         let args = kind
             .into_iter()
-            .chain([action, id])
+            .chain(["stop", id])
             .map(str::to_owned)
             .collect::<Vec<_>>();
-        self.capture(&args)?.checked(if action == "stop" {
-            "Stop project for export"
-        } else {
-            "Restart project after export"
-        })?;
+        self.capture(&args)?.checked("Stop project for export")?;
         Ok(())
     }
 
@@ -1003,9 +1105,8 @@ fn apply_host_acls(
 ) -> Result<(), CoreError> {
     let mut seen = BTreeSet::new();
     for acl in acls {
-        let relative = PathBuf::from(std::ffi::OsString::from_vec(acl.path.clone()));
-        if normal_path(&relative)? != relative
-            || !seen.insert(relative.clone())
+        let relative = archive_file_path(&acl.path)?;
+        if !seen.insert(relative.clone())
             || !entries
                 .get(&relative)
                 .is_some_and(|kind| !kind.is_symlink())
@@ -1023,6 +1124,20 @@ fn apply_host_acls(
         }
     }
     Ok(())
+}
+
+fn archive_file_path(raw: &[u8]) -> Result<PathBuf, CoreError> {
+    let path = PathBuf::from(std::ffi::OsString::from_vec(raw.to_vec()));
+    if normal_path(&path)? == path {
+        Ok(path)
+    } else {
+        Err(invalid("Invalid archived file metadata path"))
+    }
+}
+
+fn fifo_path(path: &Path) -> Result<&str, CoreError> {
+    path.to_str()
+        .ok_or_else(|| invalid("Rootless FIFO metadata requires a UTF-8 path"))
 }
 
 #[cfg(test)]

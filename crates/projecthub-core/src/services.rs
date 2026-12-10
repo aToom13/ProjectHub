@@ -170,6 +170,30 @@ impl<R: CommandRunner> Hub<R> {
         Ok(self.inspect_pod(entry)?.map(|pod| pod.id))
     }
 
+    pub(super) fn pod_running_members(
+        &self,
+        entry: &ProjectEntry,
+    ) -> Result<(String, Vec<String>), CoreError> {
+        let pod = self
+            .inspect_pod(entry)?
+            .ok_or_else(|| invalid("Project pod is missing; run phub apply"))?;
+        let mut running = Vec::new();
+        for member in pod.containers {
+            match member.state.as_str() {
+                "running" => running.push(member.id),
+                "created" | "initialized" | "configured" | "exited" | "stopped" => {}
+                _ => {
+                    return Err(invalid(
+                        "Project pod has a paused or transitional container. Stop it before exporting.",
+                    ));
+                }
+            }
+        }
+        // Start the network namespace owner before its dependent containers.
+        running.sort_by_key(|id| id != &pod.infra_container_id);
+        Ok((pod.id, running))
+    }
+
     fn inspect_pod(&self, entry: &ProjectEntry) -> Result<Option<Pod>, CoreError> {
         let name = pod_name(entry);
         let output = self.capture(&strings(["pod", "exists", &name]))?;
@@ -235,4 +259,5 @@ struct Pod {
 #[serde(rename_all = "PascalCase")]
 struct PodMember {
     id: String,
+    state: String,
 }
