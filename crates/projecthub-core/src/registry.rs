@@ -73,6 +73,19 @@ impl ProjectEntry {
         self.verify_workspace_at(path, true)
     }
 
+    pub(crate) fn verify_deletion_file(&self, path: &Path, file: &File) -> Result<(), CoreError> {
+        let metadata = file
+            .metadata()
+            .map_err(|err| io_error("Read workspace at", path, err))?;
+        if self.workspace_identity != Some((metadata.dev(), metadata.ino())) {
+            return Err(invalid(format!(
+                "Workspace identity changed at {}",
+                path.display()
+            )));
+        }
+        Ok(())
+    }
+
     pub(crate) fn record_identity(&mut self) -> Result<bool, CoreError> {
         self.verify_workspace()?;
         if self.workspace_identity.is_some() {

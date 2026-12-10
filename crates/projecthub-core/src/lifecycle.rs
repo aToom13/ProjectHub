@@ -2,7 +2,7 @@
 
 use std::{
     env, fs, io,
-    os::unix::fs::MetadataExt,
+    os::{fd::AsRawFd, unix::fs::MetadataExt},
     path::{Path, PathBuf},
 };
 
@@ -462,22 +462,33 @@ impl<R: CommandRunner> Hub<R> {
         }
 
         self.remove_environment(entry)?;
-        if !pending_exists && workspace_exists {
+        if pending_exists || workspace_exists || exists(&staging)? {
             private_dir(&staging)?;
-            rename_no_replace(workspace, &pending)?;
-            if let Err(err) = entry.verify_deletion_target(&pending) {
-                rename_no_replace(&pending, workspace)?;
-                fs::remove_dir(&staging)
-                    .map_err(|source| io_error("Remove staging directory", &staging, source))?;
-                return Err(err);
+            let directory = open_directory(&staging)?;
+            let anchored_pending = descriptor_path(&directory).join("workspace");
+            let moved = !pending_exists && workspace_exists;
+            if moved {
+                rename_no_replace(workspace, &anchored_pending)?;
             }
-        }
-        if pending_exists || workspace_exists {
-            self.remove_tree(&pending)?;
-        }
-        if exists(&staging)? {
-            fs::remove_dir(&staging)
-                .map_err(|err| io_error("Remove staging directory", &staging, err))?;
+            if moved || pending_exists {
+                let checked = open_directory(&anchored_pending).and_then(|tree| {
+                    entry.verify_deletion_file(&pending, &tree)?;
+                    Ok(tree)
+                });
+                let tree = match checked {
+                    Ok(tree) => tree,
+                    Err(err) => {
+                        if moved {
+                            rename_no_replace(&anchored_pending, workspace)?;
+                            remove_empty_directory(&staging, &directory)?;
+                        }
+                        return Err(err);
+                    }
+                };
+                self.remove_workspace_contents(&tree)?;
+                remove_empty_directory(&anchored_pending, &tree)?;
+            }
+            remove_empty_directory(&staging, &directory)?;
         }
         let _registry_lock = lock_registry(&self.data)?;
         let mut registry = self.check_registered(entry)?;
@@ -768,6 +779,37 @@ impl<R: CommandRunner> Hub<R> {
         Ok(())
     }
 
+    fn remove_workspace_contents(&self, directory: &fs::File) -> Result<(), CoreError> {
+        let path = descriptor_path(directory);
+        match remove_contents(&path) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+                // The user namespace cannot open the parent's /proc entry. Inherit the
+                // directory as stdin so find and rm work inside the already verified inode.
+                let args = strings([
+                    "unshare",
+                    "find",
+                    "/proc/self/fd/0/.",
+                    "-mindepth",
+                    "1",
+                    "-maxdepth",
+                    "1",
+                    "-exec",
+                    "rm",
+                    "-rf",
+                    "--",
+                    "{}",
+                    "+",
+                ]);
+                self.runner
+                    .run_capture_with_directory("podman", &args, directory)?
+                    .checked("Remove workspace contents in Podman's user namespace")?;
+                Ok(())
+            }
+            Err(err) => Err(io_error("Remove workspace contents in", &path, err)),
+        }
+    }
+
     fn remove_tree(&self, path: &Path) -> Result<(), CoreError> {
         match fs::remove_dir_all(path) {
             Ok(()) => Ok(()),
@@ -810,6 +852,49 @@ impl<R: CommandRunner> Hub<R> {
     fn capture(&self, args: &[String]) -> Result<CommandOutput, CoreError> {
         self.runner.run_capture("podman", args)
     }
+}
+
+fn open_directory(path: &Path) -> Result<fs::File, CoreError> {
+    use rustix::fs::{Mode, OFlags, open};
+
+    open(
+        path,
+        OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map(fs::File::from)
+    .map_err(|err| io_error("Open directory", path, err.into()))
+}
+
+fn descriptor_path(directory: &fs::File) -> PathBuf {
+    Path::new("/proc/self/fd").join(directory.as_raw_fd().to_string())
+}
+
+fn remove_contents(path: &Path) -> io::Result<()> {
+    for entry in fs::read_dir(path)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            fs::remove_dir_all(entry.path())?;
+        } else {
+            fs::remove_file(entry.path())?;
+        }
+    }
+    Ok(())
+}
+
+fn remove_empty_directory(path: &Path, directory: &fs::File) -> Result<(), CoreError> {
+    let checked = directory
+        .metadata()
+        .map_err(|err| io_error("Read pinned directory at", path, err))?;
+    let present =
+        fs::symlink_metadata(path).map_err(|err| io_error("Read directory at", path, err))?;
+    if !present.is_dir() || (present.dev(), present.ino()) != (checked.dev(), checked.ino()) {
+        return Err(invalid(format!(
+            "Directory was moved or replaced while deleting {}",
+            path.display()
+        )));
+    }
+    fs::remove_dir(path).map_err(|err| io_error("Remove empty directory", path, err))
 }
 
 fn rename_no_replace(from: &Path, to: &Path) -> Result<(), CoreError> {
@@ -1237,5 +1322,91 @@ mod tests {
             .create("second", &dir.path().join("second"), &options, |_| {})
             .unwrap();
         assert!(hub.lock_project(&second).is_ok());
+    }
+
+    #[test]
+    fn fallback_keeps_the_workspace_open_when_its_staging_path_is_replaced()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::PermissionsExt;
+
+        // A real permission error triggers the fallback. Root bypasses this fixture's mode bits.
+        if rustix::process::geteuid().is_root() {
+            return Ok(());
+        }
+
+        struct ReplacedStaging {
+            root: PathBuf,
+        }
+
+        impl CommandRunner for ReplacedStaging {
+            fn run_capture(&self, _: &str, args: &[String]) -> Result<CommandOutput, CoreError> {
+                let exit_code = if args.starts_with(&strings(["container", "exists"])) {
+                    1
+                } else {
+                    assert!(args.starts_with(&strings(["unshare", "rm", "-rf"])));
+                    0
+                };
+                Ok(CommandOutput {
+                    exit_code,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                })
+            }
+
+            fn run_capture_with_directory(
+                &self,
+                program: &str,
+                args: &[String],
+                tree: &fs::File,
+            ) -> Result<CommandOutput, CoreError> {
+                assert_eq!(program, "podman");
+                assert!(args.starts_with(&strings(["unshare", "find", "/proc/self/fd/0/."])));
+                let descriptor = descriptor_path(tree);
+                let pending = fs::read_link(&descriptor).unwrap();
+                let staging = pending.parent().unwrap();
+                fs::rename(staging, self.root.join("moved")).unwrap();
+                fs::create_dir(staging).unwrap();
+                fs::rename(self.root.join("replacement"), &pending).unwrap();
+
+                fs::set_permissions(descriptor.join("locked"), fs::Permissions::from_mode(0o700))
+                    .unwrap();
+                remove_contents(&descriptor).unwrap();
+                Ok(CommandOutput {
+                    exit_code: 0,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                })
+            }
+
+            fn run_streaming(&self, _: &str, _: &[String]) -> Result<i32, CoreError> {
+                panic!("Unexpected streaming command")
+            }
+        }
+
+        let dir = tempfile::tempdir()?;
+        let hub = Hub::with_runner(
+            ReplacedStaging {
+                root: dir.path().to_owned(),
+            },
+            dir.path(),
+            &dir.path().join("data"),
+        )?;
+        let replacement = dir.path().join("replacement");
+        fs::create_dir(&replacement)?;
+        fs::write(replacement.join("keep.txt"), "unrelated")?;
+        let workspace = dir.path().join("workspace");
+        let entry = hub.create("sample", &workspace, &RegisterOptions::default(), |_| {})?;
+        let locked = workspace.join("locked");
+        fs::create_dir(&locked)?;
+        fs::write(locked.join("owned.txt"), "project")?;
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000))?;
+
+        assert!(hub.delete(&entry).is_err());
+        let survivor = dir
+            .path()
+            .join(format!(".phub-deleting-{}/workspace/keep.txt", entry.id));
+        assert_eq!(fs::read_to_string(survivor)?, "unrelated");
+        assert!(hub.has_project("sample")?);
+        Ok(())
     }
 }

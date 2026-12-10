@@ -1,6 +1,7 @@
 //! Injectable subprocess execution for Podman and diagnostic probes.
 
 use std::{
+    fs::File,
     os::unix::process::ExitStatusExt,
     process::{Command, ExitStatus, Stdio},
 };
@@ -23,6 +24,18 @@ pub trait CommandRunner: Send + Sync {
     /// Run without stdin and capture the output.
     fn run_capture(&self, program: &str, args: &[String]) -> Result<CommandOutput, CoreError>;
 
+    /// Capture output while supplying an open directory as file descriptor zero.
+    fn run_capture_with_directory(
+        &self,
+        program: &str,
+        _args: &[String],
+        _directory: &File,
+    ) -> Result<CommandOutput, CoreError> {
+        Err(crate::error::invalid(format!(
+            "{program} runner cannot pass a directory descriptor"
+        )))
+    }
+
     /// Run with the caller's stdin, stdout and stderr.
     fn run_streaming(&self, program: &str, args: &[String]) -> Result<i32, CoreError>;
 
@@ -38,19 +51,20 @@ pub struct SystemRunner;
 
 impl CommandRunner for SystemRunner {
     fn run_capture(&self, program: &str, args: &[String]) -> Result<CommandOutput, CoreError> {
-        let output = host_command(program, args)
-            .args(args)
-            .stdin(Stdio::null())
-            .output()
-            .map_err(|source| CoreError::Execute {
-                program: program.into(),
-                source,
-            })?;
-        Ok(CommandOutput {
-            exit_code: exit_code(output.status),
-            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-        })
+        capture(program, args, Stdio::null())
+    }
+
+    fn run_capture_with_directory(
+        &self,
+        program: &str,
+        args: &[String],
+        directory: &File,
+    ) -> Result<CommandOutput, CoreError> {
+        let stdin = directory.try_clone().map_err(|source| CoreError::Execute {
+            program: program.into(),
+            source,
+        })?;
+        capture(program, args, Stdio::from(stdin))
     }
 
     fn run_streaming(&self, program: &str, args: &[String]) -> Result<i32, CoreError> {
@@ -84,6 +98,22 @@ impl CommandRunner for SystemRunner {
             stderr: String::new(),
         })
     }
+}
+
+fn capture(program: &str, args: &[String], stdin: Stdio) -> Result<CommandOutput, CoreError> {
+    let output = host_command(program, args)
+        .args(args)
+        .stdin(stdin)
+        .output()
+        .map_err(|source| CoreError::Execute {
+            program: program.into(),
+            source,
+        })?;
+    Ok(CommandOutput {
+        exit_code: exit_code(output.status),
+        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+    })
 }
 
 fn exit_code(status: ExitStatus) -> i32 {
