@@ -418,11 +418,14 @@ mod tests {
     struct AbsentRuntime;
 
     impl CommandRunner for AbsentRuntime {
-        fn run_capture(
-            &self,
-            _program: &str,
-            _args: &[String],
-        ) -> Result<CommandOutput, CoreError> {
+        fn run_capture(&self, program: &str, _args: &[String]) -> Result<CommandOutput, CoreError> {
+            if program == "id" {
+                return Ok(CommandOutput {
+                    exit_code: 0,
+                    stdout: "audit\n".into(),
+                    stderr: String::new(),
+                });
+            }
             Ok(CommandOutput {
                 exit_code: 1,
                 stdout: String::new(),
@@ -433,6 +436,41 @@ mod tests {
         fn run_streaming(&self, _program: &str, _args: &[String]) -> Result<i32, CoreError> {
             Err(invalid("Unexpected streaming command in cleanup"))
         }
+    }
+
+    #[test]
+    fn explicit_host_icons_use_host_bytes_and_check_missing_files() {
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("data");
+        let hub = Hub::with_runner(AbsentRuntime, root.path(), &data).unwrap();
+        let workspace = root.path().join("work");
+        let project = hub
+            .create("robot", &workspace, &Default::default(), |_| {})
+            .unwrap();
+        let source = root.path().join("host.svg");
+        fs::write(&source, b"<svg/>").unwrap();
+        let host = crate::probe::HostEnvironment::detect(&AbsentRuntime).unwrap();
+        let copied = hub
+            .find_icon(
+                &project,
+                "unused",
+                &host,
+                "demo",
+                Some(AppIcon::Host(&source)),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(fs::read(copied).unwrap(), b"<svg/>");
+        assert!(
+            hub.find_icon(
+                &project,
+                "unused",
+                &host,
+                "absent",
+                Some(AppIcon::Host(&root.path().join("missing.svg")))
+            )
+            .is_err()
+        );
     }
 
     #[test]

@@ -4,6 +4,10 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File},
     io::{self, Read},
+    os::unix::{
+        ffi::{OsStrExt, OsStringExt},
+        fs::MetadataExt,
+    },
     path::{Component, Path, PathBuf},
 };
 
@@ -21,6 +25,23 @@ use crate::{
 };
 
 const PIECES: [&str; 3] = ["images.tar", "workspace.tar", "data.tar"];
+const ACLS_PART: &str = "host-acls.json";
+const ACL_NAMES: [&str; 2] = ["system.posix_acl_access", "system.posix_acl_default"];
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct HostAcls {
+    workspace: Vec<FileAcl>,
+    isolated: Vec<FileAcl>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct FileAcl {
+    path: Vec<u8>,
+    access: Option<Vec<u8>>,
+    default: Option<Vec<u8>>,
+}
 
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -81,6 +102,11 @@ impl<R: CommandRunner> Hub<R> {
         }
         let config = self.load_config(entry)?;
         let container = if let Some(container) = self.inspect(entry)? {
+            if !self.meta(entry)?.is_some_and(|meta| meta.setup_completed) {
+                return Err(invalid(
+                    "Project setup is incomplete. Run phub shell to finish setup before taking a snapshot.",
+                ));
+            }
             container.id
         } else {
             self.ensure_started(entry, &config, &mut self.host()?, notify)?
@@ -230,7 +256,7 @@ impl<R: CommandRunner> Hub<R> {
             retired: false,
         };
         let mut manifest = Bundle {
-            version: 1,
+            version: 2,
             transfer,
             seed,
             files: BTreeMap::new(),
@@ -267,10 +293,20 @@ impl<R: CommandRunner> Hub<R> {
                 &["home"][..]
             };
             self.pack_tree(&env, &stage.path().join(PIECES[2]), members)?;
-            validate_tree(&stage.path().join(PIECES[1]), false)?;
-            validate_tree(&stage.path().join(PIECES[2]), true)?;
+            let workspace = validate_tree(&stage.path().join(PIECES[1]), false)?;
+            let isolated = validate_tree(&stage.path().join(PIECES[2]), true)?;
+            // The user namespace maps IDs outside its range to an overflow value. Keep the
+            // host ACL for host-owned files so named ACL users survive export/import exactly.
+            write_json(
+                &stage.path().join(ACLS_PART),
+                &HostAcls {
+                    workspace: read_host_acls(&entry.workspace_path, &workspace)?,
+                    isolated: read_host_acls(&env, &isolated)?,
+                },
+            )?;
             manifest.files = PIECES
                 .into_iter()
+                .chain([ACLS_PART])
                 .map(|name| Ok((name.to_owned(), hash_file(&stage.path().join(name))?)))
                 .collect::<Result<_, CoreError>>()?;
             write_bundle(stage.path(), output, &manifest)
@@ -307,8 +343,9 @@ impl<R: CommandRunner> Hub<R> {
         validate_images(&incoming.path().join(PIECES[0]), &manifest.seed)?;
         let data_archive = incoming.path().join(PIECES[2]);
         let source_archive = incoming.path().join(PIECES[1]);
-        validate_tree(&source_archive, false)?;
-        validate_tree(&data_archive, true)?;
+        let source_files = validate_tree(&source_archive, false)?;
+        let isolated_files = validate_tree(&data_archive, true)?;
+        let acls = read_json::<HostAcls>(&incoming.path().join(ACLS_PART))?;
         let workspace_stage = tempfile::tempdir_in(&parent)
             .map_err(|err| io_error("Stage workspace in", &parent, err))?;
         let workspace = workspace_stage.path().join("workspace");
@@ -322,6 +359,9 @@ impl<R: CommandRunner> Hub<R> {
         private_dir(&data)?;
         let imported = (|| {
             self.unpack_tree(&source_archive, &workspace)?;
+            if let Some(acls) = &acls {
+                apply_host_acls(&workspace, &source_files, &acls.workspace)?;
+            }
             let config_path = workspace.join(CONFIG_FILE);
             if !fs::symlink_metadata(&config_path).is_ok_and(|meta| meta.is_file()) {
                 return Err(invalid("Archive is missing a regular projecthub.yaml"));
@@ -342,6 +382,9 @@ impl<R: CommandRunner> Hub<R> {
             }
             self.check_registration(&Registry::load(&self.data)?, &config.name, &destination)?;
             self.unpack_tree(&data_archive, &data)?;
+            if let Some(acls) = &acls {
+                apply_host_acls(&data, &isolated_files, &acls.isolated)?;
+            }
             private_dir(&data.join("home"))?;
             for image in manifest.seed.images() {
                 if self.image_exists(image)? {
@@ -649,7 +692,7 @@ fn write_bundle(stage: &Path, output: &Path, manifest: &Bundle) -> Result<(), Co
     header.set_mode(0o600);
     tar.append_data(&mut header, "manifest.json", serialized.as_slice())
         .map_err(archive_err)?;
-    for name in PIECES {
+    for name in manifest.files.keys() {
         tar.append_path_with_name(stage.join(name), name)
             .map_err(archive_err)?;
     }
@@ -713,7 +756,7 @@ fn read_bundle(path: &Path, stage: &Path) -> Result<Bundle, CoreError> {
             return Err(invalid(format!("Checksum mismatch in {name}")));
         }
     }
-    if found.len() != PIECES.len() {
+    if found.len() != manifest.files.len() {
         return Err(invalid("Archive is missing a required member"));
     }
     // Consume the frame checksum and reject data appended after the tar terminator.
@@ -733,12 +776,16 @@ fn read_bundle(path: &Path, stage: &Path) -> Result<Bundle, CoreError> {
 
 fn validate_manifest(manifest: &Bundle) -> Result<(), CoreError> {
     let transfer = &manifest.transfer;
-    if manifest.version != 1
-        || manifest.seed.retired
+    let file_count = match manifest.version {
+        1 => PIECES.len(),
+        2 if manifest.files.contains_key(ACLS_PART) => PIECES.len() + 1,
+        _ => return Err(invalid("Unsupported ProjectHub archive version")),
+    };
+    if manifest.seed.retired
         || transfer.len() != 32
         || !transfer.bytes().all(|c| c.is_ascii_hexdigit())
         || manifest.seed.main_image != transfer_image(transfer, "main")
-        || manifest.files.len() != PIECES.len()
+        || manifest.files.len() != file_count
         || PIECES
             .iter()
             .any(|name| !manifest.files.contains_key(*name))
@@ -834,7 +881,10 @@ fn normal_path(path: &Path) -> Result<PathBuf, CoreError> {
     Ok(clean)
 }
 
-fn validate_tree(path: &Path, isolated: bool) -> Result<(), CoreError> {
+fn validate_tree(
+    path: &Path,
+    isolated: bool,
+) -> Result<BTreeMap<PathBuf, tar::EntryType>, CoreError> {
     let mut archive = tar::Archive::new(open(path)?);
     let archive_err = |err| io_error("Read exported files", path, err);
     let mut types = BTreeMap::new();
@@ -895,6 +945,80 @@ fn validate_tree(path: &Path, isolated: bool) -> Result<(), CoreError> {
                     "Archive path crosses a non-directory: {}",
                     path.display()
                 )));
+            }
+        }
+    }
+    Ok(types)
+}
+
+fn read_host_acls(
+    root: &Path,
+    entries: &BTreeMap<PathBuf, tar::EntryType>,
+) -> Result<Vec<FileAcl>, CoreError> {
+    let uid = rustix::process::geteuid().as_raw();
+    let mut acls = Vec::new();
+    for (relative, kind) in entries {
+        if kind.is_symlink() {
+            continue;
+        }
+        let path = root.join(relative);
+        match fs::symlink_metadata(&path) {
+            Ok(meta) if !meta.is_symlink() && meta.uid() == uid => {}
+            Ok(_) => continue,
+            // Subordinate-owned paths are already covered by GNU tar inside the user namespace.
+            Err(err) if err.kind() == io::ErrorKind::PermissionDenied => continue,
+            Err(err) => return Err(io_error("Inspect ACL owner", &path, err)),
+        }
+        let [access, default] = ACL_NAMES.map(|name| read_acl(&path, name));
+        let (access, default) = (access?, default?);
+        if access.is_some() || default.is_some() {
+            acls.push(FileAcl {
+                path: relative.as_os_str().as_bytes().to_vec(),
+                access,
+                default,
+            });
+        }
+    }
+    Ok(acls)
+}
+
+fn read_acl(path: &Path, name: &str) -> Result<Option<Vec<u8>>, CoreError> {
+    use rustix::io::Errno;
+    let size = match rustix::fs::lgetxattr_query(path, name) {
+        Ok(size) => size,
+        Err(Errno::NODATA | Errno::NOTSUP) => return Ok(None),
+        Err(err) => return Err(io_error("Read ACL size", path, err.into())),
+    };
+    let mut bytes = vec![0; size];
+    let used = rustix::fs::lgetxattr(path, name, bytes.as_mut_slice())
+        .map_err(|err| io_error("Read ACL", path, err.into()))?;
+    bytes.truncate(used);
+    Ok(Some(bytes))
+}
+
+fn apply_host_acls(
+    root: &Path,
+    entries: &BTreeMap<PathBuf, tar::EntryType>,
+    acls: &[FileAcl],
+) -> Result<(), CoreError> {
+    let mut seen = BTreeSet::new();
+    for acl in acls {
+        let relative = PathBuf::from(std::ffi::OsString::from_vec(acl.path.clone()));
+        if normal_path(&relative)? != relative
+            || !seen.insert(relative.clone())
+            || !entries
+                .get(&relative)
+                .is_some_and(|kind| !kind.is_symlink())
+        {
+            return Err(invalid(
+                "Archive ACL does not reference a unique restored file",
+            ));
+        }
+        let path = root.join(&relative);
+        for (name, bytes) in ACL_NAMES.into_iter().zip([&acl.access, &acl.default]) {
+            if let Some(bytes) = bytes {
+                rustix::fs::lsetxattr(&path, name, bytes, rustix::fs::XattrFlags::empty())
+                    .map_err(|err| io_error("Restore host ACL", &path, err.into()))?;
             }
         }
     }

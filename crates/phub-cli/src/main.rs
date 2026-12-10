@@ -739,10 +739,20 @@ fn print_list(
         .max()
         .unwrap_or(0)
         .max(5);
+    let home: Vec<_> = projects
+        .iter()
+        .map(|project| project.home_bytes.map_or_else(|| "—".into(), human_bytes))
+        .collect();
+    let home_width = home
+        .iter()
+        .map(String::len)
+        .max()
+        .unwrap_or(0)
+        .max("HOME".len());
     if columns.is_some_and(|columns| {
-        name_width + template_width + image_width + state_width + 16 > columns
+        name_width + template_width + image_width + state_width + home_width + 2 * 4 > columns
     }) {
-        for project in projects {
+        for (project, usage) in projects.into_iter().zip(home) {
             writeln!(out, "{}", project.name)?;
             writeln!(out, "  State  {}", project.state)?;
             if let Some(image) = &project.image {
@@ -751,10 +761,6 @@ fn print_list(
             if let Some(template) = &project.template {
                 writeln!(out, "  Template  {template}")?;
             }
-            let usage = project
-                .home_bytes
-                .map(human_bytes)
-                .unwrap_or_else(|| "—".into());
             writeln!(out, "  HOME  {usage}")?;
         }
         return Ok(());
@@ -764,8 +770,7 @@ fn print_list(
         "{:<name_width$}  {:<template_width$}  {:<image_width$}  {:<state_width$}  HOME",
         "NAME", "TEMPLATE", "IMAGE", "STATE"
     )?;
-    for project in projects {
-        let usage = project.home_bytes.map_or_else(|| "—".into(), human_bytes);
+    for (project, usage) in projects.into_iter().zip(home) {
         writeln!(
             out,
             "{:<name_width$}  {:<template_width$}  {:<image_width$}  {:<state_width$}  {usage}",
@@ -805,6 +810,28 @@ mod tests {
         super::Cli::command().debug_assert();
     }
     use super::*;
+
+    #[test]
+    fn list_switches_to_labels_when_the_home_column_would_overflow() {
+        let record = || ProjectSummary {
+            name: "robot".into(),
+            template: None,
+            image: Some("ubuntu".into()),
+            config_error: None,
+            state: "running".into(),
+            home_bytes: Some(u64::MAX),
+        };
+        let mut wide = Vec::new();
+        print_list(&mut wide, vec![record()], None).unwrap();
+        let wide = String::from_utf8(wide).unwrap();
+        assert!(wide.starts_with("NAME") && wide.contains("STATE"));
+        let width = wide.lines().map(str::len).max().unwrap();
+        let mut narrow = Vec::new();
+        print_list(&mut narrow, vec![record()], Some(width - 1)).unwrap();
+        let narrow = String::from_utf8(narrow).unwrap();
+        assert!(narrow.starts_with("robot\n  State  running\n"));
+        assert!(narrow.contains("  Image  ubuntu\n"));
+    }
 
     #[test]
     fn parses_device_and_launcher_targets_with_or_without_project_names() {

@@ -504,9 +504,14 @@ impl<R: CommandRunner> Hub<R> {
         self.remove_runtime(entry)?;
         let runtime = self.create_runtime(entry, &config, &mut host, build_hash, None);
         if let Err(err) = runtime.and_then(|(id, meta)| {
-            self.start_runtime(entry, &config, &host, (&id, false), meta, notify)
+            self.start_runtime(entry, &config, &host, (&id, false), meta, &notify)
         }) {
             return after_recovery(Err(err), self.stop_runtime(entry));
+        }
+        if config.build.is_some()
+            && let Err(err) = self.prune_builds(entry)
+        {
+            notify(&format!("Could not prune superseded project builds: {err}"));
         }
         self.retire_seed(entry)
     }
@@ -766,6 +771,11 @@ impl<R: CommandRunner> Hub<R> {
             self.capture(&strings(["rmi", "--", &tag]))?
                 .checked("Remove local build image")?;
         }
+        self.prune_builds(entry)?;
+        fs::remove_file(&marker).map_err(|err| io_error("Remove image state", &marker, err))
+    }
+
+    fn prune_builds(&self, entry: &ProjectEntry) -> Result<(), CoreError> {
         self.capture(&strings([
             "image",
             "prune",
@@ -774,7 +784,7 @@ impl<R: CommandRunner> Hub<R> {
             &format!("label=projecthub.build.owner={}", entry.id),
         ]))?
         .checked("Prune superseded project builds")?;
-        fs::remove_file(&marker).map_err(|err| io_error("Remove image state", &marker, err))
+        Ok(())
     }
 
     fn ensure_started(
@@ -806,6 +816,12 @@ impl<R: CommandRunner> Hub<R> {
             };
             self.prepare_service_images(config, seed.as_ref(), &notify)?;
             let (id, meta) = self.create_runtime(entry, config, host, build_hash, seed.as_ref())?;
+            if seed.is_none()
+                && config.build.is_some()
+                && let Err(err) = self.prune_builds(entry)
+            {
+                notify(&format!("Could not prune superseded project builds: {err}"));
+            }
             (id, false, meta)
         };
         self.start_runtime(entry, config, host, (&id, running), meta, notify)?;
