@@ -277,25 +277,54 @@ pub(crate) fn write_bytes_if_unchanged(
     original: Option<&str>,
 ) -> Result<(), CoreError> {
     let staged = stage_bytes(path, bytes, mode)?;
-    if let Some(original) = original {
-        let meta = fs::symlink_metadata(path)
-            .map_err(|err| io_error("Inspect before saving", path, err))?;
-        if !meta.is_file()
-            || meta.mode() & 0o777 != mode
-            || fs::read_to_string(path).map_err(|err| io_error("Read before saving", path, err))?
-                != original
-        {
-            return Err(invalid(format!(
-                "{} changed during the update. Retry the command.",
-                path.display()
-            )));
-        }
-        staged.persist(path)
-    } else {
-        staged.persist_noclobber(path)
+    let Some(original) = original else {
+        staged
+            .persist_noclobber(path)
+            .map_err(|err| io_error("Create", path, err.error))?;
+        return sync_parent(path);
+    };
+
+    let generated = staged
+        .as_file()
+        .metadata()
+        .map_err(|err| io_error("Inspect pending edit for", path, err))?;
+    let mut exchanged = staged.into_temp_path();
+    exchange_files(&exchanged, path)?;
+    if file_matches(&exchanged, original.as_bytes(), mode).unwrap_or(false) {
+        return sync_parent(path);
     }
-    .map_err(|err| io_error("Save without overwriting another edit at", path, err.error))?;
-    sync_parent(path)
+
+    // The exchange captures exactly what was present at replacement. Restore it if the
+    // generated version is still current. A second concurrent edit must also be retained.
+    let generated_at = |path: &Path| {
+        fs::symlink_metadata(path)
+            .is_ok_and(|meta| (meta.dev(), meta.ino()) == (generated.dev(), generated.ino()))
+            && file_matches(path, bytes, mode).unwrap_or(false)
+    };
+    if generated_at(path) && exchange_files(&exchanged, path).is_ok() && generated_at(&exchanged) {
+        sync_parent(path)?;
+        return Err(invalid(format!(
+            "{} changed during the update. Your edit was restored.",
+            path.display()
+        )));
+    }
+    exchanged.disable_cleanup(true);
+    Err(invalid(format!(
+        "{} changed during the update. A competing version is saved at {}.",
+        path.display(),
+        exchanged.display()
+    )))
+}
+
+fn file_matches(path: &Path, bytes: &[u8], mode: u32) -> io::Result<bool> {
+    let metadata = fs::symlink_metadata(path)?;
+    Ok(metadata.is_file() && metadata.mode() & 0o777 == mode && fs::read(path)? == bytes)
+}
+
+fn exchange_files(left: &Path, right: &Path) -> Result<(), CoreError> {
+    use rustix::fs::{CWD, RenameFlags, renameat_with};
+    renameat_with(CWD, left, CWD, right, RenameFlags::EXCHANGE)
+        .map_err(|err| io_error("Exchange saved version at", right, err.into()))
 }
 
 fn stage_bytes(path: &Path, bytes: &[u8], mode: u32) -> Result<tempfile::NamedTempFile, CoreError> {
@@ -323,13 +352,15 @@ fn stage_bytes(path: &Path, bytes: &[u8], mode: u32) -> Result<tempfile::NamedTe
     Ok(tmp)
 }
 
+pub(crate) const SYNC_DIRECTORY: &str = "Sync directory";
+
 fn sync_parent(path: &Path) -> Result<(), CoreError> {
     let parent = path
         .parent()
         .ok_or_else(|| invalid("State file has no parent directory"))?;
     File::open(parent)
         .and_then(|dir| dir.sync_all())
-        .map_err(|err| io_error("Sync directory", parent, err))
+        .map_err(|err| io_error(SYNC_DIRECTORY, parent, err))
 }
 
 pub(crate) fn find_workspace(directory: &Path) -> Result<Option<&Path>, CoreError> {

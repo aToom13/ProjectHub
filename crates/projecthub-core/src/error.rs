@@ -28,6 +28,15 @@ pub enum CoreError {
         #[source]
         source: Box<CoreError>,
     },
+    /// A restore registered the workspace, but the registry directory failed to sync.
+    #[error("Imported workspace at {workspace}. Registry sync failed: {source}")]
+    ImportPublished {
+        /// Installed workspace path.
+        workspace: PathBuf,
+        /// Error syncing the newly published registry.
+        #[source]
+        source: Box<CoreError>,
+    },
     /// An input violates the ProjectHub configuration contract.
     #[error("{0}")]
     Invalid(String),

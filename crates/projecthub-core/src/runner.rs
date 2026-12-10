@@ -25,7 +25,11 @@ pub trait CommandRunner: Send + Sync {
     /// Run without stdin and capture the output.
     fn run_capture(&self, program: &str, args: &[String]) -> Result<CommandOutput, CoreError>;
 
-    /// Capture output while preserving native argument bytes, including file names.
+    /// Capture output with operating-system arguments.
+    ///
+    /// # Errors
+    /// The default adapter rejects non-UTF-8 arguments. Implementations that support
+    /// additional native bytes must override it, as `SystemRunner` does.
     fn run_capture_os(&self, program: &str, args: &[OsString]) -> Result<CommandOutput, CoreError> {
         let args = args
             .iter()

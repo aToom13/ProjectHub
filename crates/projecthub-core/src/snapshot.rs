@@ -22,7 +22,8 @@ use crate::{
     error::{CoreError, after_recovery, invalid, io_error},
     podman_spec::{mount_path, strings},
     registry::{
-        ProjectEntry, Registry, lock_registry, open_lock, private_dir, read_json, write_json,
+        ProjectEntry, Registry, SYNC_DIRECTORY, lock_registry, open_lock, private_dir, read_json,
+        write_json,
     },
     runner::CommandRunner,
 };
@@ -443,6 +444,7 @@ impl<R: CommandRunner> Hub<R> {
                 });
             match result {
                 Ok(entry) => Ok(entry),
+                Err(err @ CoreError::ImportPublished { .. }) => Err(err),
                 Err(err) => after_recovery(Err(err), self.remove_images(manifest.seed.images())),
             }
         })();
@@ -504,16 +506,22 @@ impl<R: CommandRunner> Hub<R> {
             if let Err(err) = write_json(&seed_path, seed) {
                 return after_recovery(Err(err), rollback());
             }
-            let id = entry.id.clone();
             registry.projects.push(entry);
             if let Err(err) = registry.save(&self.data) {
                 // Atomic persistence can report a directory sync error after publishing.
-                let published = Registry::load(&self.data).is_ok_and(|actual| {
-                    actual.projects.iter().any(|registered| registered.id == id)
-                });
-                if !published {
-                    return after_recovery(Err(err), rollback());
+                if matches!(
+                    err,
+                    CoreError::Io {
+                        action: SYNC_DIRECTORY,
+                        ..
+                    }
+                ) {
+                    return Err(CoreError::ImportPublished {
+                        workspace: destination.to_owned(),
+                        source: Box::new(err),
+                    });
                 }
+                return after_recovery(Err(err), rollback());
             }
             registry
                 .projects
@@ -521,6 +529,9 @@ impl<R: CommandRunner> Hub<R> {
                 .ok_or_else(|| invalid("Import registration is missing"))
         })();
         if let Err(err) = install {
+            if matches!(err, CoreError::ImportPublished { .. }) {
+                return Err(err);
+            }
             let rollback = (|| {
                 let placed = fs::symlink_metadata(destination)
                     .map_err(|err| io_error("Inspect imported workspace", destination, err))?;

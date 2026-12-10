@@ -500,7 +500,8 @@ impl<R: CommandRunner> Hub<R> {
     ///
     /// # Errors
     /// Build and configuration failures detected before replacement leave the current runtime intact.
-    /// A startup or setup failure after replacement may leave the new runtime stopped and unfinished.
+    /// A creation failure after removal may leave no runtime. A startup or setup failure may leave
+    /// the replacement stopped and unfinished. The isolated home stays in both cases.
     pub fn apply(&self, entry: &ProjectEntry, notify: impl Fn(&str)) -> Result<(), CoreError> {
         let _lock = self.lock_project(entry)?;
         let config = self.load_config(entry)?;
@@ -1361,6 +1362,41 @@ mod tests {
         runner.queue(&["podman", "container", "inspect"], 0, format!(
             r#"{{"Id":"container-id","State":{{"Status":"running"}},"Config":{{"Labels":{{"managed-by":"projecthub","projecthub.id":"{}"}}}}}}"#, entry.id
         ));
+    }
+
+    #[test]
+    fn image_switch_removes_unused_build_but_keeps_the_selected_build_tag() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = hub(dir.path());
+        let project = hub
+            .create(
+                "sample",
+                &dir.path().join("sample"),
+                &RegisterOptions::default(),
+                |_| {},
+            )
+            .unwrap();
+        let builds = hub.data.join("builds");
+        private_dir(&builds).unwrap();
+        let marker = builds.join(&project.id);
+        let tag = image_tag(&project);
+        write_json(&marker, &tag).unwrap();
+        let mut config = hub.load_config(&project).unwrap();
+        config.image = Some(tag);
+        hub.cleanup_builds(&project, &config).unwrap();
+        assert!(marker.exists());
+        hub.runner.queue(&["podman", "image", "exists"], 0, "");
+        hub.runner.queue(
+            &["podman", "image", "inspect"],
+            0,
+            format!(r#"{{"projecthub.build.owner":"{}"}}"#, project.id),
+        );
+        hub.runner.queue(&["podman", "rmi"], 0, "");
+        hub.runner.queue(&["podman", "image", "prune"], 0, "");
+        config.image = Some("docker.io/library/alpine:latest".into());
+        hub.cleanup_builds(&project, &config).unwrap();
+        assert!(!marker.exists());
+        hub.runner.finished();
     }
 
     #[test]
