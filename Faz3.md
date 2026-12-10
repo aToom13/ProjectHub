@@ -154,3 +154,70 @@ Arayüz bir "dekoratif SaaS dashboard" değil, sistem mühendisinin operasyon ko
 - [ ] Canlı kurulum/pull logları donma olmadan UI'a akar.
 - [ ] CachyOS Wayland üzerinde WebKitGTK render hatası olmadan çalışır ve `PKGBUILD` ile paketlenebilir.
 - [ ] CLI (`phub`) ve Masaüstü GUI (`phub-desktop`) aynı `registry.json` ve `projecthub.yaml` dosyaları üzerinde %100 senkron çalışır.
+- [ ] Aşağıdaki 4 bağımsız alt agent denetiminin tamamından `PASS` alınmış ve GitHub Actions CI yeşile dönmüştür.
+
+---
+
+## 8. Paralel Bağımsız Denetim, Revizyon Döngüsü ve GitHub Teslim Protokolü
+
+Faz 3 hem sistem/PTY Rust katmanını hem de Tauri görsel arayüzünü içerdiği için uygulama tamamlandığında aşağıdaki zorunlu doğrulama döngüsü işletilir:
+
+### 8.1. Git & GitHub Çalışma Akışı
+1. İşleme başlamadan önce `git rev-parse --show-toplevel` çıktısının `/home/atom13/Projeler/ProjectHub` olduğu ve `main` dalından (`feat/faz3-tauri-desktop`) çalışıldığı doğrulanır.
+2. `.github/workflows/ci.yml` dosyasına Faz 3 kontrolleri (`cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, frontend `tsc --noEmit` + build/test, `PKGBUILD` doğrulaması) eklenir.
+3. `gh pr create` ile PR açılır, `gh run watch` ile CI takip edilir.
+
+### 8.2. Paralel Bağımsız Alt Agent Denetimi
+Geliştirme tamamlandığında aşağıdaki **4 bağımsız alt agent** paralel olarak çalıştırılır:
+
+1. **Alt Agent 1 — Rust IPC, PTY & `$rust-skills` Denetçisi:**
+   - `crates/phub-desktop/src-tauri` (`commands.rs`, `pty.rs`, `telemetry.rs`) kodlarını `$rust-skills` (`conc-`, `own-`, `err-`, `api-`, `test-`) ile denetler.
+   - `delete_project` içinde sunucu taraflı `confirm_name` doğrulamasını, `pty.rs` kapanışında zombi süreç kalmamasını, `cargo clippy -- -D warnings` ve `cargo test --workspace` geçerliliğini doğrular.
+2. **Alt Agent 2 — Tasarım, Renk Sistemi & UI Denetçisi (`$frontend-design` + `$better-colors`):**
+   - Frontend kodunu `$frontend-design` (2 aşamalı tasarım planına uyum, AI-slop kart/gradyan/eyebrow klişelerinin yokluğu, hiyerarşi, klavye odağı, net aktif mikro-metinler) açısından denetler.
+   - `$better-colors` kurallarına göre tüm renk token'larını (OKLCH rampaları, primitive vs semantik token ayrımı, ham hex/oklch sızıntısı olmaması, durum renklerinin ≥15° ton ayrımı ve ölçülmüş kontrast oranları) doğrular.
+   - `tsc --noEmit`, frontend birim testleri ve silme onay modalı akışlarını test eder.
+3. **Alt Agent 3 — Gömülü Terminal, Canlı Akış & `$control-cli` Eşlik Denetçisi:**
+   - Gömülü `xterm.js` + `portable-pty` oturumlarının ANSI renkler, `resize`, `Ctrl-C`, sekme kapatma ve canlı `Channel` log akışı (`podman pull` / `setup`) davranışlarını test eder.
+   - CLI (`phub`) ile masaüstü GUI (`phub-desktop`) arasında aynı `registry.json` / `projecthub.yaml` / `.desktop` dosyaları üzerinde %100 senkronizasyon olduğunu doğrular.
+4. **Alt Agent 4 — Canlı Wayland E2E, Performans & Paketleme Denetçisi:**
+   - CachyOS Wayland oturumunda WebKitGTK render kararlılığını (DMA-BUF/beyaz ekran/titreme yok) ve gerçek projede gömülü terminalden GPU hızlandırmalı GUI penceresi başlatmayı test eder.
+   - `Clean` ve `Delete` sonrası açık PTY oturumlarının temiz kapandığını, UI açılış/bellek ayak izini ve `PKGBUILD` / `.deb` / `AppImage` paketleme çıktılarının doğruluğunu kontrol eder.
+
+### 8.3. Revizyon ve Bitirme Kuralı
+- 4 alt agent'tan gelen tüm tasarım, kontrast, PTY, performans ve kod bulguları önceliklendirilerek revize edilir.
+- Her revizyondan sonra ilgili alt agent'lar ve tam CI paketi **yeniden** çalıştırılır.
+- Tüm 4 bağımsız alt agent **`PASS (0 blocker, 0 kritik/orta bulgu)`** diyene ve GitHub Actions CI yeşil geçene kadar revizyon döngüsü devam eder.
+
+---
+
+## 9. Faz 3 Başlatma Prompt'u (Hazır Şablon)
+
+Faz 1 ve Faz 2 `main` dalına birleştirildikten sonra Faz 3 için ajana doğrudan şu prompt verilebilir:
+
+```text
+$rust-skills $frontend-design $better-colors $control-cli
+
+Önce klasördeki README.md, ARCHITECTURE.md, Faz1.md, Faz2.md ve Faz3.md dosyalarını eksiksiz oku ve mevcut kod tabanını incele.
+
+GÖREV VE KAPSAM:
+Faz3.md kapsamındaki Tauri v2 masaüstü uygulamasını (`crates/phub-desktop`), gömülü PTY terminali, canlı akış kanallarını, sistem tepsisini ve dağıtım paketlemesini (`PKGBUILD`) inşa et; paralel bağımsız alt agent'larla denetlet ve iş gerçekten %100 bitene kadar durma.
+
+GÜVENLİK VE GIT/GITHUB KURALLARI:
+1. `git rev-parse --show-toplevel` çıktısının `/home/atom13/Projeler/ProjectHub` olduğunu ve `main` dalının güncel olduğunu doğrula.
+2. `feat/faz3-tauri-desktop` branch'inde çalış, anlamlı milestone commit'leri at, `.github/workflows/ci.yml` dosyasını Faz 3 (Rust + Frontend + paket kontrolü) için genişlet, `gh pr create` + `gh run watch` ile CI'ın yeşil olduğunu doğrula.
+
+UYGULAMA KURALLARI:
+1. Rust arka ucu (`src-tauri`) doğrudan `projecthub-core` crate'ini kullanır; CLI subprocess'i çağırıp metin parse etmez. Tüm Rust kodu `$rust-skills` kurallarına uymalıdır.
+2. Frontend koduna başlamadan önce `$frontend-design` uyarınca 2 aşamalı tasarım planı ve `$better-colors` uyarınca OKLCH semantik token sistemi oluştur; ölçülmemiş kontrast bırakma.
+3. Gömülü `portable-pty` + `xterm.js` terminalini `$control-cli` beklentilerine uygun (resize, Ctrl-C, zombi süreç bırakmama) geliştir.
+
+PARALEL BAĞIMSIZ DENETİM VE REVİZYON DÖNGÜSÜ (ZORUNLU):
+Kodlama bittiğinde Faz3.md Bölüm 8'deki 4 bağımsız alt agent'ı PARALEL başlat:
+1. Rust IPC, PTY & `$rust-skills` Denetçisi
+2. Tasarım, Renk Sistemi & UI Denetçisi (`$frontend-design` + `$better-colors`)
+3. Gömülü Terminal, Canlı Akış & `$control-cli` Eşlik Denetçisi
+4. Canlı Wayland E2E, Performans & Paketleme Denetçisi
+
+Bulunan her kritik/orta sorunu (görsel/kontrast ve PTY hataları dahil) düzelt, etkilenen alt agent'ları ve tam test/CI paketini yeniden koştur. Tüm 4 bağımsız alt agent `PASS (0 blocker, 0 kritik/orta bulgu)` diyene ve GitHub Actions CI yeşil geçene kadar revizyon döngüsünü sürdür; ardından tur sayısını, gerçek komut çıktılarını ve PR/CI bağlantısını raporla.
+```

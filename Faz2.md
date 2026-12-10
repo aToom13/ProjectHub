@@ -199,3 +199,71 @@ services:
 - [ ] `phub devices scan` gerçek Linux USB/seri port cihazlarını insan okunur şekilde listeler.
 - [ ] `services:` bloğu ile oluşturulan yan servisler (`postgres`/`redis`) proje temizliğinde tamamen yok olur.
 - [ ] `phub tui` ve etkileşimli alt komutlar `$control-cli` PTY/tmux harness ile doğrulanmıştır.
+- [ ] Aşağıdaki 4 bağımsız alt agent denetiminin tamamından `PASS` alınmış ve GitHub Actions CI yeşile dönmüştür.
+
+---
+
+## 10. Paralel Bağımsız Denetim, Revizyon Döngüsü ve GitHub Teslim Protokolü
+
+Faz 2 kodu yazıldığında uygulayıcı ajan kendi çalışmasını tek başına onaylayamaz. Aşağıdaki süreç zorunludur:
+
+### 10.1. Git & GitHub Çalışma Akışı
+1. İşleme başlamadan önce `git rev-parse --show-toplevel` çıktısının `/home/atom13/Projeler/ProjectHub` olduğu ve güncel `main` dalından (`feat/faz2-dx-and-hardware`) çalışıldığı doğrulanır.
+2. `.github/workflows/ci.yml` dosyası Faz 2'nin yeni crate/modül testlerini (`cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`) kapsayacak şekilde güncellenir.
+3. `gh pr create` ile PR açılır, `gh run watch` ile CI takip edilir ve tüm denetimler geçene kadar PR birleştirilmez.
+
+### 10.2. Paralel Bağımsız Alt Agent Denetimi
+Uygulama tamamlandığında aşağıdaki **4 bağımsız alt agent** aynı anda (paralel) çalıştırılır:
+
+1. **Alt Agent 1 — Rust Kod Kalitesi & `$rust-skills` Denetçisi:**
+   - `devices.rs`, `ide.rs`, `desktop_export.rs`, `services.rs`, `build`, `snapshot` ve `phub tui` kodlarını `$rust-skills` kural ID'leriyle denetler.
+   - `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` koşar; üretim kodunda `unwrap()`/`expect()` veya gereksiz `clone()` varsa dosya/satır bazlı raporlar.
+2. **Alt Agent 2 — Canlı Donanım, Pod/Sidecar & Sıfır Kalıntı Denetçisi:**
+   - Gerçek makinede `phub devices scan` ile `/dev/serial/by-id` ve `/dev/video*` taramasını doğrular.
+   - `Containerfile` build + `phub apply` senaryosunda izole `$HOME` içindeki dosyaların korunduğunu test eder.
+   - `services: postgres/redis` tanımlı bir projede `podman pod` üzerinden `localhost:5432` erişimini test eder.
+   - `phub export-app` ile oluşturulan `.desktop` ve ikonların `clean`/`delete` sonrası `~/.local/share/applications` ve `~/.local/share/projecthub/envs/` altından %100 silindiğini kanıtlar.
+3. **Alt Agent 3 — TUI / CLI UX & `$control-cli` PTY Denetçisi:**
+   - `$control-cli` (`tmux` veya Python PTY harness) kullanarak `phub tui` açılışı, klavye navigasyonu, pencere boyutu değişimi (`resize`), `Ctrl-C`/`Esc` çıkışları ve `phub apply` uyarı akışlarını test eder.
+   - `phub devices scan`, `phub exported-apps` ve hata mesajlarının okunabilirliğini değerlendirir.
+4. **Alt Agent 4 — Performans, Snapshot & Kapsam Denetçisi:**
+   - `phub devices scan` ve `phub tui` açılış/yenileme gecikmesini, `podman pod` durdurma süresini ve `phub export`/`import` arşiv bütünlüğünü ölçer.
+   - Bozuk/eksik `Containerfile`, erişilemeyen cihaz veya çakışan `image` + `build` tanımlarını dener; Faz 3 (Tauri GUI) kapsamına taşma olmadığını doğrular.
+
+### 10.3. Revizyon ve Bitirme Kuralı
+- 4 alt agent'tan gelen tüm bulgular önceliklendirilir ve kodda düzeltilir.
+- Her düzeltme turundan sonra ilgili alt agent'lar ve tam test paketi **yeniden** çalıştırılır.
+- Tüm 4 bağımsız alt agent **`PASS (0 blocker, 0 kritik/orta bulgu)`** raporu verene ve GitHub Actions CI yeşil olana kadar döngü kesintisiz sürdürülür.
+
+---
+
+## 11. Faz 2 Başlatma Prompt'u (Hazır Şablon)
+
+Faz 1 `main` dalına birleştirildikten sonra bir sonraki ajana doğrudan şu prompt verilebilir:
+
+```text
+$rust-skills $control-cli
+
+Önce klasördeki README.md, ARCHITECTURE.md, Faz1.md ve Faz2.md dosyalarını eksiksiz oku ve mevcut kod tabanını incele.
+
+GÖREV VE KAPSAM:
+Yalnızca Faz2.md kapsamındaki özellikleri (`phub apply`, `Containerfile` build, `phub code`, `phub export-app`, `phub devices`, `snapshot`/`export`/`import`, `services:` pod sidecar'ları, kullanıcı şablonları ve `phub tui`) Faz 1 üzerine inşa et, paralel bağımsız alt agent'larla denetlet ve iş gerçekten %100 bitene kadar durma.
+Faz3.md kapsamındaki Tauri masaüstü GUI özelliklerine kesinlikle girme.
+
+GÜVENLİK VE GIT/GITHUB KURALLARI:
+1. `git rev-parse --show-toplevel` çıktısının `/home/atom13/Projeler/ProjectHub` olduğunu ve `main` dalının güncel olduğunu doğrula.
+2. `feat/faz2-dx-and-hardware` branch'inde çalış, anlamlı milestone commit'leri at, `.github/workflows/ci.yml` dosyasını güncel tut ve `gh pr create` + `gh run watch` ile GitHub Actions CI'ın yeşil olduğunu doğrula.
+
+UYGULAMA KURALLARI:
+1. Tüm Rust kodlarında `$rust-skills` kurallarını uygula (üretim kodunda `unwrap()`/`expect()` yok; core'da `thiserror`, CLI'da `anyhow`).
+2. `ARCHITECTURE.md` içindeki değişmezleri bozma (`projecthub-core` tek kaynak gerçekliktir; `clean` ve `delete` sırasında `.desktop` dosyaları, ikonlar ve sidecar volume'leri sıfır kalıntıyla silinmelidir).
+
+PARALEL BAĞIMSIZ DENETİM VE REVİZYON DÖNGÜSÜ (ZORUNLU):
+Kodlama bittiğinde Faz2.md Bölüm 10'daki 4 bağımsız alt agent'ı PARALEL başlat:
+1. Rust Kod Kalitesi & `$rust-skills` Denetçisi
+2. Canlı Donanım, Pod/Sidecar & Sıfır Kalıntı Denetçisi
+3. TUI / CLI UX & `$control-cli` PTY Denetçisi
+4. Performans, Snapshot & Kapsam Denetçisi
+
+Bulunan her kritik/orta sorunu düzelt, etkilenen alt agent'ları ve tam test paketini yeniden koştur. Tüm 4 bağımsız alt agent `PASS (0 blocker, 0 kritik/orta bulgu)` diyene ve GitHub Actions CI yeşil geçene kadar revizyon döngüsünü sürdür; ardından tur sayısını, gerçek komut çıktılarını ve PR/CI bağlantısını raporla.
+```
