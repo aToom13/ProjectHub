@@ -41,7 +41,10 @@ case "$#:${1:-}" in
                 ;;
             *) printf '%s\n' 'Invalid project name.' >&2; exit 2 ;;
         esac
-        [ "${#2}" -le 48 ] || exit 2
+        if [ "${#2}" -gt 48 ]; then
+            printf '%s\n' 'Project names must be at most 48 characters.' >&2
+            exit 2
+        fi
         printf '\033]777;projecthub;switch;%s\007' "$2"
         ;;
     *) printf '%s\n' 'Run phub --help for shell controls.' >&2; exit 2 ;;

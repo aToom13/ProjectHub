@@ -263,7 +263,10 @@ pub(crate) fn root_setup_args(container: &str, command: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::templates::configure;
+    use crate::{
+        provisioning::{Base, Package, ProvisionConfig},
+        templates::configure,
+    };
 
     fn host() -> HostEnvironment {
         HostEnvironment {
@@ -282,6 +285,34 @@ mod tests {
             pulse_socket: Some("/run/user/1000/pulse/native".into()),
             term: Some("xterm".into()),
             colorterm: None,
+        }
+    }
+
+    #[test]
+    fn provisions_ros_distro_unless_configuration_already_sets_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = configure("sample", None, None).unwrap();
+        config.provision = Some(ProvisionConfig {
+            base: Base::Ubuntu2404,
+            packages: vec![Package::RosJazzyBase],
+        });
+        let entry = ProjectEntry::new(&config, dir.path().into(), &[]).unwrap();
+        for (override_value, expected) in [
+            (None, "ROS_DISTRO=jazzy"),
+            (Some("custom"), "ROS_DISTRO=custom"),
+        ] {
+            if let Some(value) = override_value {
+                config.env.insert("ROS_DISTRO".into(), value.into());
+            }
+            let args =
+                build_create_args(&config, &entry, &host(), Path::new("/isolated/home")).unwrap();
+            assert_eq!(
+                args.windows(2)
+                    .filter(|pair| pair[0] == "-e" && pair[1].starts_with("ROS_DISTRO="))
+                    .map(|pair| pair[1].as_str())
+                    .collect::<Vec<_>>(),
+                [expected]
+            );
         }
     }
 

@@ -201,6 +201,9 @@ impl ProjectConfig {
             )));
         }
         validate_name(&self.name)?;
+        if let Some(provision) = &self.provision {
+            provision.validate(self.image.as_deref())?;
+        }
         match (&self.image, &self.build) {
             (Some(image), None) => validate_image(image)?,
             (None, Some(build)) => {
@@ -209,9 +212,6 @@ impl ProjectConfig {
                 validate_variables(&build.args)?;
             }
             _ => return Err(invalid("Specify exactly one of image or build")),
-        }
-        if let Some(provision) = &self.provision {
-            provision.validate(self.image.as_deref())?;
         }
         for (name, service) in &self.services {
             validate_name(name)?;
@@ -234,6 +234,8 @@ impl ProjectConfig {
                 .any(|part| matches!(part, "" | "." | ".."))
             || [
                 "/home",
+                "/root",
+                "/opt/ros",
                 "/etc",
                 "/dev",
                 "/proc",
@@ -244,6 +246,8 @@ impl ProjectConfig {
                 "/usr",
                 "/lib",
                 "/lib64",
+                "/var/lib",
+                "/var/cache",
                 "/tmp/.X11-unix",
             ]
             .iter()
@@ -420,9 +424,32 @@ mod tests {
                 && validate_name("Drone").is_err()
         );
         assert!(validate_name(&"a".repeat(49)).is_err());
-        for path in ["/", "/home", "/home/anyone", "/other/../home", "relative"] {
+        for path in [
+            "/",
+            "/home",
+            "/home/anyone",
+            "/root",
+            "/root/.config",
+            "/opt",
+            "/opt/ros",
+            "/opt/ros/jazzy",
+            "/var",
+            "/var/lib/dpkg",
+            "/var/cache/pacman",
+            "/other/../home",
+            "relative",
+        ] {
             config.workspace.container_path = path.into();
             assert!(config.validate().is_err(), "{path}");
+        }
+        for path in [
+            "/rooted",
+            "/opt/projects",
+            "/opt/ros-project",
+            "/var/workspace",
+        ] {
+            config.workspace.container_path = path.into();
+            assert!(config.validate().is_ok(), "{path}");
         }
         config.workspace = Workspace::default();
         config.version = 2;

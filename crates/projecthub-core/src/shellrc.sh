@@ -38,7 +38,10 @@ EOF
     }
     complete -F __phub_complete phub
 else
-    PS1="[phub:$PHUB_PROJECT] ${PS1:-\\$ }"
+    case "${PS1:-}" in
+        "[phub:$PHUB_PROJECT] "*) ;;
+        *) PS1="[phub:$PHUB_PROJECT] ${PS1:-\\$ }" ;;
+    esac
 fi
 if [ "$PHUB_SHELL_MODE" = dashboard ]; then
     __phub_exit() {

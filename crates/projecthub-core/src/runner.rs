@@ -194,3 +194,23 @@ fn host_command(program: &str, args: &[impl AsRef<OsStr>]) -> Command {
     }
     command
 }
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Seek, Write};
+
+    use super::*;
+
+    #[test]
+    fn capture_reads_a_file_from_stdin() {
+        let mut input = tempfile::tempfile().unwrap();
+        input.write_all(b"fixture payload\n").unwrap();
+        input.rewind().unwrap();
+        let output = SystemRunner
+            .run_capture_with_file("cat", &[], &input)
+            .unwrap();
+        assert_eq!(output.exit_code, 0);
+        assert_eq!(output.stdout, "fixture payload\n");
+        assert!(output.stderr.is_empty());
+    }
+}

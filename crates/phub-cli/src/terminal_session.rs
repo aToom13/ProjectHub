@@ -4,7 +4,7 @@ use std::{
     env,
     io::{self, Read, Write},
     num::NonZeroU16,
-    sync::mpsc::{Receiver, TryRecvError, sync_channel},
+    sync::mpsc::{Receiver, SyncSender, TryRecvError, TrySendError, sync_channel},
     thread,
 };
 
@@ -13,6 +13,9 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use portable_pty::{Child, CommandBuilder, ExitStatus, MasterPty, PtySize, native_pty_system};
 use projecthub_core::{config::validate_name, registry::ProjectEntry};
 use rustix::process::{Pid, Signal, kill_process_group};
+use zeroize::Zeroizing;
+
+const MAX_PASTE: usize = 256 * 1024;
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Request {
@@ -78,10 +81,11 @@ pub(crate) struct Session {
     pub(crate) entry: ProjectEntry,
     master: Box<dyn MasterPty + Send>,
     child: Box<dyn Child + Send + Sync>,
-    writer: Box<dyn Write + Send>,
+    input: SyncSender<Zeroizing<Vec<u8>>>,
     output: Receiver<Vec<u8>>,
     parser: vt100::Parser<ShellCallbacks>,
     dirty: bool,
+    input_notice: Option<&'static str>,
 }
 
 impl Session {
@@ -94,8 +98,19 @@ impl Session {
         cmd.args(["dashboard-shell", &entry.name, &entry.id]);
         // The child speaks xterm controls. Indexed colors use the host terminal's palette.
         cmd.env("TERM", "xterm-256color");
-        let writer = pair.master.take_writer().context("Open PTY input")?;
+        let mut writer = pair.master.take_writer().context("Open PTY input")?;
         let mut reader = pair.master.try_clone_reader().context("Open PTY output")?;
+        let (input, writes) = sync_channel::<Zeroizing<Vec<u8>>>(32);
+        thread::Builder::new()
+            .name("project-terminal-input".into())
+            .spawn(move || {
+                while let Ok(bytes) = writes.recv() {
+                    if writer.write_all(&bytes).is_err() {
+                        break;
+                    }
+                }
+            })
+            .context("Write project terminal")?;
         let (send, output) = sync_channel(32);
         thread::Builder::new()
             .name("project-terminal".into())
@@ -122,7 +137,7 @@ impl Session {
         Ok(Self {
             entry,
             child,
-            writer,
+            input,
             master: pair.master,
             output,
             parser: vt100::Parser::new_with_callbacks(
@@ -132,6 +147,7 @@ impl Session {
                 ShellCallbacks::default(),
             ),
             dirty: true,
+            input_notice: None,
         })
     }
 
@@ -154,10 +170,12 @@ impl Session {
         }
         let status = self.child.try_wait().context("Read project shell status")?;
         let responses = std::mem::take(&mut self.parser.callbacks_mut().responses);
-        if status.is_none() && !responses.is_empty() {
-            self.writer
-                .write_all(&responses)
-                .context("Answer terminal query")?;
+        if status.is_none()
+            && !responses.is_empty()
+            && let Err(TrySendError::Full(mut responses)) =
+                self.input.try_send(Zeroizing::new(responses))
+        {
+            self.parser.callbacks_mut().responses = std::mem::take(&mut *responses);
         }
         Ok(if drained { status } else { None })
     }
@@ -166,18 +184,30 @@ impl Session {
         self.parser.callbacks_mut().request.take()
     }
 
-    pub(crate) fn launcher_error(&self) -> Option<String> {
-        let contents = self.parser.screen().contents();
-        let start = contents
-            .rfind("\nError: ")
-            .map(|offset| offset + 1)
-            .or_else(|| contents.starts_with("Error: ").then_some(0))?;
-        Some(
-            contents[start + "Error: ".len()..]
-                .chars()
-                .take(300)
-                .collect(),
-        )
+    pub(crate) fn launcher_error(&mut self) -> Option<String> {
+        let screen = self.parser.screen_mut();
+        let current = screen.scrollback();
+        let max = screen.scrollback_len();
+        let step = (usize::from(screen.size().0.get()) / 2).max(1);
+        let message = (0..=max)
+            .step_by(step)
+            .chain(std::iter::once(max))
+            .find_map(|offset| {
+                screen.set_scrollback(offset);
+                let contents = screen.contents();
+                let start = contents
+                    .rfind("\nError: ")
+                    .map(|offset| offset + 1)
+                    .or_else(|| contents.starts_with("Error: ").then_some(0))?;
+                Some(
+                    contents[start + "Error: ".len()..]
+                        .chars()
+                        .take(300)
+                        .collect(),
+                )
+            });
+        screen.set_scrollback(current);
+        message
     }
 
     pub(crate) fn resize(&mut self, size: (u16, u16)) -> Result<()> {
@@ -203,7 +233,10 @@ impl Session {
         // Render retained terminal cells and restore the guest cursor after drawing the status line.
         write!(out, "\x1b[0m\x1b[2J\x1b[H{}", screen.contents_formatted())?;
         if height > 1 {
-            let notice = format!(" {}  ·  F2 Projects  ·  phub --help", self.entry.name);
+            let notice = match self.input_notice {
+                Some(message) => format!(" {message}  ·  F2 Projects"),
+                None => format!(" {}  ·  F2 Projects  ·  phub --help", self.entry.name),
+            };
             let notice: String = notice.chars().take(usize::from(width)).collect();
             write!(out, "\x1b[{height};1H\x1b[0;7m\x1b[2K{notice}\x1b[0m")?;
         }
@@ -233,18 +266,45 @@ impl Session {
             screen.set_scrollback(0);
             self.dirty = true;
         }
-        self.writer
-            .write_all(key_bytes(key, screen.application_cursor()).as_bytes())
+        let data = key_bytes(key, screen.application_cursor()).into_bytes();
+        self.send_input(Zeroizing::new(data))
     }
 
-    pub(crate) fn paste(&mut self, text: &str) -> io::Result<()> {
-        if self.parser.screen().bracketed_paste() {
-            self.writer.write_all(b"\x1b[200~")?;
-            self.writer.write_all(text.replace('\x1b', "").as_bytes())?;
-            self.writer.write_all(b"\x1b[201~")
-        } else {
-            self.writer.write_all(text.as_bytes())
+    pub(crate) fn paste(&mut self, text: String) -> io::Result<()> {
+        let text = Zeroizing::new(text);
+        if text.len() > MAX_PASTE {
+            self.input_notice = Some("Paste exceeds 256 KiB");
+            self.dirty = true;
+            return Ok(());
         }
+        let mut data = Zeroizing::new(Vec::with_capacity(text.len() + 12));
+        if self.parser.screen().bracketed_paste() {
+            data.extend_from_slice(b"\x1b[200~");
+            data.extend(text.bytes().filter(|&byte| byte != 0x1b));
+            data.extend_from_slice(b"\x1b[201~");
+        } else {
+            data.extend_from_slice(text.as_bytes());
+        }
+        self.send_input(data)
+    }
+
+    fn send_input(&mut self, data: Zeroizing<Vec<u8>>) -> io::Result<()> {
+        if data.is_empty() {
+            return Ok(());
+        }
+        let message = match self.input.try_send(data) {
+            Ok(()) => None,
+            Err(TrySendError::Full(_)) => Some("Project terminal input is busy"),
+            Err(TrySendError::Disconnected(_)) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "Project terminal closed",
+                ));
+            }
+        };
+        self.dirty |= self.input_notice != message;
+        self.input_notice = message;
+        Ok(())
     }
 }
 

@@ -695,8 +695,9 @@ impl<R: CommandRunner> Hub<R> {
     }
 
     fn commit_image(&self, container: &str, tag: &str) -> Result<(), CoreError> {
+        // Squash preserves guest UIDs when committing a stopped keep-id container.
         let output = self
-            .capture(&strings(["commit", "--", container, tag]))?
+            .capture(&strings(["commit", "--squash", "--", container, tag]))?
             .checked("Commit container image")?;
         if output.stdout.trim().is_empty() {
             return Err(invalid("Podman commit returned no image ID"));

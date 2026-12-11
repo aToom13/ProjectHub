@@ -1,6 +1,7 @@
 //! Project dashboard and isolated shell workspace.
 
 mod form;
+mod jobs;
 mod terminal_form;
 
 use std::{
@@ -46,6 +47,7 @@ const SELECTION: Color = Color::Rgb(144, 233, 219);
 const WARNING: Color = Color::Rgb(255, 178, 165);
 
 use form::Form;
+use jobs::{Finished, Job, Jobs};
 
 use crate::terminal_session::{Request, Session};
 
@@ -60,6 +62,7 @@ pub(crate) fn run(hub: &Hub, project: Option<&str>) -> Result<i32> {
     let mut state = Dashboard::default();
     state.refresh(hub);
     let mut overview = Overview::start()?;
+    let mut jobs = Jobs::start()?;
     let mut sessions = Vec::<Session>::new();
     let mut size = terminal::size()?;
     let mut active = if let Some(name) = project {
@@ -74,6 +77,52 @@ pub(crate) fn run(hub: &Hub, project: Option<&str>) -> Result<i32> {
 
     loop {
         redraw |= overview.update(&mut state);
+        if jobs.busy {
+            match jobs.poll() {
+                Ok(Some(Finished::Runtime(action, entry, result))) => {
+                    if result.is_ok() {
+                        sessions.retain(|shell| shell.entry.id != entry.id);
+                        if action == Action::Remove {
+                            windows.retain_mut(|window| {
+                                if window.id == entry.id {
+                                    let _ = window.child.kill();
+                                    let _ = window.child.wait();
+                                    false
+                                } else {
+                                    true
+                                }
+                            });
+                        }
+                    }
+                    state.runtime_finished(hub, action, &entry, result);
+                    redraw = true;
+                }
+                Ok(Some(Finished::Register(mut form, result))) => {
+                    state.message = None;
+                    match result {
+                        Ok(entry) => {
+                            state.refresh(hub);
+                            state.select(&entry.name);
+                            state.message = Some((
+                                false,
+                                format!("{} ready. Press Enter to open a shell.", entry.name),
+                            ));
+                        }
+                        Err(err) => {
+                            form.report(err);
+                            state.form = Some(*form);
+                        }
+                    }
+                    redraw = true;
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    state.report(err);
+                    overview.request();
+                    redraw = true;
+                }
+            }
+        }
         windows.retain_mut(|window| match window.child.try_wait() {
             Ok(None) => true,
             Ok(Some(status)) => {
@@ -207,7 +256,7 @@ pub(crate) fn run(hub: &Hub, project: Option<&str>) -> Result<i32> {
                     }
                 }
                 Event::Paste(text) => {
-                    if let Err(err) = sessions[index].paste(&text) {
+                    if let Err(err) = sessions[index].paste(text) {
                         state.report(err);
                         sessions.remove(index);
                         active = None;
@@ -216,6 +265,9 @@ pub(crate) fn run(hub: &Hub, project: Option<&str>) -> Result<i32> {
                 }
                 _ => {}
             }
+            continue;
+        }
+        if jobs.busy {
             continue;
         }
         if let Event::Paste(text) = event {
@@ -238,16 +290,12 @@ pub(crate) fn run(hub: &Hub, project: Option<&str>) -> Result<i32> {
                 state.form = None;
             } else if size.0 >= 24 && size.1 >= 8 && key.code != KeyCode::Esc {
                 match form.key(hub, key) {
-                    Ok(Some(entry)) => {
-                        state.form = None;
-                        state.refresh(hub);
-                        state.select(&entry.name);
-                        state.message = Some((
-                            false,
-                            format!("{} ready. Press Enter to open a shell.", entry.name),
-                        ));
+                    Ok(true) => {
+                        if let Some(form) = state.form.take() {
+                            state.submit(&mut jobs, Job::Register(Box::new(form)));
+                        }
                     }
-                    Ok(None) => {}
+                    Ok(false) => {}
                     Err(err) => form.report(err),
                 }
             }
@@ -263,20 +311,8 @@ pub(crate) fn run(hub: &Hub, project: Option<&str>) -> Result<i32> {
                 && size.1 >= 8
                 && confirm.key(key)
                 && let Some(confirm) = state.confirm.take()
-                && state.change_runtime(hub, confirm.action, &confirm.entry)
             {
-                sessions.retain(|shell| shell.entry.id != confirm.entry.id);
-                if confirm.action == Action::Remove {
-                    windows.retain_mut(|window| {
-                        if window.id == confirm.entry.id {
-                            let _ = window.child.kill();
-                            let _ = window.child.wait();
-                            false
-                        } else {
-                            true
-                        }
-                    });
-                }
+                state.submit(&mut jobs, Job::Runtime(confirm.action, confirm.entry));
             }
             continue;
         }
@@ -315,11 +351,7 @@ pub(crate) fn run(hub: &Hub, project: Option<&str>) -> Result<i32> {
                         Ok(entry) if key.code == KeyCode::Char('d') => {
                             state.confirm = Some(Confirmation::new(Action::Remove, entry));
                         }
-                        Ok(entry) => {
-                            if state.change_runtime(hub, Action::Stop, &entry) {
-                                sessions.retain(|shell| shell.entry.id != entry.id);
-                            }
-                        }
+                        Ok(entry) => state.submit(&mut jobs, Job::Runtime(Action::Stop, entry)),
                         Err(err) => {
                             state.report(err);
                             overview.request();
@@ -674,13 +706,35 @@ impl Dashboard {
         self.message = Some((true, err.to_string()));
     }
 
-    fn change_runtime(&mut self, hub: &Hub, action: Action, entry: &ProjectEntry) -> bool {
-        let result = match action {
-            Action::Clean => hub.clean(entry),
-            Action::Stop => hub.stop(entry),
-            Action::Remove => hub.delete(entry),
+    fn submit(&mut self, jobs: &mut Jobs, job: Job) {
+        let message = match &job {
+            Job::Runtime(action, entry) => {
+                let operation = match action {
+                    Action::Stop => "Stopping",
+                    Action::Clean => "Cleaning",
+                    Action::Remove => "Removing",
+                };
+                format!("{operation} {}…", entry.name)
+            }
+            Job::Register(_) => "Saving project registration…".into(),
         };
-        let success = result.is_ok();
+        match jobs.submit(job) {
+            None => self.message = Some((false, message)),
+            Some(Job::Register(mut form)) => {
+                form.report(anyhow::anyhow!("Project operations are unavailable"));
+                self.form = Some(*form);
+            }
+            Some(Job::Runtime(_, _)) => self.report("Project operations are unavailable"),
+        }
+    }
+
+    fn runtime_finished(
+        &mut self,
+        hub: &Hub,
+        action: Action,
+        entry: &ProjectEntry,
+        result: Result<()>,
+    ) {
         self.message = Some(match result {
             Ok(()) => match action {
                 Action::Clean => (
@@ -690,10 +744,9 @@ impl Dashboard {
                 Action::Stop => (false, format!("Stopped {}.", entry.name)),
                 Action::Remove => (false, format!("Removed {}.", entry.name)),
             },
-            Err(err) => (true, err.to_string()),
+            Err(err) => (true, format!("{err:#}")),
         });
         self.refresh(hub);
-        success
     }
 }
 

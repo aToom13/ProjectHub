@@ -259,7 +259,7 @@ impl Form {
         }
     }
 
-    pub(super) fn key(&mut self, hub: &Hub, key: KeyEvent) -> Result<Option<ProjectEntry>> {
+    pub(super) fn key(&mut self, hub: &Hub, key: KeyEvent) -> Result<bool> {
         match self.page {
             Page::Source if key.code == KeyCode::Enter && self.focus == Row::Next => {
                 self.validate_source()?;
@@ -282,11 +282,15 @@ impl Form {
                     .as_mut()
                     .is_some_and(|terminal| terminal.key(key))
                 {
-                    return self.save(hub).map(Some);
+                    self.terminal
+                        .as_ref()
+                        .context("Terminal settings are missing")?
+                        .validate()?;
+                    return Ok(true);
                 }
             }
         }
-        Ok(None)
+        Ok(false)
     }
 
     fn source(&self) -> &Source {
@@ -468,7 +472,7 @@ impl Form {
         }
     }
 
-    fn save(&mut self, hub: &Hub) -> Result<ProjectEntry> {
+    pub(super) fn save(&mut self, hub: &Hub) -> Result<ProjectEntry> {
         self.terminal
             .as_ref()
             .context("Terminal settings are missing")?

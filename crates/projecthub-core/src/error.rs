@@ -37,6 +37,13 @@ pub enum CoreError {
         #[source]
         source: Box<CoreError>,
     },
+    /// A root password policy was saved, but the running container could not be updated.
+    #[error("Root password policy saved. Updating the running container failed: {source}")]
+    RootPolicyPublished {
+        /// Error checking or updating the running container.
+        #[source]
+        source: Box<CoreError>,
+    },
     /// A state file was installed, but its containing directory could not be synced.
     #[error("State saved in {path}. Directory sync failed: {source}")]
     StateSync {

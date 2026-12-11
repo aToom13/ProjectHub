@@ -12,6 +12,7 @@ anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 crossterm = "0.29"
 jsonc-parser = { version = "0.34", features = ["cst"] }
+portable-pty = "0.9.0"
 projecthub-core = { path = "crates/projecthub-core" }
 ratatui = { version = "0.30.2", default-features = false, features = ["crossterm_0_29", "unstable-rendered-line-info"] }
 rustix = { version = "1", features = ["fs", "process"] }
@@ -25,8 +26,10 @@ thiserror = "2"
 time = { version = "0.3", features = ["formatting"] }
 tar = { version = "0.4.46", default-features = false }
 uuid = { version = "1", features = ["v4"] }
+vt100 = "0.18.1"
 yaml-edit = { version = "0.3.6", default-features = false }
 zstd = "0.13"
+zeroize = "1.8.2"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

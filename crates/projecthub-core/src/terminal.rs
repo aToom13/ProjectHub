@@ -112,3 +112,49 @@ impl<R: CommandRunner> Hub<R> {
         self.data.join(format!("terminal-{}.json", entry.id))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
+    use super::*;
+    use crate::{lifecycle::RegisterOptions, runner::SystemRunner};
+
+    #[test]
+    fn terminal_preferences_preserve_unspecified_settings() {
+        let temp = tempfile::tempdir().unwrap();
+        let data = temp.path().join("data");
+        let hub = Hub::with_runner(SystemRunner, temp.path(), &data).unwrap();
+        let entry = hub
+            .create(
+                "dev",
+                &temp.path().join("dev"),
+                &RegisterOptions::default(),
+                |_| {},
+            )
+            .unwrap();
+        assert_eq!(
+            hub.terminal_preferences(&entry).unwrap(),
+            TerminalPreferences::default()
+        );
+        hub.set_terminal_preferences(&entry, Some(Emulator::Foot), None)
+            .unwrap();
+        hub.set_terminal_preferences(&entry, None, Some(Shell::Fish))
+            .unwrap();
+        let reopened = Hub::with_runner(SystemRunner, temp.path(), &data).unwrap();
+        assert_eq!(
+            reopened.terminal_preferences(&entry).unwrap(),
+            TerminalPreferences {
+                emulator: Emulator::Foot,
+                shell: Shell::Fish,
+            }
+        );
+        let metadata = fs::metadata(hub.terminal_path(&entry)).unwrap();
+        assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
+        reopened.delete_terminal_preferences(&entry).unwrap();
+        assert_eq!(
+            hub.terminal_preferences(&entry).unwrap(),
+            TerminalPreferences::default()
+        );
+    }
+}

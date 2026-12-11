@@ -10,13 +10,18 @@ export uid gid username home shell
 marker=/etc/.projecthub-bootstrapped
 write_shell_file() {
     target=$1 mode=$2 content=$3
-    if [ -f "$target" ] && printf '%s\n' "$content" | cmp -s "$target" -; then
+    if [ ! -L "$target" ] && [ -f "$target" ] &&
+        [ "$(stat -c '%u:%g:%a' "$target")" = "0:0:${mode#0}" ] &&
+        printf '%s\n' "$content" | cmp -s "$target" -; then
         return
     fi
     temp=$(mktemp "${target}.XXXXXX")
-    printf '%s\n' "$content" > "$temp"
-    chmod "$mode" "$temp"
-    mv -f "$temp" "$target"
+    if printf '%s\n' "$content" > "$temp" && chown 0:0 "$temp" &&
+        chmod "$mode" "$temp" && mv -fT "$temp" "$target"; then
+        return
+    fi
+    rm -f "$temp"
+    return 1
 }
 mkdir -p /usr/local/lib/projecthub
 write_shell_file /etc/projecthub.shellrc 0644 "$4"

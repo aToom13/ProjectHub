@@ -17,7 +17,7 @@ impl<R: CommandRunner> Hub<R> {
     ///
     /// # Errors
     /// Returns an error for invalid input or a registry, storage or guest update failure.
-    /// A saved policy is retried on the next project command.
+    /// [`CoreError::RootPolicyPublished`] means the saved policy is retried on the next project command.
     pub fn set_root_password(
         &self,
         entry: &ProjectEntry,
@@ -42,18 +42,18 @@ impl<R: CommandRunner> Hub<R> {
             None => "!".to_owned(),
         };
         self.write_root_hash(entry, &hash)?;
-        if self.meta(entry)?.is_some()
-            && let Some(container) = self.inspect(entry)?
-            && container.state.status == "running"
-        {
-            self.bootstrap_user(entry, &self.host()?, &container.id, false, |_| {})
-                .map_err(|err| {
-                    invalid(format!(
-                        "Root password policy saved. Updating the running container failed: {err}"
-                    ))
-                })?;
-        }
-        Ok(())
+        (|| {
+            if self.meta(entry)?.is_some()
+                && let Some(container) = self.inspect(entry)?
+                && container.state.status == "running"
+            {
+                self.bootstrap_user(entry, &self.host()?, &container.id, false, |_| {})?;
+            }
+            Ok(())
+        })()
+        .map_err(|source| CoreError::RootPolicyPublished {
+            source: Box::new(source),
+        })
     }
 
     /// Whether the project requires a password for container root access.
@@ -189,7 +189,13 @@ mod tests {
         assert_eq!(fs::metadata(&path).unwrap().mode() & 0o777, 0o600);
         let state = fs::read_to_string(&path).unwrap();
         assert!(sha_crypt::sha512_check("test password", state.trim_end()).is_ok());
-        hub.set_root_password(&entry, None).unwrap();
+        let env = hub.env_dir(&entry);
+        fs::create_dir_all(&env).unwrap();
+        fs::write(env.join("meta.json"), "invalid json").unwrap();
+        assert!(matches!(
+            hub.set_root_password(&entry, None),
+            Err(CoreError::RootPolicyPublished { source }) if matches!(*source, CoreError::Json { .. })
+        ));
         assert!(!hub.has_root_password(&entry).unwrap());
         assert_eq!(fs::read_to_string(path).unwrap(), "!\n");
     }

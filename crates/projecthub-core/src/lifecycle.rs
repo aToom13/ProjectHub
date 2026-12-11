@@ -643,6 +643,7 @@ impl<R: CommandRunner> Hub<R> {
     pub fn apply(&self, entry: &ProjectEntry, notify: impl Fn(&str)) -> Result<(), CoreError> {
         let _lock = self.lock_project(entry)?;
         let config = self.load_config(entry)?;
+        config.validate_runtime_architecture()?;
         let mut host = self.host()?;
         check_devices(&config)?;
         let build_hash = self.prepare_image(entry, &config, &notify)?;
@@ -986,6 +987,7 @@ impl<R: CommandRunner> Hub<R> {
         interactive: bool,
         notify: impl Fn(&str),
     ) -> Result<String, CoreError> {
+        config.validate_runtime_architecture()?;
         check_devices(config)?;
         let (id, running, meta) = if let Some(container) = self.inspect(entry)? {
             let meta = self
@@ -1595,6 +1597,43 @@ mod tests {
         runner.queue(&["podman", "container", "inspect"], 0, format!(
             r#"{{"Id":"container-id","State":{{"Status":"running"}},"Config":{{"Labels":{{"managed-by":"projecthub","projecthub.id":"{}"}}}}}}"#, entry.id
         ));
+    }
+
+    #[test]
+    fn foreign_architecture_fails_before_running_podman() {
+        use crate::provisioning::Base;
+
+        let dir = tempfile::tempdir().unwrap();
+        let hub = hub(dir.path());
+        let (base, image) = if std::env::consts::ARCH == "x86_64" {
+            (Base::RaspberryPiOs, Some("localhost/raspios:trixie"))
+        } else {
+            (Base::Arch, None)
+        };
+        let entry = hub
+            .create_provisioned(
+                "sample",
+                &dir.path().join("workspace"),
+                &RegisterOptions {
+                    image,
+                    ..Default::default()
+                },
+                &Provisioning {
+                    base: Some(base),
+                    packages: &[],
+                },
+                |_| {},
+            )
+            .unwrap();
+        let apply = hub.apply(&entry, |_| {}).unwrap_err().to_string();
+        hub.runner.queue(&["id", "-un"], 0, "dev\n");
+        let start = hub
+            .execute(&entry, false, false, &strings(["true"]), |_| {})
+            .unwrap_err()
+            .to_string();
+        assert_eq!(start, apply);
+        assert!(start.contains("Host architecture") && start.contains("requires"));
+        hub.runner.finished();
     }
 
     #[test]

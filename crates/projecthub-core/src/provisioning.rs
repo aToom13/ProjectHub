@@ -108,9 +108,13 @@ impl Base {
 
     /// Explain why the image cannot run natively on the current host.
     pub fn unavailable_reason(self) -> Option<&'static str> {
+        self.architecture_reason(ARCH)
+    }
+
+    fn architecture_reason(self, arch: &str) -> Option<&'static str> {
         match self {
-            Self::Arch if ARCH != "x86_64" => Some("The official Arch Linux image requires x86-64"),
-            Self::RaspberryPiOs if !matches!(ARCH, "arm" | "aarch64") => {
+            Self::Arch if arch != "x86_64" => Some("The official Arch Linux image requires x86-64"),
+            Self::RaspberryPiOs if !matches!(arch, "arm" | "aarch64") => {
                 Some("Raspberry Pi OS requires an ARM host and a matching OCI image")
             }
             _ => None,
@@ -335,20 +339,20 @@ impl Package {
         let Some(base) = base else {
             return Some("Choose a supported OS base to use the application catalog".into());
         };
-        if let Some(reason) = base.unavailable_reason() {
-            return Some(reason.into());
-        }
+        base.unavailable_reason()
+            .map(str::to_owned)
+            .or_else(|| self.selection_reason(base, selected))
+            .or_else(|| self.architecture_reason(base, ARCH))
+    }
+
+    fn selection_reason(self, base: Base, selected: &[Self]) -> Option<String> {
         if let Some(ros) = self.ros() {
-            if ros.base != base || !matches!(ARCH, "x86_64" | "aarch64") {
-                return Some(format!(
-                    "ROS 2 {} requires {} on x86-64 or ARM64",
-                    ros.release,
-                    ros.base.label()
-                ));
+            if ros.base != base {
+                return Some(format!("{} requires {}", self.label(), ros.base.label()));
             }
-        } else if self.repo_packages(base).is_none() && self.node_archive(base).is_none() {
+        } else if self.repo_packages(base).is_none() && !self.uses_node_archive(base) {
             return Some(format!(
-                "{} is unavailable on {} for this architecture",
+                "{} is unavailable on {}",
                 self.label(),
                 base.label()
             ));
@@ -358,6 +362,19 @@ impl Package {
             .iter()
             .find(|&&other| self != other && other.group() == Some(group))
             .map(|other| format!("Deselect {} to use {}", other.label(), self.label()))
+    }
+
+    fn architecture_reason(self, base: Base, arch: &str) -> Option<String> {
+        if !matches!(arch, "x86_64" | "aarch64")
+            && (self.ros().is_some() || self.uses_node_archive(base))
+        {
+            return Some(format!(
+                "{} on {} requires x86-64 or ARM64",
+                self.label(),
+                base.label()
+            ));
+        }
+        None
     }
 
     fn group(self) -> Option<&'static str> {
@@ -425,11 +442,16 @@ impl Package {
         })
     }
 
+    fn uses_node_archive(self, base: Base) -> bool {
+        matches!(self, Self::Node22 | Self::Node24)
+            && matches!(
+                base,
+                Base::Ubuntu2404 | Base::Ubuntu2204 | Base::Debian13 | Base::Debian12
+            )
+    }
+
     fn node_archive(self, base: Base) -> Option<(&'static str, &'static str, &'static str)> {
-        if !matches!(
-            base,
-            Base::Ubuntu2404 | Base::Ubuntu2204 | Base::Debian13 | Base::Debian12
-        ) {
+        if !self.uses_node_archive(base) {
             return None;
         }
         // Published in nodejs.org/dist/{version}/SHASUMS256.txt.
@@ -534,8 +556,10 @@ pub struct ProvisionConfig {
 
 impl ProvisionConfig {
     pub(crate) fn validate(&self, image: Option<&str>) -> Result<(), CoreError> {
-        if let Some(reason) = self.base.unavailable_reason() {
-            return Err(invalid(reason));
+        if self.base == Base::RaspberryPiOs && image.is_none() {
+            return Err(invalid(
+                "Specify a Raspberry Pi OS OCI image that matches the target ARM host",
+            ));
         }
         if image.is_none()
             || self
@@ -549,7 +573,7 @@ impl ProvisionConfig {
             )));
         }
         for &package in &self.packages {
-            if let Some(reason) = package.unavailable_reason(Some(self.base), &self.packages) {
+            if let Some(reason) = package.selection_reason(self.base, &self.packages) {
                 return Err(invalid(reason));
             }
         }
@@ -625,6 +649,37 @@ impl ProvisionConfig {
     }
 }
 
+impl ProjectConfig {
+    pub(crate) fn validate_runtime_architecture(&self) -> Result<(), CoreError> {
+        self.validate_architecture_for(ARCH)
+    }
+
+    fn validate_architecture_for(&self, arch: &str) -> Result<(), CoreError> {
+        let base = self
+            .provision
+            .as_ref()
+            .map(|provision| provision.base)
+            .or_else(|| self.image.as_deref().and_then(Base::for_image));
+        let Some(base) = base else { return Ok(()) };
+        let reason = base
+            .architecture_reason(arch)
+            .map(str::to_owned)
+            .or_else(|| {
+                self.provision
+                    .as_ref()?
+                    .packages
+                    .iter()
+                    .find_map(|package| package.architecture_reason(base, arch))
+            });
+        match reason {
+            Some(reason) => Err(invalid(format!(
+                "Host architecture {arch} is incompatible. {reason}"
+            ))),
+            None => Ok(()),
+        }
+    }
+}
+
 pub(crate) fn configure(
     home: &Path,
     name: &str,
@@ -633,9 +688,6 @@ pub(crate) fn configure(
     selection: &Provisioning<'_>,
 ) -> Result<ProjectConfig, CoreError> {
     if let Some(base) = selection.base {
-        if let Some(reason) = base.unavailable_reason() {
-            return Err(invalid(reason));
-        }
         if template.is_some() {
             return Err(invalid("Choose one OS base or project template"));
         }
@@ -647,13 +699,13 @@ pub(crate) fn configure(
         }
         if base == Base::RaspberryPiOs && image.is_none() {
             return Err(invalid(
-                "Supply a trusted Raspberry Pi OS OCI reference for your ARM host",
+                "Specify a Raspberry Pi OS OCI image that matches the target ARM host",
             ));
         }
     }
     let image = selection.base.and_then(Base::image).or(image);
     let mut config = configure_project(home, name, template, image)?;
-    if !selection.packages.is_empty() {
+    if selection.base == Some(Base::RaspberryPiOs) || !selection.packages.is_empty() {
         let previous = config.provision.take();
         let base = selection
             .base
@@ -673,6 +725,92 @@ pub(crate) fn configure(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn portable_yaml_checks_architecture_only_for_runtime() {
+        let home = Path::new("/nonexistent");
+        let work = tempfile::tempdir().unwrap();
+        for (base, image, packages, native, foreign, needed) in [
+            (
+                Base::RaspberryPiOs,
+                Some("localhost/raspios:trixie"),
+                &[][..],
+                "aarch64",
+                "x86_64",
+                "ARM host",
+            ),
+            (
+                Base::Arch,
+                None,
+                &[Package::Git][..],
+                "x86_64",
+                "aarch64",
+                "requires x86-64",
+            ),
+            (
+                Base::Ubuntu2404,
+                None,
+                &[Package::Node22][..],
+                "x86_64",
+                "arm",
+                "requires x86-64 or ARM64",
+            ),
+            (
+                Base::Ubuntu2404,
+                None,
+                &[Package::RosJazzyBase][..],
+                "aarch64",
+                "riscv64",
+                "requires x86-64 or ARM64",
+            ),
+        ] {
+            let config = configure(
+                home,
+                "example",
+                None,
+                image,
+                &Provisioning {
+                    base: Some(base),
+                    packages,
+                },
+            )
+            .unwrap();
+            std::fs::write(
+                work.path().join(crate::config::CONFIG_FILE),
+                serde_yaml_ng::to_string(&config).unwrap(),
+            )
+            .unwrap();
+            let loaded = ProjectConfig::load(work.path()).unwrap();
+            assert_eq!(loaded.provision.as_ref().map(|p| p.base), Some(base));
+            assert!(loaded.validate_architecture_for(native).is_ok());
+            let err = loaded
+                .validate_architecture_for(foreign)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains(foreign) && err.contains(needed), "{err}");
+        }
+        let legacy_arch = configure(
+            home,
+            "example",
+            Some("arch"),
+            None,
+            &Provisioning::default(),
+        )
+        .unwrap();
+        assert!(legacy_arch.provision.is_none());
+        assert!(legacy_arch.validate_architecture_for("aarch64").is_err());
+        let missing_pi_image = ProvisionConfig {
+            base: Base::RaspberryPiOs,
+            packages: Vec::new(),
+        };
+        assert!(
+            missing_pi_image
+                .validate(None)
+                .unwrap_err()
+                .to_string()
+                .contains("Raspberry Pi OS OCI image")
+        );
+    }
 
     #[test]
     fn configuration_round_trips_and_rejects_incompatible_packages() {

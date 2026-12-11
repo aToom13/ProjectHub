@@ -127,10 +127,12 @@ OS ve mimariye göre değişir. ROS 1 Noetic için ömrünü tamamlamış
 Kayıt sırasında **Integrated**, **Foot** veya **Kitty** terminali ve
 **Auto**, **Bash**, **Fish** veya **POSIX sh** kabuğu seçilebilir.
 Ayarlar yerelde saklanır ve yeni kabuklara uygulanır. Foot ve Kitty ana
-sistemde kurulu olmalıdır. Fish veya Bash eksikse desteklenen APT/APK
-imajlarında ilk açılışta kurulur.
+sistemde kurulu olmalıdır. Fish veya Bash eksikse desteklenen APT, APK
+veya Arch imajlarında ilk açılışta kurulur.
 
-Normal proje kabuğunda `phub sudo` root kabuğu açar.
+Normal proje kabuğunda `phub sudo`, konteynerdeki yerel sudo ile root kabuğu açar.
+Desteklenen imajlarda eksik sudo ilk açılışta kurulur. Özel imajlarda
+`/usr/bin/sudo` hazır olmalıdır.
 `phub sudo apt install git` gibi komutlar doğrudan konteyner içinde çalışır.
 İsteğe bağlı root parolası kayıt adımında girilir ve korumalı kabuk açılırken
 konteynerin sudo isteminde istenir. Çalışan projede değişiklik hemen geçerli
@@ -140,7 +142,7 @@ Arşivler konteynerin `/etc/shadow` parola karmalarını içerebilir.
 `Enter` projeyi açar, `F2` veya `phub tui` kabuğu açık tutarak listeye döner.
 `phub switch PROJE` aynı TUI içindeki açık kabuklar arasında geçer.
 Bash ve Fish'te `Tab` komutları ve kabuk açılırken kayıtlı proje adlarını tamamlar.
-`phub close` kabuğu kapatır, `phub stop` ortamı durdurmadan önce onay ister.
+`phub close` kabuğu kapatır. Proje kabuğundan çalıştırılan `phub stop` onay ister.
 `Shift+PageUp/PageDown` kabuk geçmişini kaydırır.
 
 `c` proje dosyalarını koruyarak ortamı temizler. `d`, proje adını doğruladıktan

@@ -20,10 +20,13 @@ if command -v fastfetch >/dev/null || /usr/local/lib/projecthub/fastfetch --vers
     exit 0
 fi
 for loader in /lib/ld-musl-*.so.1; do
-    if [ -e "$loader" ] && command -v apk >/dev/null; then
+    [ -e "$loader" ] || continue
+    if command -v apk >/dev/null; then
         echo apk
-        exit 0
+    else
+        echo musl
     fi
+    exit 0
 done
 uname -m
 "#;
@@ -46,13 +49,16 @@ impl<R: CommandRunner> Hub<R> {
             if command -v apk >/dev/null; then
                 exec apk add --no-cache --timeout 10 "$1"
             fi
+            if [ -f /etc/arch-release ] && command -v pacman >/dev/null; then
+                exec pacman -Syu --needed --noconfirm "$1"
+            fi
             if command -v apt-get >/dev/null; then
                 export DEBIAN_FRONTEND=noninteractive
                 apt-get -o Acquire::Retries=0 -o Acquire::http::Timeout=10 update &&
                     exec apt-get -o Acquire::http::Timeout=10 install -y --no-install-recommends "$1"
                 exit 1
             fi
-            printf 'Install %s in the Containerfile or open the project as root to install it.\n' "$1" >&2
+            printf 'Install %s in the container image, or select Auto or POSIX sh in terminal settings.\n' "$1" >&2
             exit 1
             "#,
         );
@@ -104,6 +110,11 @@ impl<R: CommandRunner> Hub<R> {
                 "aarch64-polyfilled",
                 "9123cb79981745b6c1a9b8e4e449bdc62c74124bc77b9f9ceef94aee7fe846c3",
             ),
+            "musl" => {
+                return Err(invalid(
+                    "Install Fastfetch in this musl-based container image",
+                ));
+            }
             _ => {
                 return Err(invalid(format!(
                     "Install fastfetch with the package manager for {arch}"

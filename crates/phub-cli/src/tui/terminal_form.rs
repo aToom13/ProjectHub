@@ -237,7 +237,7 @@ impl TerminalForm {
         .areas(area);
         frame.render_widget(Paragraph::new(title).style(accent.bg(SURFACE)), heading);
         let first = (self.field + 1).saturating_sub(usize::from(body.height));
-        if self.protected && matches!(self.field, 3 | 4) {
+        if body.height > 0 && body.width > 9 && self.protected && matches!(self.field, 3 | 4) {
             let secret = if self.field == 3 {
                 &self.password
             } else {
