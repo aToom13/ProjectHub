@@ -148,7 +148,7 @@ desteği olmayan kabuklarda tek seferde en fazla 1 KiB yapıştırır.
 
 `c` proje dosyalarını koruyarak ortamı temizler. `d`, proje adını doğruladıktan
 sonra proje klasörünü ve ortamı tamamen siler. TUI, durdurma, temizleme ve
-silme öncesinde bu projeye açtığı kabukları kapatır. Liste yaklaşık iki
+silmeyi başlatmadan önce o oturumdaki gömülü proje kabuklarını kapatır. Liste yaklaşık iki
 saniyede bir yenilenir, `r` tuşuyla hemen yenilenebilir.
 
 İlk etkileşimli kabuk, desteklenen imajlara Fastfetch kurmayı dener.

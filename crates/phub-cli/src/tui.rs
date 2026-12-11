@@ -343,10 +343,22 @@ pub(crate) fn run(hub: &Hub, project: Option<&str>) -> Result<i32> {
             continue;
         }
         match key.code {
-            KeyCode::Down | KeyCode::Char('j') => state.selection.select_next(),
-            KeyCode::Up | KeyCode::Char('k') => state.selection.select_previous(),
-            KeyCode::Home => state.selection.select_first(),
-            KeyCode::End => state.selection.select_last(),
+            KeyCode::Down | KeyCode::Char('j') => {
+                state.cancel_selection_request();
+                state.selection.select_next();
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                state.cancel_selection_request();
+                state.selection.select_previous();
+            }
+            KeyCode::Home => {
+                state.cancel_selection_request();
+                state.selection.select_first();
+            }
+            KeyCode::End => {
+                state.cancel_selection_request();
+                state.selection.select_last();
+            }
             KeyCode::Char('r') => {
                 overview.request();
                 state.message = None;
@@ -697,10 +709,17 @@ impl Dashboard {
             .iter()
             .position(|project| project.name == name)
         {
+            self.cancel_selection_request();
             self.selection.select(Some(index));
             true
         } else {
             false
+        }
+    }
+
+    fn cancel_selection_request(&mut self) {
+        if self.pending_selection.take().is_some() {
+            self.message = None;
         }
     }
 
@@ -759,13 +778,12 @@ impl Dashboard {
             }
             Err(err) => {
                 let error = err.to_string();
+                let message_changed =
+                    self.pending_selection.is_some() && self.message.take().is_some();
                 if self.refresh_error.as_deref() == Some(error.as_str()) {
-                    return false;
+                    return message_changed;
                 }
                 self.refresh_error = Some(error);
-                if self.pending_selection.is_some() {
-                    self.message = None;
-                }
             }
         }
         true
@@ -1143,5 +1161,35 @@ mod tests {
         }
         assert!(confirm.key(KeyCode::Enter.into()));
         assert!(!confirm.mismatch);
+    }
+
+    #[test]
+    fn refresh_errors_stay_visible_and_manual_selection_cancels_a_pending_choice() {
+        let mut state = Dashboard {
+            projects: vec![ProjectSummary {
+                id: "11111111".into(),
+                name: "alpha".into(),
+                template: None,
+                image: None,
+                config_error: None,
+                state: "running".into(),
+                home_bytes: None,
+            }],
+            message: Some((false, "Refreshing projects…".into())),
+            refresh_error: Some("Podman is unavailable".into()),
+            pending_selection: Some(SelectionRequest::Switch("beta".into())),
+            ..Default::default()
+        };
+        assert!(state.update(
+            Instant::now(),
+            Err(CoreError::Invalid("Podman is unavailable".into()))
+        ));
+        assert!(state.message.is_none());
+        assert_eq!(
+            state.refresh_error.as_deref(),
+            Some("Podman is unavailable")
+        );
+        assert!(state.select("alpha"));
+        assert!(state.pending_selection.is_none());
     }
 }

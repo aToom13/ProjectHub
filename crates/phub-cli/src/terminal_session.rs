@@ -351,7 +351,10 @@ impl Session {
             }
         }
         if self.pending_input.is_empty()
-            && self.input_notice == Some("Project terminal input is busy")
+            && matches!(
+                self.input_notice,
+                Some("Project terminal input is busy" | "Input queue is full")
+            )
         {
             self.show_input_notice(None);
         }
