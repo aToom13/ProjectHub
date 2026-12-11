@@ -116,6 +116,7 @@ impl<R: CommandRunner> Hub<R> {
         }
         let config = self.load_config(entry)?;
         let container = if let Some(container) = self.inspect(entry)? {
+            self.require_applied_root_policy(entry)?;
             if !self.meta(entry)?.is_some_and(|meta| meta.setup_completed) {
                 return Err(invalid(
                     "Project setup is incomplete. Run phub shell to finish setup before taking a snapshot.",
@@ -190,6 +191,7 @@ impl<R: CommandRunner> Hub<R> {
         };
         let existed = previous.is_some();
         let (container, main_running) = if let Some(container) = previous {
+            self.require_applied_root_policy(entry)?;
             if !self.meta(entry)?.is_some_and(|meta| meta.setup_completed) {
                 return Err(invalid(
                     "Project setup is incomplete. Run phub shell to finish setup before exporting.",

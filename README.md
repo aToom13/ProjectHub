@@ -112,6 +112,46 @@ phub unexport-app drone-sim rviz2
 phub tui
 ```
 
+TUI'yi kaynak koddan `cargo run --locked -p phub-cli -- tui` ile açın.
+`n` yeni proje oluşturur, `i` mevcut klasörü kaydeder veya seçili projenin
+terminal ayarlarını açar. Ubuntu, Arch, Debian ve Alpine profilleri,
+hazır şablonlar, yerel Podman imajları ve özel OCI imajları gösterilir.
+Raspberry Pi OS için ARM ana sistemle uyumlu bir OCI imajı girin.
+
+OS profili seçildiğinde Python ve Node.js sürümleri, ROS 2 sürümü ve paket
+grubu ile Git, editörler ve derleme araçları gibi yazılımlar seçilebilir.
+İlk başlatmada yazılımlar konteynere kurulur. Uyumlu seçenekler seçilen
+OS ve mimariye göre değişir. ROS 1 Noetic için ömrünü tamamlamış
+`ros-noetic` ve `ros-noetic-full` imaj şablonları bulunur.
+
+Kayıt sırasında **Integrated**, **Foot** veya **Kitty** terminali ve
+**Auto**, **Bash**, **Fish** veya **POSIX sh** kabuğu seçilebilir.
+Ayarlar yerelde saklanır ve yeni kabuklara uygulanır. Foot ve Kitty ana
+sistemde kurulu olmalıdır. Fish veya Bash eksikse desteklenen APT/APK
+imajlarında ilk açılışta kurulur.
+
+Normal proje kabuğunda `phub sudo` root kabuğu açar.
+`phub sudo apt install git` gibi komutlar doğrudan konteyner içinde çalışır.
+İsteğe bağlı root parolası kayıt adımında girilir ve korumalı kabuk açılırken
+konteynerin sudo isteminde istenir. Çalışan projede değişiklik hemen geçerli
+olur. Duran projeyi yeni parolayla arşivlemeden önce bir kez açın.
+Arşivler konteynerin `/etc/shadow` parola karmalarını içerebilir.
+
+`Enter` projeyi açar, `F2` veya `phub tui` kabuğu açık tutarak listeye döner.
+`phub switch PROJE` aynı TUI içindeki açık kabuklar arasında geçer.
+Bash ve Fish'te `Tab` komutları ve kabuk açılırken kayıtlı proje adlarını tamamlar.
+`phub close` kabuğu kapatır, `phub stop` ortamı durdurmadan önce onay ister.
+`Shift+PageUp/PageDown` kabuk geçmişini kaydırır.
+
+`c` proje dosyalarını koruyarak ortamı temizler. `d`, proje adını doğruladıktan
+sonra proje klasörünü ve ortamı tamamen siler. Liste yaklaşık iki saniyede
+bir yenilenir, `r` tuşuyla hemen yenilenebilir.
+
+İlk etkileşimli kabuk, desteklenen imajlara Fastfetch kurmayı dener.
+AMD64 ve ARM64 glibc imajları için ProjectHub doğrulanmış sürümü
+`curl` ve `tar` ile indirip önbelleğe alır. Alpine'da `apk` kullanır.
+Ağ veya paket erişimi yoksa kabuk açılmaya devam eder.
+
 `apply` izole ev dizinini ve servis verilerini korur. `setup` veya
 `Containerfile` dışında elle kurulan sistem paketleri yeniden oluşturulan
 konteynerde sıfırlanır. `devices detach` kayıtlı yolu cihaz takılı değilken

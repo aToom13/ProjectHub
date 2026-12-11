@@ -56,6 +56,20 @@ pub const TEMPLATES: &[Template] = &[
         setup: &[],
     },
     Template {
+        name: "ros-noetic",
+        image: "docker.io/library/ros:noetic-ros-base-focal",
+        description: "ROS 1 Noetic Base · Ubuntu 20.04 · end of life",
+        env: &[],
+        setup: &[],
+    },
+    Template {
+        name: "ros-noetic-full",
+        image: "docker.io/osrf/ros:noetic-desktop-full-focal",
+        description: "ROS 1 Noetic Desktop Full · x86-64 · end of life",
+        env: &[],
+        setup: &[],
+    },
+    Template {
         name: "node",
         image: "docker.io/library/node:22-bookworm",
         description: "Node.js and web development",
@@ -103,6 +117,7 @@ pub fn configure(
             .flat_map(|entry| entry.setup)
             .map(|&command| command.into())
             .collect(),
+        provision: None,
         services: Default::default(),
     };
     config.validate()?;
@@ -235,6 +250,7 @@ fn read_template(
         config.image = Some(image.to_owned());
         config.build = None;
         config.setup.clear();
+        config.provision = None;
         config.validate()?;
     }
     Ok(config)

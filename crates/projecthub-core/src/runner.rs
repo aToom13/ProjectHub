@@ -48,11 +48,21 @@ pub trait CommandRunner: Send + Sync {
     fn run_capture_with_directory(
         &self,
         program: &str,
+        args: &[String],
+        directory: &File,
+    ) -> Result<CommandOutput, CoreError> {
+        self.run_capture_with_file(program, args, directory)
+    }
+
+    /// Capture output with an open file as stdin.
+    fn run_capture_with_file(
+        &self,
+        program: &str,
         _args: &[String],
-        _directory: &File,
+        _input: &File,
     ) -> Result<CommandOutput, CoreError> {
         Err(crate::error::invalid(format!(
-            "{program} runner cannot pass a directory descriptor"
+            "{program} runner cannot pass a file descriptor"
         )))
     }
 
@@ -78,13 +88,13 @@ impl CommandRunner for SystemRunner {
         capture(program, args, Stdio::null())
     }
 
-    fn run_capture_with_directory(
+    fn run_capture_with_file(
         &self,
         program: &str,
         args: &[String],
-        directory: &File,
+        input: &File,
     ) -> Result<CommandOutput, CoreError> {
-        let stdin = directory.try_clone().map_err(|source| CoreError::Execute {
+        let stdin = input.try_clone().map_err(|source| CoreError::Execute {
             program: program.into(),
             source,
         })?;

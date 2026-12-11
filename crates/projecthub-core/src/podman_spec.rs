@@ -11,8 +11,19 @@ use crate::{
 };
 
 const KEEP_ALIVE: &str = "trap 'exit 0' TERM INT; while :; do sleep 3600 & wait $!; done";
-const ROS_EXEC: &str = "if [ -n \"${ROS_DISTRO:-}\" ] && [ -x /ros_entrypoint.sh ]; then exec /ros_entrypoint.sh \"$@\"; fi; exec \"$@\"";
-pub(crate) const SHELL: &str = "if [ -x /bin/bash ]; then exec /bin/bash --rcfile /etc/projecthub.bashrc -i; fi; PS1=\"[phub:$PHUB_PROJECT] ${PS1:-\\$ }\"; export PS1; exec /bin/sh -i";
+const ROS_EXEC: &str = r#"
+if [ -n "${ROS_DISTRO:-}" ] && [ -x /ros_entrypoint.sh ]; then
+    exec /ros_entrypoint.sh "$@"
+fi
+case "${ROS_DISTRO:-}" in
+    humble|jazzy|kilted)
+        setup="/opt/ros/$ROS_DISTRO/setup.sh"
+        if [ -r "$setup" ]; then . "$setup" || exit; fi
+        ;;
+esac
+exec "$@"
+"#;
+pub(crate) const SHELL: &str = include_str!("shell.sh");
 
 /// Build an isolated container's Podman create arguments.
 pub fn build_create_args(
@@ -96,6 +107,14 @@ pub(crate) fn create_args(
     }
     for (key, value) in &config.env {
         env_arg(&mut args, key, value);
+    }
+    if !config.env.contains_key("ROS_DISTRO")
+        && let Some(release) = config
+            .provision
+            .as_ref()
+            .and_then(|provision| provision.ros_release())
+    {
+        env_arg(&mut args, "ROS_DISTRO", release);
     }
     env_arg(&mut args, "HOME", &home);
     env_arg(&mut args, "USER", &host.username);
@@ -209,6 +228,36 @@ pub(crate) fn exec_args(
 
 pub(crate) fn with_ros(args: &mut Vec<String>) {
     args.extend(strings(["/bin/sh", "-c", ROS_EXEC, "phub"]));
+}
+
+pub(crate) fn root_setup_args(container: &str, command: &str) -> Vec<String> {
+    // Catalog commands run with a fixed environment and outside the workspace.
+    strings([
+        "exec",
+        "--user",
+        "0:0",
+        "--workdir",
+        "/",
+        "--env",
+        "LD_PRELOAD=",
+        "--env",
+        "LD_LIBRARY_PATH=",
+        "--env",
+        "LD_AUDIT=",
+        "--env",
+        "GLIBC_TUNABLES=",
+        "--env",
+        "LC_ALL=C",
+        container,
+        "/usr/bin/env",
+        "-i",
+        "HOME=/",
+        "PATH=/usr/sbin:/usr/bin:/sbin:/bin",
+        "/bin/sh",
+        "-c",
+        command,
+    ])
+    .to_vec()
 }
 
 #[cfg(test)]

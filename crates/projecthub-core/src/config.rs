@@ -10,7 +10,10 @@ use std::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::error::{CoreError, invalid, io_error};
+use crate::{
+    error::{CoreError, invalid, io_error},
+    provisioning::ProvisionConfig,
+};
 
 /// Name of the workspace configuration file.
 pub const CONFIG_FILE: &str = "projecthub.yaml";
@@ -46,6 +49,9 @@ pub struct ProjectConfig {
     /// Commands run in order on first startup.
     #[serde(default)]
     pub setup: Vec<String>,
+    /// Distribution packages installed before user setup.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provision: Option<ProvisionConfig>,
     /// Sidecars sharing the project's network namespace.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub services: BTreeMap<String, Service>,
@@ -204,6 +210,9 @@ impl ProjectConfig {
             }
             _ => return Err(invalid("Specify exactly one of image or build")),
         }
+        if let Some(provision) = &self.provision {
+            provision.validate(self.image.as_deref())?;
+        }
         for (name, service) in &self.services {
             validate_name(name)?;
             validate_image(&service.image)?;
@@ -279,7 +288,9 @@ impl ProjectConfig {
             &self.setup,
         );
         // Retain the original hash for existing environments with the original schema.
-        let bytes = if self.build.is_none() && self.services.is_empty() {
+        let bytes = if let Some(provision) = &self.provision {
+            serde_json::to_vec(&(phase_one_fields, &self.build, &self.services, provision))
+        } else if self.build.is_none() && self.services.is_empty() {
             serde_json::to_vec(&phase_one_fields)
         } else {
             serde_json::to_vec(&(phase_one_fields, &self.build, &self.services))

@@ -12,14 +12,15 @@ use crate::{
     build::{Recipe, image_for, image_tag},
     config::{CONFIG_FILE, ProjectConfig, validate_name},
     error::{CoreError, after_recovery, invalid, io_error},
-    podman_spec::{SHELL, create_args, exec_args, mount_path, strings, with_ros},
+    podman_spec::{SHELL, create_args, exec_args, mount_path, root_setup_args, strings, with_ros},
     probe::{HostEnvironment, prepare_xauthority},
+    provisioning::{Provisioning, configure},
     registry::{
         ProjectEntry, Registry, data_directory, find_workspace, lock_registry, open_lock,
         private_dir, read_json, write_json,
     },
     runner::{CommandOutput, CommandRunner, SystemRunner},
-    templates::{PYTHON_SETUP, TemplateSummary, catalog, configure_project},
+    templates::{PYTHON_SETUP, TemplateSummary, catalog},
 };
 
 #[path = "desktop_export.rs"]
@@ -32,8 +33,14 @@ use snapshot::Seed;
 pub mod devices;
 #[path = "ide.rs"]
 pub mod ide;
+#[path = "root_password.rs"]
+mod root_password;
 #[path = "services.rs"]
 mod services;
+#[path = "shell_tools.rs"]
+mod shell_tools;
+#[path = "terminal.rs"]
+pub mod terminal;
 
 #[derive(Debug, Deserialize, Serialize)]
 struct Meta {
@@ -41,6 +48,8 @@ struct Meta {
     setup_completed: bool,
     #[serde(default)]
     setup_next: usize,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    provision_completed: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     build_hash: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -48,8 +57,11 @@ struct Meta {
 }
 
 /// Summary of one project for CLI tables and JSON.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, PartialEq, Eq)]
 pub struct ProjectSummary {
+    /// Registration identity used by interactive callers to reject stale selections.
+    #[serde(skip)]
+    pub id: String,
     /// Registered project name.
     pub name: String,
     /// Registered template.
@@ -147,7 +159,25 @@ impl<R: CommandRunner> Hub<R> {
         options: &RegisterOptions<'_>,
         notify: impl Fn(&str),
     ) -> Result<ProjectEntry, CoreError> {
-        let config = configure_project(&self.home, name, options.template, options.image)?;
+        self.create_provisioned(name, path, options, &Provisioning::default(), notify)
+    }
+
+    /// Create a project with selected applications installed on first startup.
+    pub fn create_provisioned(
+        &self,
+        name: &str,
+        path: &Path,
+        options: &RegisterOptions<'_>,
+        provisioning: &Provisioning<'_>,
+        notify: impl Fn(&str),
+    ) -> Result<ProjectEntry, CoreError> {
+        let config = configure(
+            &self.home,
+            name,
+            options.template,
+            options.image,
+            provisioning,
+        )?;
         let lock = lock_registry(&self.data)?;
         let registry = Registry::load(&self.data)?;
         let leaf = path
@@ -179,47 +209,66 @@ impl<R: CommandRunner> Hub<R> {
         options: &RegisterOptions<'_>,
         notify: impl Fn(&str),
     ) -> Result<ProjectEntry, CoreError> {
+        self.init_provisioned(workspace, name, options, &Provisioning::default(), notify)
+    }
+
+    /// Register an existing directory and provision applications for a new configuration.
+    pub fn init_provisioned(
+        &self,
+        workspace: &Path,
+        name: Option<&str>,
+        options: &RegisterOptions<'_>,
+        provisioning: &Provisioning<'_>,
+        notify: impl Fn(&str),
+    ) -> Result<ProjectEntry, CoreError> {
         let lock = lock_registry(&self.data)?;
         let mut registry = Registry::load(&self.data)?;
         let workspace = canonical(workspace)?;
         self.check_workspace_path(&workspace)?;
         let config_path = workspace.join(CONFIG_FILE);
-        let config =
-            if exists(&config_path)? {
-                if options.image.is_some() || options.template.is_some() {
-                    return Err(invalid(
-                        "Edit the existing projecthub.yaml to change its template or image",
-                    ));
+        let config = if exists(&config_path)? {
+            if options.image.is_some() || options.template.is_some() || !provisioning.is_empty() {
+                return Err(invalid(
+                    "Edit the existing projecthub.yaml to change its template, image or applications",
+                ));
+            }
+            let config = ProjectConfig::load(&workspace)?;
+            if name.is_some_and(|name| name != config.name) {
+                return Err(invalid(
+                    "The requested name differs from the name in projecthub.yaml",
+                ));
+            }
+            if let Some(index) = registry
+                .projects
+                .iter()
+                .position(|entry| entry.workspace_path == workspace && entry.name == config.name)
+            {
+                let changed = registry.projects[index].record_identity()?;
+                if changed {
+                    registry.save(&self.data)?;
                 }
-                let config = ProjectConfig::load(&workspace)?;
-                if name.is_some_and(|name| name != config.name) {
-                    return Err(invalid(
-                        "The requested name differs from the name in projecthub.yaml",
-                    ));
-                }
-                if let Some(index) = registry.projects.iter().position(|entry| {
-                    entry.workspace_path == workspace && entry.name == config.name
-                }) {
-                    let changed = registry.projects[index].record_identity()?;
-                    if changed {
-                        registry.save(&self.data)?;
-                    }
-                    let entry = registry.projects.swap_remove(index);
-                    drop(lock);
-                    self.start_if_requested(&entry, options.start, notify)?;
-                    return Ok(entry);
-                }
-                self.check_registration(&registry, &config.name, &workspace)?;
-                config
-            } else {
-                let name = name
-                    .or_else(|| workspace.file_name().and_then(|name| name.to_str()))
-                    .ok_or_else(|| invalid("Pass --name to register this workspace"))?;
-                let config = configure_project(&self.home, name, options.template, options.image)?;
-                self.check_registration(&registry, name, &workspace)?;
-                config.write_new(&workspace)?;
-                config
-            };
+                let entry = registry.projects.swap_remove(index);
+                drop(lock);
+                self.start_if_requested(&entry, options.start, notify)?;
+                return Ok(entry);
+            }
+            self.check_registration(&registry, &config.name, &workspace)?;
+            config
+        } else {
+            let name = name
+                .or_else(|| workspace.file_name().and_then(|name| name.to_str()))
+                .ok_or_else(|| invalid("Pass --name to register this workspace"))?;
+            let config = configure(
+                &self.home,
+                name,
+                options.template,
+                options.image,
+                provisioning,
+            )?;
+            self.check_registration(&registry, name, &workspace)?;
+            config.write_new(&workspace)?;
+            config
+        };
         let entry = self.register(registry, workspace, &config)?;
         drop(lock);
         self.start_if_requested(&entry, options.start, notify)?;
@@ -303,12 +352,39 @@ impl<R: CommandRunner> Hub<R> {
         root: bool,
         notify: impl Fn(&str),
     ) -> Result<i32, CoreError> {
-        self.execute(
+        self.interactive_shell(entry, root, false, notify)
+    }
+
+    /// Run the interactive shell inside the dashboard's managed terminal.
+    pub fn dashboard_shell(
+        &self,
+        entry: &ProjectEntry,
+        root: bool,
+        notify: impl Fn(&str),
+    ) -> Result<i32, CoreError> {
+        self.interactive_shell(entry, root, true, notify)
+    }
+
+    fn interactive_shell(
+        &self,
+        entry: &ProjectEntry,
+        root: bool,
+        dashboard: bool,
+        notify: impl Fn(&str),
+    ) -> Result<i32, CoreError> {
+        self.stream_command(
             entry,
             root,
             true,
-            &strings(["/bin/sh", "-c", SHELL]),
+            &strings([
+                "/bin/sh",
+                "-c",
+                SHELL,
+                "phub-shell",
+                if dashboard { "dashboard" } else { "direct" },
+            ]),
             notify,
+            true,
         )
     }
 
@@ -321,6 +397,18 @@ impl<R: CommandRunner> Hub<R> {
         command: &[String],
         notify: impl Fn(&str),
     ) -> Result<i32, CoreError> {
+        self.stream_command(entry, root, tty, command, notify, false)
+    }
+
+    fn stream_command(
+        &self,
+        entry: &ProjectEntry,
+        root: bool,
+        tty: bool,
+        command: &[String],
+        notify: impl Fn(&str),
+        shell_tools: bool,
+    ) -> Result<i32, CoreError> {
         if command.is_empty() || command[0].is_empty() {
             return Err(invalid("Specify a command to run"));
         }
@@ -328,14 +416,63 @@ impl<R: CommandRunner> Hub<R> {
             return Err(invalid("The command name cannot begin with '-'"));
         }
         let mut host = self.host()?;
-        let id = {
+        let (id, shell, protected) = {
             let _lock = self.lock_project(entry)?;
             let config = self.load_config(entry)?;
-            self.ensure_started(entry, &config, &mut host, notify)?
+            let id = self.ensure_runtime(entry, &config, &mut host, shell_tools, &notify)?;
+            let shell = if shell_tools {
+                let shell = if root {
+                    terminal::Shell::Auto
+                } else {
+                    self.read_terminal_preferences(entry)?.shell
+                };
+                self.ensure_shell(&id, shell, &notify)?;
+                if let Err(err) = self.ensure_fastfetch(&id, &notify) {
+                    notify(&format!("Fastfetch unavailable: {err}"));
+                }
+                Some(shell)
+            } else {
+                None
+            };
+            let protected = root && self.has_root_password(entry)?;
+            (id, shell, protected)
         };
-        let mut args = exec_args(&id, &identity(&host, root), Some(tty), &host);
+        if protected && !tty {
+            return Err(invalid(
+                "Container root authentication requires a terminal. Open phub shell and use phub sudo.",
+            ));
+        }
+        let mut args = exec_args(&id, &identity(&host, root && !protected), Some(tty), &host);
+        let projects = if shell_tools {
+            Registry::load(&self.data)?
+                .projects
+                .into_iter()
+                .map(|entry| entry.name)
+                .collect::<Vec<_>>()
+                .join("\n")
+        } else {
+            String::new()
+        };
+        if protected {
+            args.extend(strings(["/usr/bin/sudo", "-H", "-u", "root", "--"]));
+        }
+        if shell_tools || root {
+            args.push("/usr/bin/env".into());
+            if root {
+                args.extend(strings(["HOME=/root", "USER=root", "LOGNAME=root"]));
+            }
+            if shell_tools {
+                args.extend([
+                    format!("PHUB_PROJECT={}", entry.name),
+                    format!("PHUB_PROJECTS={projects}"),
+                ]);
+            }
+        }
         with_ros(&mut args);
         args.extend_from_slice(command);
+        if let Some(shell) = shell {
+            args.push(shell.command().into());
+        }
         self.runner.run_streaming("podman", &args)
     }
 
@@ -385,6 +522,7 @@ impl<R: CommandRunner> Hub<R> {
                     .then(|| self.home_usage(&self.env_dir(&entry).join("home")))
                     .flatten();
                 Ok(ProjectSummary {
+                    id: entry.id,
                     name: entry.name,
                     template: entry.template,
                     image,
@@ -512,7 +650,7 @@ impl<R: CommandRunner> Hub<R> {
         self.remove_runtime(entry)?;
         let runtime = self.create_runtime(entry, &config, &mut host, build_hash, None);
         if let Err(err) = runtime.and_then(|(id, meta)| {
-            self.start_runtime(entry, &config, &host, (&id, false), meta, &notify)
+            self.start_runtime(entry, &config, &host, (&id, false, false), meta, &notify)
         }) {
             return after_recovery(Err(err), self.stop_runtime(entry));
         }
@@ -548,6 +686,7 @@ impl<R: CommandRunner> Hub<R> {
         self.remove_environment(entry)?;
         self.remove_build(entry)?;
         self.remove_snapshot_state(entry)?;
+        self.delete_terminal_preferences(entry)?;
         if pending_exists || workspace_exists || exists(&staging)? {
             private_dir(&staging)?;
             let directory = open_directory(&staging)?;
@@ -577,6 +716,7 @@ impl<R: CommandRunner> Hub<R> {
             remove_empty_directory(&staging, &directory)?;
         }
         let _registry_lock = lock_registry(&self.data)?;
+        self.delete_root_policy(entry)?;
         let mut registry = self.check_registered(entry)?;
         registry
             .projects
@@ -613,6 +753,22 @@ impl<R: CommandRunner> Hub<R> {
     /// Return built-in and locally configured templates.
     pub fn templates(&self) -> Result<Vec<TemplateSummary>, CoreError> {
         catalog(&self.home)
+    }
+
+    /// List named OCI images in the local Podman store.
+    pub fn local_images(&self) -> Result<Vec<String>, CoreError> {
+        let output = self
+            .capture(&strings(["images", "--format", "{{.Repository}}:{{.Tag}}"]))?
+            .checked("List local Podman images")?;
+        let mut images: Vec<_> = output
+            .stdout
+            .lines()
+            .filter(|name| !name.contains("<none>") && crate::config::validate_image(name).is_ok())
+            .map(str::to_owned)
+            .collect();
+        images.sort_unstable();
+        images.dedup();
+        Ok(images)
     }
 
     fn check_workspace_path(&self, path: &Path) -> Result<(), CoreError> {
@@ -819,6 +975,17 @@ impl<R: CommandRunner> Hub<R> {
         host: &mut HostEnvironment,
         notify: impl Fn(&str),
     ) -> Result<String, CoreError> {
+        self.ensure_runtime(entry, config, host, false, notify)
+    }
+
+    fn ensure_runtime(
+        &self,
+        entry: &ProjectEntry,
+        config: &ProjectConfig,
+        host: &mut HostEnvironment,
+        interactive: bool,
+        notify: impl Fn(&str),
+    ) -> Result<String, CoreError> {
         check_devices(config)?;
         let (id, running, meta) = if let Some(container) = self.inspect(entry)? {
             let meta = self
@@ -848,7 +1015,14 @@ impl<R: CommandRunner> Hub<R> {
             }
             (id, false, meta)
         };
-        self.start_runtime(entry, config, host, (&id, running), meta, notify)?;
+        self.start_runtime(
+            entry,
+            config,
+            host,
+            (&id, running, interactive),
+            meta,
+            notify,
+        )?;
         Ok(id)
     }
 
@@ -876,6 +1050,7 @@ impl<R: CommandRunner> Hub<R> {
             digest: config.digest()?,
             setup_completed: seed.is_some(),
             setup_next: 0,
+            provision_completed: false,
             build_hash,
             pod: !config.services.is_empty(),
         };
@@ -913,7 +1088,7 @@ impl<R: CommandRunner> Hub<R> {
         entry: &ProjectEntry,
         config: &ProjectConfig,
         host: &HostEnvironment,
-        (id, running): (&str, bool),
+        (id, running, interactive): (&str, bool, bool),
         mut meta: Meta,
         notify: impl Fn(&str),
     ) -> Result<(), CoreError> {
@@ -930,26 +1105,32 @@ impl<R: CommandRunner> Hub<R> {
                     .checked("Start container")?;
             }
         }
-        // Bootstrap's marker also detects a replaced or manually reset container layer.
-        let mut bootstrap = exec_args(id, "0:0", None, host);
-        bootstrap.extend(strings([
-            "/bin/sh",
-            "-c",
-            include_str!("bootstrap.sh"),
-            "phub-bootstrap",
-            &host.uid.to_string(),
-            &host.gid.to_string(),
-            &host.username,
-        ]));
-        self.capture(&bootstrap)?
-            .checked("Bootstrap container user")?;
+        self.bootstrap_user(entry, host, id, interactive, &notify)?;
         if !meta.setup_completed {
+            if !meta.provision_completed
+                && let Some(command) = config
+                    .provision
+                    .as_ref()
+                    .and_then(|provision| provision.command())
+            {
+                notify("Installing selected applications");
+                self.runner
+                    .run_progress("podman", &root_setup_args(id, &command))?
+                    .checked("Install applications")?;
+                meta.provision_completed = true;
+                write_json(&path, &meta)?;
+            }
             for (index, command) in config.setup.iter().enumerate().skip(meta.setup_next) {
                 // The bundled Python template installs distribution packages.
                 let root = config.template.as_deref() == Some("python") && command == PYTHON_SETUP;
-                let mut setup = exec_args(id, &identity(host, root), None, host);
-                with_ros(&mut setup);
-                setup.extend(strings(["/bin/sh", "-c", command]));
+                let setup = if root {
+                    root_setup_args(id, command)
+                } else {
+                    let mut args = exec_args(id, &identity(host, false), None, host);
+                    with_ros(&mut args);
+                    args.extend(strings(["/bin/sh", "-c", command]));
+                    args
+                };
                 notify(&format!(
                     "Running setup step {}/{}",
                     index + 1,
@@ -964,6 +1145,57 @@ impl<R: CommandRunner> Hub<R> {
             meta.setup_completed = true;
             write_json(&path, &meta)?;
         }
+        Ok(())
+    }
+
+    fn bootstrap_user(
+        &self,
+        entry: &ProjectEntry,
+        host: &HostEnvironment,
+        id: &str,
+        interactive: bool,
+        notify: impl Fn(&str),
+    ) -> Result<(), CoreError> {
+        // Bootstrap's marker also detects a replaced or manually reset container layer.
+        let policy = self.root_policy_file(entry)?;
+        let mut bootstrap = root_setup_args(id, include_str!("bootstrap.sh"));
+        if policy.is_some() {
+            bootstrap.insert(1, "-i".into());
+        }
+        bootstrap.extend(strings([
+            "phub-bootstrap",
+            &host.uid.to_string(),
+            &host.gid.to_string(),
+            &host.username,
+            include_str!("shellrc.sh"),
+            include_str!("shell-control.sh"),
+            SHELL,
+            include_str!("shellrc.fish"),
+            if policy.is_some() {
+                "configured"
+            } else {
+                "default"
+            },
+            if interactive { "interactive" } else { "batch" },
+        ]));
+        let bootstrap_result = match policy {
+            Some(file) => self
+                .runner
+                .run_capture_with_file("podman", &bootstrap, &file)?,
+            None => self.capture(&bootstrap)?,
+        }
+        .checked("Bootstrap container user")?;
+        if !bootstrap_result.stdout.trim().is_empty() {
+            self.write_root_hash(entry, bootstrap_result.stdout.trim())?;
+        }
+        for message in bootstrap_result
+            .stderr
+            .lines()
+            .filter_map(|line| line.strip_prefix("phub: "))
+        {
+            notify(message);
+        }
+        self.record_applied_root_policy(entry)?;
         Ok(())
     }
 
@@ -1416,7 +1648,23 @@ mod tests {
                 "exec",
                 "--user",
                 "0:0",
+                "--workdir",
+                "/",
+                "--env",
+                "LD_PRELOAD=",
+                "--env",
+                "LD_LIBRARY_PATH=",
+                "--env",
+                "LD_AUDIT=",
+                "--env",
+                "GLIBC_TUNABLES=",
+                "--env",
+                "LC_ALL=C",
                 "container-id",
+                "/usr/bin/env",
+                "-i",
+                "HOME=/",
+                "PATH=/usr/sbin:/usr/bin:/sbin:/bin",
                 "/bin/sh",
                 "-c",
                 include_str!("bootstrap.sh"),
@@ -1425,15 +1673,7 @@ mod tests {
             "",
         );
         hub.runner.queue(
-            &[
-                "podman",
-                "exec",
-                "--user",
-                "0:0",
-                "container-id",
-                "/bin/sh",
-                "-c",
-            ],
+            &["podman", "exec", "--user", "0:0", "--workdir", "/"],
             0,
             "",
         );

@@ -1,6 +1,7 @@
 //! Command-line interface for ProjectHub.
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
+mod terminal_session;
 mod tui;
 
 use std::{
@@ -184,8 +185,14 @@ enum Command {
     Templates,
     /// Check Podman, permissions, graphics and desktop connections
     Doctor,
-    /// Browse projects and open, stop or clean their environments
-    Tui,
+    /// Create, register, open, stop, clean or remove project environments
+    Tui {
+        /// Open a project shell immediately in this terminal
+        #[arg(long, hide = true)]
+        project: Option<String>,
+    },
+    #[command(hide = true)]
+    DashboardShell { name: String, id: String },
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -351,9 +358,9 @@ fn run() -> Result<i32> {
     }
 
     let hub = Hub::open()?;
-    if matches!(cli.command, Command::Tui) {
+    if let Command::Tui { project } = &cli.command {
         drop(out);
-        return tui::run(&hub);
+        return tui::run(&hub, project.as_deref());
     }
     let output = |message: &str| eprintln!("{message}");
     let resolve = |name: Option<&str>| {
@@ -399,6 +406,13 @@ fn run() -> Result<i32> {
             }
             let entry = resolve(args.target.name.as_deref())?;
             return Ok(hub.shell(&entry, args.root, output)?);
+        }
+        Command::DashboardShell { name, id } => {
+            let entry = resolve(Some(&name))?;
+            if entry.id != id {
+                bail!("Project {name} was replaced. Refresh the dashboard.");
+            }
+            return Ok(hub.dashboard_shell(&entry, false, output)?);
         }
         Command::Run { root, words } => {
             let (name, root, args) =
@@ -636,7 +650,7 @@ fn run() -> Result<i32> {
                 }
             }
         }
-        Command::Doctor | Command::Tui => {}
+        Command::Doctor | Command::Tui { .. } => {}
     }
     Ok(0)
 }
@@ -814,6 +828,7 @@ mod tests {
     #[test]
     fn list_switches_to_labels_when_the_home_column_would_overflow() {
         let record = || ProjectSummary {
+            id: "11111111".into(),
             name: "robot".into(),
             template: None,
             image: Some("ubuntu".into()),

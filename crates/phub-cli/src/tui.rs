@@ -1,22 +1,38 @@
-//! Keyboard-driven project browser.
+//! Project dashboard and isolated shell workspace.
+
+mod form;
+mod terminal_form;
 
 use std::{
+    env,
     io::{self, IsTerminal, Stdout},
     path::Path,
+    process::{Child, Command, Stdio},
+    sync::mpsc::{Receiver, SyncSender, sync_channel},
+    thread,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, bail};
 use crossterm::{
     cursor::Show,
-    event::{self, Event, KeyCode, KeyEventKind, KeyModifiers},
+    event::{
+        self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEventKind,
+        KeyModifiers,
+    },
     execute,
     terminal::{self, EnterAlternateScreen, LeaveAlternateScreen},
 };
-use projecthub_core::lifecycle::{Hub, ProjectSummary};
+use projecthub_core::{
+    error::CoreError,
+    lifecycle::{Hub, ProjectSummary},
+    registry::ProjectEntry,
+    terminal::Emulator,
+};
 use ratatui::{
     Frame, Terminal,
     backend::CrosstermBackend,
-    layout::{Constraint, Layout},
+    layout::{Constraint, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
     widgets::{Block, Borders, List, ListItem, ListState, Paragraph, Wrap},
@@ -29,24 +45,415 @@ const SECONDARY: Color = Color::Rgb(169, 190, 213);
 const SELECTION: Color = Color::Rgb(144, 233, 219);
 const WARNING: Color = Color::Rgb(255, 178, 165);
 
-pub(crate) fn run(hub: &Hub) -> Result<i32> {
+use form::Form;
+
+use crate::terminal_session::{Request, Session};
+
+const REFRESH_INTERVAL: Duration = Duration::from_secs(2);
+const FRAME_INTERVAL: Duration = Duration::from_millis(35);
+
+pub(crate) fn run(hub: &Hub, project: Option<&str>) -> Result<i32> {
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         bail!("phub tui needs a terminal; use phub list for pipelines");
     }
+    let mut screen = Screen::open().context("Open ProjectHub terminal")?;
     let mut state = Dashboard::default();
     state.refresh(hub);
-    while let Some(name) = interact(hub, &mut state)? {
-        let result = hub
-            .resolve(Some(&name), Path::new(""))
-            .and_then(|project| hub.shell(&project, false, |message| eprintln!("{message}")));
-        state.message = match result {
-            Err(err) => Some((true, err.to_string())),
-            Ok(code) if code != 0 => Some((true, format!("Shell exited with status {code}"))),
-            Ok(_) => None,
-        };
-        state.refresh(hub);
+    let mut overview = Overview::start()?;
+    let mut sessions = Vec::<Session>::new();
+    let mut size = terminal::size()?;
+    let mut active = if let Some(name) = project {
+        state.select(name);
+        Some(open_shell(hub, &mut sessions, name, size)?)
+    } else {
+        None
+    };
+    let mut windows = Vec::<Window>::new();
+    let mut redraw = true;
+    let mut displayed_shell = false;
+
+    loop {
+        redraw |= overview.update(&mut state);
+        windows.retain_mut(|window| match window.child.try_wait() {
+            Ok(None) => true,
+            Ok(Some(status)) => {
+                if !status.success() {
+                    state.report(format!("{} window exited with {status}", window.program));
+                    redraw = true;
+                }
+                false
+            }
+            Err(err) => {
+                state.report(err);
+                redraw = true;
+                false
+            }
+        });
+        for index in (0..sessions.len()).rev() {
+            let visible = active == Some(index);
+            let status = match sessions[index].update(visible) {
+                Ok(None) => continue,
+                Ok(Some(status)) => (!status.success()).then(|| {
+                    let mut message = format!("Shell exited with code {}.", status.exit_code());
+                    if let Some(error) = sessions[index].launcher_error() {
+                        message.push(' ');
+                        message.push_str(&error);
+                    }
+                    message
+                }),
+                Err(err) => Some(err.to_string()),
+            };
+            let closed = sessions.remove(index);
+            if visible && project.is_some() && sessions.is_empty() && status.is_none() {
+                return Ok(0);
+            }
+            if visible {
+                state.select(&closed.entry.name);
+                state.message = status.map(|message| (true, message));
+                active = None;
+                overview.request();
+            } else if let Some(current) = &mut active
+                && index < *current
+            {
+                *current -= 1;
+            }
+            redraw = true;
+        }
+
+        if let Some(index) = active
+            && let Some(request) = sessions[index].take_request()
+        {
+            let source = sessions[index].entry.name.clone();
+            state.select(&source);
+            state.message = None;
+            active = match request {
+                Request::Dashboard => None,
+                Request::Close => {
+                    sessions.remove(index);
+                    if project.is_some() && sessions.is_empty() {
+                        return Ok(0);
+                    }
+                    None
+                }
+                Request::Stop => {
+                    match hub.resolve(Some(&source), Path::new("")) {
+                        Ok(entry) if entry.id == sessions[index].entry.id => {
+                            state.confirm = Some(Confirmation::new(Action::Stop, entry));
+                        }
+                        Ok(_) => state.report("Project was replaced. Select it again."),
+                        Err(err) => state.report(err),
+                    }
+                    None
+                }
+                Request::Switch(name) => {
+                    let index = sessions.iter().position(|shell| shell.entry.name == name);
+                    if index.is_none() {
+                        state.refresh(hub);
+                        state.message = Some(if state.select(&name) {
+                            (false, format!("Press Enter to open a shell for {name}."))
+                        } else {
+                            (true, format!("No project named {name}."))
+                        });
+                    }
+                    index
+                }
+            };
+            redraw = true;
+        }
+
+        if let Some(index) = active {
+            sessions[index].draw(size, redraw)?;
+            displayed_shell = true;
+            redraw = false;
+        } else if redraw {
+            if displayed_shell {
+                screen.0.clear()?;
+                displayed_shell = false;
+            }
+            screen
+                .0
+                .draw(|frame| render(frame, &mut state, &sessions))
+                .context("Draw ProjectHub terminal")?;
+            redraw = false;
+        }
+
+        if !event::poll(FRAME_INTERVAL).context("Poll terminal input")? {
+            continue;
+        }
+        let event = event::read().context("Read terminal input")?;
+        if let Event::Resize(columns, rows) = event {
+            size = (columns, rows);
+            for session in &mut sessions {
+                session.resize(size)?;
+            }
+            redraw = true;
+            continue;
+        }
+        if let Some(index) = active {
+            match event {
+                Event::Key(key) if key.kind != KeyEventKind::Release => {
+                    if key.code == KeyCode::F(2)
+                        || (key.modifiers == KeyModifiers::CONTROL
+                            && matches!(key.code, KeyCode::Char(']' | '5')))
+                    {
+                        state.select(&sessions[index].entry.name);
+                        active = None;
+                        redraw = true;
+                    } else if let Err(err) = sessions[index].key(key) {
+                        state.report(err);
+                        sessions.remove(index);
+                        active = None;
+                        redraw = true;
+                    }
+                }
+                Event::Paste(text) => {
+                    if let Err(err) = sessions[index].paste(&text) {
+                        state.report(err);
+                        sessions.remove(index);
+                        active = None;
+                        redraw = true;
+                    }
+                }
+                _ => {}
+            }
+            continue;
+        }
+        if let Event::Paste(text) = event {
+            if let Some(form) = &mut state.form {
+                form.paste(text);
+                redraw = true;
+            }
+            continue;
+        }
+        let Event::Key(key) = event else { continue };
+        if key.kind == KeyEventKind::Release {
+            continue;
+        }
+        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
+            return Ok(0);
+        }
+        redraw = true;
+        if let Some(form) = &mut state.form {
+            if key.code == KeyCode::Esc && form.back() {
+                state.form = None;
+            } else if size.0 >= 24 && size.1 >= 8 && key.code != KeyCode::Esc {
+                match form.key(hub, key) {
+                    Ok(Some(entry)) => {
+                        state.form = None;
+                        state.refresh(hub);
+                        state.select(&entry.name);
+                        state.message = Some((
+                            false,
+                            format!("{} ready. Press Enter to open a shell.", entry.name),
+                        ));
+                    }
+                    Ok(None) => {}
+                    Err(err) => form.report(err),
+                }
+            }
+            continue;
+        }
+        if let Some(confirm) = &mut state.confirm {
+            if key.code == KeyCode::Esc
+                || (confirm.action != Action::Remove
+                    && matches!(key.code, KeyCode::Char('n' | 'N')))
+            {
+                state.confirm = None;
+            } else if size.0 >= 24
+                && size.1 >= 8
+                && confirm.key(key)
+                && let Some(confirm) = state.confirm.take()
+                && state.change_runtime(hub, confirm.action, &confirm.entry)
+            {
+                sessions.retain(|shell| shell.entry.id != confirm.entry.id);
+                if confirm.action == Action::Remove {
+                    windows.retain_mut(|window| {
+                        if window.id == confirm.entry.id {
+                            let _ = window.child.kill();
+                            let _ = window.child.wait();
+                            false
+                        } else {
+                            true
+                        }
+                    });
+                }
+            }
+            continue;
+        }
+        if matches!(key.code, KeyCode::Esc | KeyCode::Char('q')) {
+            return Ok(0);
+        }
+        if size.0 < 24 || size.1 < 8 {
+            continue;
+        }
+        match key.code {
+            KeyCode::Down | KeyCode::Char('j') => state.selection.select_next(),
+            KeyCode::Up | KeyCode::Char('k') => state.selection.select_previous(),
+            KeyCode::Home => state.selection.select_first(),
+            KeyCode::End => state.selection.select_last(),
+            KeyCode::Char('r') => {
+                overview.request();
+                state.message = None;
+            }
+            KeyCode::Char('n' | 'i') => {
+                let register = key.code == KeyCode::Char('i');
+                if register && state.selected().is_some() {
+                    match state.resolve_selected(hub) {
+                        Ok(entry) => state.form = Some(Form::new(hub, register, Some(&entry))),
+                        Err(err) => state.report(err),
+                    }
+                } else {
+                    state.form = Some(Form::new(hub, register, None));
+                }
+            }
+            KeyCode::Char('s' | 'c' | 'd') => {
+                if state.selected().is_some() {
+                    match state.resolve_selected(hub) {
+                        Ok(entry) if key.code == KeyCode::Char('c') => {
+                            state.confirm = Some(Confirmation::new(Action::Clean, entry));
+                        }
+                        Ok(entry) if key.code == KeyCode::Char('d') => {
+                            state.confirm = Some(Confirmation::new(Action::Remove, entry));
+                        }
+                        Ok(entry) => {
+                            if state.change_runtime(hub, Action::Stop, &entry) {
+                                sessions.retain(|shell| shell.entry.id != entry.id);
+                            }
+                        }
+                        Err(err) => {
+                            state.report(err);
+                            overview.request();
+                        }
+                    }
+                }
+            }
+            KeyCode::Enter => {
+                if let Some(name) = state.selected().map(|project| project.name.clone()) {
+                    let result = (|| {
+                        let entry = state.resolve_selected(hub)?;
+                        let emulator = hub.terminal_preferences(&entry)?.emulator;
+                        if project.is_none() && emulator != Emulator::Integrated {
+                            if !windows.iter().any(|window| window.id == entry.id) {
+                                windows.push(Window::open(&entry, emulator)?);
+                            }
+                            return Ok(None);
+                        }
+                        open_entry(&mut sessions, entry, size).map(Some)
+                    })();
+                    match result {
+                        Ok(None) => {
+                            state.message =
+                                Some((false, format!("Terminal window open for {name}.")))
+                        }
+                        Ok(next) => active = next,
+                        Err(err) => state.report(err),
+                    }
+                }
+            }
+            _ => {}
+        }
     }
-    Ok(0)
+}
+
+fn open_shell(
+    hub: &Hub,
+    sessions: &mut Vec<Session>,
+    name: &str,
+    size: (u16, u16),
+) -> Result<usize> {
+    open_entry(sessions, hub.resolve(Some(name), Path::new(""))?, size)
+}
+
+fn open_entry(sessions: &mut Vec<Session>, entry: ProjectEntry, size: (u16, u16)) -> Result<usize> {
+    if let Some(index) = sessions.iter().position(|shell| shell.entry.id == entry.id) {
+        return Ok(index);
+    }
+    let index = sessions.len();
+    sessions.push(Session::open(entry, size)?);
+    Ok(index)
+}
+
+struct Window {
+    id: String,
+    program: &'static str,
+    child: Child,
+}
+
+impl Window {
+    fn open(entry: &ProjectEntry, emulator: Emulator) -> Result<Self> {
+        let program = match emulator {
+            Emulator::Integrated => bail!("Select a terminal window to launch"),
+            Emulator::Foot => "foot",
+            Emulator::Kitty => "kitty",
+        };
+        let mut command = Command::new(program);
+        let exe = env::current_exe().context("Find phub executable")?;
+        command
+            .args(["--title", &entry.name])
+            .arg(exe)
+            .args(["tui", "--project", &entry.name])
+            .current_dir(&entry.workspace_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let child = command.spawn().with_context(|| {
+            format!("Open {program}; check that it is installed and available in PATH")
+        })?;
+        Ok(Self {
+            id: entry.id.clone(),
+            program,
+            child,
+        })
+    }
+}
+
+struct Overview {
+    requests: SyncSender<()>,
+    results: Receiver<(Instant, Result<Vec<ProjectSummary>, CoreError>)>,
+    next: Instant,
+}
+
+impl Overview {
+    fn start() -> Result<Self> {
+        let (requests, work) = sync_channel(1);
+        let (send, results) = sync_channel(1);
+        thread::Builder::new()
+            .name("project-overview".into())
+            .spawn(move || {
+                let hub = Hub::open();
+                while work.recv().is_ok() {
+                    let started = Instant::now();
+                    let result = match &hub {
+                        Ok(hub) => hub.overview(),
+                        Err(_) => Hub::open().and_then(|hub| hub.overview()),
+                    };
+                    if send.send((started, result)).is_err() {
+                        break;
+                    }
+                }
+            })
+            .context("Start dashboard refresh")?;
+        Ok(Self {
+            requests,
+            results,
+            next: Instant::now() + REFRESH_INTERVAL,
+        })
+    }
+
+    fn request(&mut self) {
+        let _ = self.requests.try_send(());
+        self.next = Instant::now() + REFRESH_INTERVAL;
+    }
+
+    fn update(&mut self, state: &mut Dashboard) -> bool {
+        if Instant::now() >= self.next {
+            self.request();
+        }
+        if let Ok((started, projects)) = self.results.try_recv() {
+            return state.update(started, projects);
+        }
+        false
+    }
 }
 
 struct Screen(Terminal<CrosstermBackend<Stdout>>);
@@ -55,7 +462,7 @@ impl Screen {
     fn open() -> io::Result<Self> {
         terminal::enable_raw_mode()?;
         let result = (|| {
-            execute!(io::stdout(), EnterAlternateScreen)?;
+            execute!(io::stdout(), EnterAlternateScreen, EnableBracketedPaste)?;
             Terminal::new(CrosstermBackend::new(io::stdout())).map(Self)
         })();
         if result.is_err() {
@@ -74,15 +481,121 @@ impl Drop for Screen {
 fn restore() {
     // Attempt both operations even if the output stream is closed.
     let _ = terminal::disable_raw_mode();
-    let _ = execute!(io::stdout(), Show, LeaveAlternateScreen);
+    let _ = execute!(
+        io::stdout(),
+        DisableBracketedPaste,
+        Show,
+        LeaveAlternateScreen
+    );
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Action {
+    Stop,
+    Clean,
+    Remove,
+}
+
+struct Confirmation {
+    action: Action,
+    entry: ProjectEntry,
+    typed: String,
+    mismatch: bool,
+}
+
+impl Confirmation {
+    fn new(action: Action, entry: ProjectEntry) -> Self {
+        Self {
+            action,
+            entry,
+            typed: String::new(),
+            mismatch: false,
+        }
+    }
+
+    fn key(&mut self, key: event::KeyEvent) -> bool {
+        if self.action != Action::Remove {
+            return matches!(key.code, KeyCode::Char('y' | 'Y'));
+        }
+        if key.code == KeyCode::Enter {
+            self.mismatch = self.typed != self.entry.name;
+            return !self.mismatch;
+        }
+        match key.code {
+            KeyCode::Backspace => {
+                self.typed.pop();
+            }
+            KeyCode::Char(c)
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+                    && (c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '-' | '_'))
+                    && self.typed.len() < 48 =>
+            {
+                self.typed.push(c)
+            }
+            _ => return false,
+        }
+        self.mismatch = false;
+        false
+    }
+
+    fn render(&self, frame: &mut Frame<'_>, base: Style, notice: Style) {
+        if self.action != Action::Remove {
+            confirm(frame, self.action, &self.entry.name, base, notice);
+            return;
+        }
+        let area = frame.area();
+        let [body, input, keys] = Layout::vertical([
+            Constraint::Min(1),
+            Constraint::Length(1),
+            Constraint::Length(2),
+        ])
+        .areas(area);
+        let mut lines = vec![Line::styled(
+            "Remove project",
+            notice.add_modifier(Modifier::BOLD),
+        )];
+        lines.extend(wrapped_name(&self.entry.name, area.width, base));
+        lines.push(Line::styled(
+            "Deletes project files and environment.",
+            notice,
+        ));
+        frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), body);
+        let prefix = "Name: ";
+        let tail = self
+            .typed
+            .len()
+            .saturating_sub(usize::from(input.width.saturating_sub(7)));
+        frame.render_widget(
+            Paragraph::new(format!("{prefix}{}", &self.typed[tail..])).style(base),
+            input,
+        );
+        frame.set_cursor_position((
+            input.x + (prefix.len() + self.typed.len() - tail) as u16,
+            input.y,
+        ));
+        let hint = if self.mismatch {
+            "Name differs. [Esc] Cancel"
+        } else {
+            "[Enter] Remove   [Esc] Cancel"
+        };
+        frame.render_widget(
+            Paragraph::new(hint).style(notice).wrap(Wrap { trim: true }),
+            keys,
+        );
+    }
 }
 
 #[derive(Default)]
 struct Dashboard {
     projects: Vec<ProjectSummary>,
     selection: ListState,
-    confirming: bool,
+    confirm: Option<Confirmation>,
+    form: Option<Form>,
     message: Option<(bool, String)>,
+    refresh_error: Option<String>,
+    refreshed: Option<Instant>,
 }
 
 impl Dashboard {
@@ -92,10 +605,50 @@ impl Dashboard {
             .and_then(|index| self.projects.get(index))
     }
 
+    fn select(&mut self, name: &str) -> bool {
+        if let Some(index) = self
+            .projects
+            .iter()
+            .position(|project| project.name == name)
+        {
+            self.selection.select(Some(index));
+            true
+        } else {
+            false
+        }
+    }
+
+    fn resolve_selected(&self, hub: &Hub) -> Result<ProjectEntry> {
+        let project = self.selected().context("Select a project first")?;
+        let entry = hub.resolve(Some(&project.name), Path::new(""))?;
+        if project.id != entry.id {
+            bail!(
+                "{} was replaced. Refresh and select it again.",
+                project.name
+            );
+        }
+        Ok(entry)
+    }
+
     fn refresh(&mut self, hub: &Hub) {
-        match hub.overview() {
+        self.update(Instant::now(), hub.overview());
+    }
+
+    fn update(
+        &mut self,
+        started: Instant,
+        projects: Result<Vec<ProjectSummary>, CoreError>,
+    ) -> bool {
+        if self.refreshed.is_some_and(|last| last > started) {
+            return false;
+        }
+        self.refreshed = Some(started);
+        match projects {
             Ok(mut projects) => {
                 projects.sort_by(|a, b| a.name.cmp(&b.name));
+                if projects == self.projects && self.refresh_error.is_none() {
+                    return false;
+                }
                 let index = self.selected().and_then(|project| {
                     projects
                         .iter()
@@ -104,89 +657,79 @@ impl Dashboard {
                 self.selection
                     .select(index.or_else(|| (!projects.is_empty()).then_some(0)));
                 self.projects = projects;
+                self.refresh_error = None;
             }
-            Err(err) => self.message = Some((true, err.to_string())),
+            Err(err) => {
+                let error = err.to_string();
+                if self.refresh_error.as_deref() == Some(error.as_str()) {
+                    return false;
+                }
+                self.refresh_error = Some(error);
+            }
         }
+        true
     }
 
-    fn change_runtime(&mut self, hub: &Hub, clean: bool) {
-        let Some(project) = self.selected() else {
-            return;
+    fn report(&mut self, err: impl ToString) {
+        self.message = Some((true, err.to_string()));
+    }
+
+    fn change_runtime(&mut self, hub: &Hub, action: Action, entry: &ProjectEntry) -> bool {
+        let result = match action {
+            Action::Clean => hub.clean(entry),
+            Action::Stop => hub.stop(entry),
+            Action::Remove => hub.delete(entry),
         };
-        let name = &project.name;
-        let result = hub.resolve(Some(name), Path::new("")).and_then(|entry| {
-            if clean {
-                hub.clean(&entry)
-            } else {
-                hub.stop(&entry)
-            }
-        });
+        let success = result.is_ok();
         self.message = Some(match result {
-            Ok(()) if clean => (false, format!("Cleaned {name}. Project files kept.")),
-            Ok(()) => (false, format!("Stopped {name}.")),
+            Ok(()) => match action {
+                Action::Clean => (
+                    false,
+                    format!("Cleaned {}. Project files kept.", entry.name),
+                ),
+                Action::Stop => (false, format!("Stopped {}.", entry.name)),
+                Action::Remove => (false, format!("Removed {}.", entry.name)),
+            },
             Err(err) => (true, err.to_string()),
         });
         self.refresh(hub);
+        success
     }
 }
 
-fn interact(hub: &Hub, state: &mut Dashboard) -> Result<Option<String>> {
-    let mut screen = Screen::open().context("Open ProjectHub terminal")?;
-    loop {
-        let area = screen
-            .0
-            .draw(|frame| render(frame, state))
-            .context("Draw ProjectHub terminal")?
-            .area;
-        let Event::Key(key) = event::read().context("Read terminal input")? else {
-            continue;
-        };
-        if key.kind == KeyEventKind::Release {
-            continue;
-        }
-        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
-            return Ok(None);
-        }
-        if area.width < 24 || area.height < 8 {
-            if matches!(key.code, KeyCode::Esc | KeyCode::Char('q')) {
-                return Ok(None);
-            }
-            continue;
-        }
-        if state.confirming {
-            match key.code {
-                KeyCode::Char('y' | 'Y') => {
-                    state.confirming = false;
-                    state.change_runtime(hub, true);
-                }
-                KeyCode::Esc | KeyCode::Char('n' | 'N') => state.confirming = false,
-                _ => {}
-            }
-            continue;
-        }
-        match key.code {
-            KeyCode::Esc | KeyCode::Char('q') => return Ok(None),
-            KeyCode::Down | KeyCode::Char('j') => state.selection.select_next(),
-            KeyCode::Up | KeyCode::Char('k') => state.selection.select_previous(),
-            KeyCode::Home => state.selection.select_first(),
-            KeyCode::End => state.selection.select_last(),
-            KeyCode::Char('r') => {
-                state.message = None;
-                state.refresh(hub);
-            }
-            KeyCode::Char('s') => state.change_runtime(hub, false),
-            KeyCode::Char('c') => state.confirming = state.selected().is_some(),
-            KeyCode::Enter => {
-                if let Some(project) = state.selected() {
-                    return Ok(Some(project.name.clone()));
-                }
-            }
-            _ => {}
-        }
-    }
+fn confirm(frame: &mut Frame<'_>, action: Action, name: &str, base: Style, notice: Style) {
+    let area = frame.area();
+    let (title, question, confirm) = match action {
+        Action::Clean => (
+            "Clean project",
+            "Remove isolated HOME and runtime?",
+            "Clean",
+        ),
+        Action::Stop => ("Stop project", "Stop runtime and close its shells?", "Stop"),
+        Action::Remove => return,
+    };
+    let mut lines = vec![Line::styled(title, notice.add_modifier(Modifier::BOLD))];
+    lines.extend(wrapped_name(name, area.width, base));
+    lines.extend([
+        Line::raw(""),
+        Line::styled(question, base),
+        Line::styled(format!("[y] {confirm}  [Esc] Cancel"), notice),
+    ]);
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), area);
 }
 
-fn render(frame: &mut Frame<'_>, state: &mut Dashboard) {
+fn wrapped_name(name: &str, width: u16, style: Style) -> impl Iterator<Item = Line<'_>> {
+    let columns = usize::from(width.max(1));
+    // Project names are ASCII. Display every character of the confirmation target.
+    (0..name.len()).step_by(columns).map(move |start| {
+        Line::styled(
+            &name[start..(start + columns).min(name.len())],
+            style.add_modifier(Modifier::BOLD),
+        )
+    })
+}
+
+fn render(frame: &mut Frame<'_>, state: &mut Dashboard, sessions: &[Session]) {
     let area = frame.area();
     let base = Style::default().fg(TEXT).bg(BACKGROUND);
     let secondary = Style::default().fg(SECONDARY).bg(BACKGROUND);
@@ -200,58 +743,30 @@ fn render(frame: &mut Frame<'_>, state: &mut Dashboard) {
         return;
     }
 
-    if state.confirming
-        && let Some(project) = state.selected()
-    {
-        let mut lines = vec![Line::styled(
-            "Clean project",
-            notice.add_modifier(Modifier::BOLD),
-        )];
-        let columns = usize::from(area.width);
-        // Registered project names are ASCII. Show every character before accepting a destructive action.
-        for start in (0..project.name.len()).step_by(columns) {
-            lines.push(Line::styled(
-                &project.name[start..(start + columns).min(project.name.len())],
-                base.add_modifier(Modifier::BOLD),
-            ));
-        }
-        lines.extend([
-            Line::raw(""),
-            Line::styled("Remove isolated HOME and runtime?", secondary),
-            Line::styled("[y] Clean  [Esc] Cancel", notice),
-        ]);
-        frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), area);
+    if let Some(confirm) = &state.confirm {
+        confirm.render(frame, base, notice);
+        return;
+    }
+    if let Some(form) = &mut state.form {
+        form.render(frame, area);
         return;
     }
     let wide = area.width >= 76;
-    let mut bottom = if area.width >= 68 {
-        vec![Line::styled(
-            "[↑↓] Select  [Enter] Shell  [s] Stop  [c] Clean  [r] Refresh  [Esc] Quit",
-            secondary,
-        )]
-    } else if area.width >= 47 {
-        vec![
-            Line::styled("[↑↓] Select  [Enter] Shell  [s] Stop", secondary),
-            Line::styled("[c] Clean  [r] Refresh  [Esc] Quit", secondary),
-        ]
-    } else {
-        vec![
-            Line::styled("[↑↓] Select [Esc] Quit", secondary),
-            Line::styled("[Enter] Shell [s] Stop", secondary),
-            Line::styled("[c] Clean [r] Refresh", secondary),
-        ]
-    };
-    let action_rows = bottom
-        .iter()
-        .map(|line| {
-            u16::try_from(line.width())
-                .unwrap_or(u16::MAX)
-                .div_ceil(area.width)
-        })
-        .sum::<u16>();
-    let status_lines = state.message.as_ref().map_or(0, |(_, message)| {
-        let wrapped = Paragraph::new(message.as_str()).wrap(Wrap { trim: true });
-        let room = area.height.saturating_sub(action_rows + 4);
+    let mut bottom = action_rows(area, state.selected().is_some());
+    let action_rows = u16::try_from(bottom.len()).unwrap_or(u16::MAX);
+    let message = state
+        .message
+        .as_ref()
+        .map(|(error, message)| (*error, message.as_str()))
+        .or_else(|| {
+            state
+                .refresh_error
+                .as_deref()
+                .map(|message| (true, message))
+        });
+    let status_lines = message.map_or(0, |(_, message)| {
+        let wrapped = Paragraph::new(message).wrap(Wrap { trim: true });
+        let room = area.height.saturating_sub(action_rows + 3);
         u16::try_from(wrapped.line_count(area.width))
             .unwrap_or(u16::MAX)
             .min(room)
@@ -291,7 +806,7 @@ fn render(frame: &mut Frame<'_>, state: &mut Dashboard) {
         .border_style(secondary);
     if state.projects.is_empty() {
         frame.render_widget(
-            Paragraph::new("No projects. Try phub create.")
+            Paragraph::new("No projects. Press n to create one.")
                 .wrap(Wrap { trim: true })
                 .block(list_panel),
             catalog,
@@ -326,6 +841,10 @@ fn render(frame: &mut Frame<'_>, state: &mut Dashboard) {
     }
 
     if let Some(project) = state.selected() {
+        let open = sessions
+            .iter()
+            .filter(|session| session.entry.name == project.name)
+            .count();
         let mut lines = vec![
             Line::styled(project.name.as_str(), base.add_modifier(Modifier::BOLD)),
             Line::from(vec![
@@ -345,6 +864,12 @@ fn render(frame: &mut Frame<'_>, state: &mut Dashboard) {
                 Span::raw(template),
             ]));
         }
+        if open > 0 {
+            lines.push(Line::from(vec![
+                Span::styled("Shells   ", secondary),
+                Span::raw(format!("{open} open")),
+            ]));
+        }
         if let Some(error) = &project.config_error {
             lines.push(Line::styled(error.as_str(), notice));
         }
@@ -361,13 +886,47 @@ fn render(frame: &mut Frame<'_>, state: &mut Dashboard) {
             detail,
         );
     }
-    if let Some((error, message)) = &state.message {
-        bottom.push(Line::styled(
-            message.as_str(),
-            if *error { notice } else { base },
-        ));
+    if let Some((error, message)) = message {
+        bottom.push(Line::styled(message, if error { notice } else { base }));
     }
     frame.render_widget(Paragraph::new(bottom).wrap(Wrap { trim: true }), footer);
+}
+
+fn action_rows(area: Rect, has_project: bool) -> Vec<Line<'static>> {
+    let key = Style::default().fg(SELECTION).add_modifier(Modifier::BOLD);
+    let label = Style::default().fg(SECONDARY);
+    let remove = Style::default().fg(WARNING);
+    let mut lines = Vec::new();
+    let mut line = Line::raw("");
+    let actions = [
+        ("n", "New", false),
+        ("i", "Register", false),
+        ("Enter", "Shell", true),
+        ("s", "Stop", true),
+        ("c", "Clean", true),
+        ("d", "Remove", true),
+        ("r", "Refresh", false),
+        ("Esc", "Quit", false),
+    ];
+    for (shortcut, name, needs_project) in actions {
+        if needs_project && !has_project {
+            continue;
+        }
+        let width = shortcut.len() + name.len() + 3;
+        if line.width() > 0 && line.width() + width + 2 > usize::from(area.width) {
+            lines.push(std::mem::take(&mut line));
+        }
+        if line.width() > 0 {
+            line.spans.push(Span::raw("  "));
+        }
+        let style = if shortcut == "d" { remove } else { label };
+        line.spans.push(Span::styled(format!("[{shortcut}]"), key));
+        line.spans.push(Span::styled(format!(" {name}"), style));
+    }
+    if line.width() > 0 {
+        lines.push(line);
+    }
+    lines
 }
 
 #[cfg(test)]
@@ -378,20 +937,17 @@ mod tests {
     #[test]
     fn clean_confirmation_shows_full_project_identity_at_minimum_size() {
         let mut terminal = Terminal::new(TestBackend::new(24, 8)).unwrap();
-        let mut state = Dashboard {
-            projects: vec![ProjectSummary {
-                name: "shared-prefix-for-two-projects-alpha".into(),
-                template: None,
-                image: None,
-                config_error: None,
-                state: "running".into(),
-                home_bytes: None,
-            }],
-            confirming: true,
-            ..Default::default()
-        };
-        state.selection.select(Some(0));
-        terminal.draw(|frame| render(frame, &mut state)).unwrap();
+        terminal
+            .draw(|frame| {
+                confirm(
+                    frame,
+                    Action::Clean,
+                    "shared-prefix-for-two-projects-alpha",
+                    Style::default(),
+                    Style::default(),
+                );
+            })
+            .unwrap();
         let screen = terminal
             .backend()
             .buffer()
@@ -409,6 +965,7 @@ mod tests {
             let mut terminal = Terminal::new(TestBackend::new(width, 20)).unwrap();
             let mut state = Dashboard {
                 projects: vec![ProjectSummary {
+                    id: "11111111".into(),
                     name: "robot".into(),
                     template: None,
                     image: Some("ubuntu".into()),
@@ -419,7 +976,9 @@ mod tests {
                 ..Default::default()
             };
             state.selection.select(Some(0));
-            terminal.draw(|frame| render(frame, &mut state)).unwrap();
+            terminal
+                .draw(|frame| render(frame, &mut state, &[]))
+                .unwrap();
             let buffer = terminal.backend().buffer();
             let screen = buffer
                 .content()
@@ -432,9 +991,38 @@ mod tests {
                 "Environment",
                 "ubuntu",
                 "[Enter] Shell",
+                "[d] Remove",
             ] {
                 assert!(screen.contains(text), "{width}: missing {text}");
             }
+            for removed in ["[t] Terminal", "[R] Root", "[↑↓] Select"] {
+                assert!(!screen.contains(removed), "{width}: still shows {removed}");
+            }
         }
+    }
+
+    #[test]
+    fn removing_a_project_requires_its_exact_name() {
+        let entry = serde_json::from_value(serde_json::json!({
+            "id": "11111111",
+            "name": "robot",
+            "workspace_path": "/tmp/robot",
+            "container_name": "phub-robot-11111111",
+            "template": null,
+            "created_at": "2026-01-01T00:00:00Z"
+        }))
+        .unwrap();
+        let mut confirm = Confirmation::new(Action::Remove, entry);
+        for character in "yes".chars() {
+            assert!(!confirm.key(KeyCode::Char(character).into()));
+        }
+        assert!(!confirm.key(KeyCode::Enter.into()));
+        assert!(confirm.mismatch);
+        confirm.typed.clear();
+        for character in "robot".chars() {
+            assert!(!confirm.key(KeyCode::Char(character).into()));
+        }
+        assert!(confirm.key(KeyCode::Enter.into()));
+        assert!(!confirm.mismatch);
     }
 }
