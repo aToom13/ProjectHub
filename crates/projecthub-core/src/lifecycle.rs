@@ -1559,6 +1559,15 @@ mod tests {
     }
 
     impl CommandRunner for MockRunner {
+        fn run_capture_with_directory(
+            &self,
+            program: &str,
+            args: &[String],
+            _directory: &fs::File,
+        ) -> Result<CommandOutput, CoreError> {
+            self.run_capture(program, args)
+        }
+
         fn run_capture_with_file(
             &self,
             program: &str,

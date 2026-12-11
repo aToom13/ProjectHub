@@ -66,7 +66,7 @@ pub(crate) fn run(hub: &Hub, project: Option<&str>) -> Result<i32> {
     let mut sessions = Vec::<Session>::new();
     let mut size = terminal::size()?;
     let mut active = if let Some(name) = project {
-        state.pending_selection = Some(name.to_owned());
+        state.pending_selection = Some(SelectionRequest::Focus(name.to_owned()));
         Some(open_shell(hub, &mut sessions, name, size)?)
     } else {
         None
@@ -100,14 +100,12 @@ pub(crate) fn run(hub: &Hub, project: Option<&str>) -> Result<i32> {
                     state.message = None;
                     match result {
                         Ok(entry) => {
-                            state.pending_selection = Some(entry.name.clone());
+                            state.pending_selection =
+                                Some(SelectionRequest::Registered(entry.name));
                             state.selection.select(None);
                             state.refreshed = Some(Instant::now());
                             overview.request();
-                            state.message = Some((
-                                false,
-                                format!("{} ready. Press Enter to open a shell.", entry.name),
-                            ));
+                            state.message = Some((false, "Refreshing projects…".into()));
                         }
                         Err(err) => {
                             form.report(err);
@@ -199,11 +197,14 @@ pub(crate) fn run(hub: &Hub, project: Option<&str>) -> Result<i32> {
                     let index = sessions.iter().position(|shell| shell.entry.name == name);
                     if index.is_none() {
                         state.message = Some(if hub.resolve(Some(&name), Path::new("")).is_ok() {
-                            if !state.select(&name) {
-                                state.pending_selection = Some(name.clone());
+                            if state.select(&name) {
+                                (false, format!("Press Enter to open a shell for {name}."))
+                            } else {
+                                state.pending_selection = Some(SelectionRequest::Switch(name));
+                                state.refreshed = Some(Instant::now());
                                 overview.request();
+                                (false, "Refreshing projects…".into())
                             }
-                            (false, format!("Press Enter to open a shell for {name}."))
                         } else {
                             (true, format!("No project named {name}."))
                         });
@@ -419,7 +420,8 @@ fn submit_runtime(
     action: Action,
     entry: ProjectEntry,
 ) {
-    // Detach our own Podman exec clients before waiting on the container lifecycle.
+    // These actions close local shells before asking Podman to stop their runtime.
+    // Even a failed operation can leave the shell closed. The user can reopen it.
     sessions.retain(|shell| shell.entry.id != entry.id);
     state.submit(jobs, Job::Runtime(action, entry));
 }
@@ -665,7 +667,21 @@ struct Dashboard {
     message: Option<(bool, String)>,
     refresh_error: Option<String>,
     refreshed: Option<Instant>,
-    pending_selection: Option<String>,
+    pending_selection: Option<SelectionRequest>,
+}
+
+enum SelectionRequest {
+    Focus(String),
+    Registered(String),
+    Switch(String),
+}
+
+impl SelectionRequest {
+    fn name(&self) -> &str {
+        match self {
+            Self::Focus(name) | Self::Registered(name) | Self::Switch(name) => name,
+        }
+    }
 }
 
 impl Dashboard {
@@ -719,15 +735,23 @@ impl Dashboard {
                 {
                     return false;
                 }
-                let wanted = self
-                    .pending_selection
-                    .as_deref()
-                    .or_else(|| self.selected().map(|project| project.name.as_str()));
-                let index = wanted
-                    .and_then(|name| projects.iter().position(|project| project.name == name));
-                if index.is_some() {
-                    self.pending_selection = None;
-                }
+                let find = |name: &str| projects.iter().position(|project| project.name == name);
+                let requested = self.pending_selection.take();
+                let index = requested.as_ref().and_then(|request| find(request.name()));
+                self.message = match requested {
+                    Some(SelectionRequest::Registered(name)) if index.is_some() => {
+                        Some((false, format!("{name} ready. Press Enter to open a shell.")))
+                    }
+                    Some(SelectionRequest::Switch(name)) if index.is_some() => {
+                        Some((false, format!("Press Enter to open a shell for {name}.")))
+                    }
+                    Some(SelectionRequest::Registered(name) | SelectionRequest::Switch(name)) => {
+                        Some((true, format!("{name} is no longer registered.")))
+                    }
+                    _ => self.message.take(),
+                };
+                let index =
+                    index.or_else(|| self.selected().and_then(|project| find(&project.name)));
                 self.selection
                     .select(index.or_else(|| (!projects.is_empty()).then_some(0)));
                 self.projects = projects;
@@ -739,6 +763,9 @@ impl Dashboard {
                     return false;
                 }
                 self.refresh_error = Some(error);
+                if self.pending_selection.is_some() {
+                    self.message = None;
+                }
             }
         }
         true

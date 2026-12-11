@@ -1,6 +1,7 @@
 //! Project shell PTYs and their terminal state.
 
 use std::{
+    collections::VecDeque,
     env,
     io::{self, Read, Write},
     num::NonZeroU16,
@@ -15,9 +16,12 @@ use projecthub_core::{config::validate_name, registry::ProjectEntry};
 use rustix::process::{Pid, Signal, kill_process_group};
 use zeroize::Zeroizing;
 
+use crate::DASHBOARD_SHELL;
+
 const MAX_PASTE: usize = 256 * 1024;
 // Conmon may block teardown when a raw guest stops reading a large input buffer.
 const MAX_RAW_PASTE: usize = 1024;
+const MAX_PENDING: usize = 32;
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Request {
@@ -93,7 +97,7 @@ pub(crate) struct Session {
     parser: vt100::Parser<ShellCallbacks>,
     dirty: bool,
     input_notice: Option<&'static str>,
-    pending_input: Zeroizing<Vec<u8>>,
+    pending_input: VecDeque<Zeroizing<Vec<u8>>>,
 }
 
 impl Session {
@@ -103,7 +107,7 @@ impl Session {
             .openpty(pty_size(columns, rows))
             .context("Open project terminal")?;
         let mut cmd = CommandBuilder::new(env::current_exe().context("Find phub executable")?);
-        cmd.args(["dashboard-shell", &entry.name, &entry.id]);
+        cmd.args([DASHBOARD_SHELL, &entry.name, &entry.id]);
         // The child speaks xterm controls. Indexed colors use the host terminal's palette.
         cmd.env("TERM", "xterm-256color");
         let mut writer = pair.master.take_writer().context("Open PTY input")?;
@@ -156,7 +160,7 @@ impl Session {
             ),
             dirty: true,
             input_notice: None,
-            pending_input: Zeroizing::default(),
+            pending_input: VecDeque::new(),
         })
     }
 
@@ -178,17 +182,8 @@ impl Session {
             self.parser.callbacks_mut().request = None;
         }
         let status = self.child.try_wait().context("Read project shell status")?;
-        if status.is_none() && !self.pending_input.is_empty() {
-            let pending = std::mem::take(&mut self.pending_input);
-            self.send_input(pending).context("Write project terminal")?;
-        }
-        let responses = std::mem::take(&mut self.parser.callbacks_mut().responses);
-        if status.is_none()
-            && !responses.is_empty()
-            && let Err(TrySendError::Full(mut responses)) =
-                self.input.try_send(Zeroizing::new(responses))
-        {
-            self.parser.callbacks_mut().responses = std::mem::take(&mut *responses);
+        if status.is_none() {
+            self.flush_input().context("Write project terminal")?;
         }
         Ok(if drained { status } else { None })
     }
@@ -314,31 +309,69 @@ impl Session {
         if data.is_empty() {
             return Ok(());
         }
-        let message = if !self.pending_input.is_empty() {
-            if self.pending_input.len() + data.len() <= MAX_PASTE + 4096 {
-                self.pending_input.extend_from_slice(&data);
-                Some("Project terminal input is busy")
-            } else {
-                Some("Input queue is full")
+        let data = if self.pending_input.is_empty() && self.parser.callbacks().responses.is_empty()
+        {
+            match self.try_write(data)? {
+                Some(data) => data,
+                None => {
+                    self.show_input_notice(None);
+                    return Ok(());
+                }
             }
         } else {
-            match self.input.try_send(data) {
-                Ok(()) => None,
-                Err(TrySendError::Full(data)) => {
-                    self.pending_input = data;
-                    Some("Project terminal input is busy")
-                }
-                Err(TrySendError::Disconnected(_)) => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::BrokenPipe,
-                        "Project terminal closed",
-                    ));
-                }
-            }
+            data
         };
+        let budget = if self.parser.screen().bracketed_paste() {
+            MAX_PASTE + 4096
+        } else {
+            MAX_RAW_PASTE
+        };
+        let queued: usize = self.pending_input.iter().map(|chunk| chunk.len()).sum();
+        if self.pending_input.len() == MAX_PENDING || queued + data.len() > budget {
+            self.show_input_notice(Some("Input queue is full"));
+        } else {
+            self.pending_input.push_back(data);
+            self.show_input_notice(Some("Project terminal input is busy"));
+        }
+        Ok(())
+    }
+
+    fn flush_input(&mut self) -> io::Result<()> {
+        let responses = std::mem::take(&mut self.parser.callbacks_mut().responses);
+        if !responses.is_empty()
+            && let Some(mut pending) = self.try_write(Zeroizing::new(responses))?
+        {
+            self.parser.callbacks_mut().responses = std::mem::take(&mut *pending);
+            return Ok(());
+        }
+        while let Some(data) = self.pending_input.pop_front() {
+            if let Some(data) = self.try_write(data)? {
+                self.pending_input.push_front(data);
+                break;
+            }
+        }
+        if self.pending_input.is_empty()
+            && self.input_notice == Some("Project terminal input is busy")
+        {
+            self.show_input_notice(None);
+        }
+        Ok(())
+    }
+
+    fn try_write(&self, data: Zeroizing<Vec<u8>>) -> io::Result<Option<Zeroizing<Vec<u8>>>> {
+        match self.input.try_send(data) {
+            Ok(()) => Ok(None),
+            Err(TrySendError::Full(data)) => Ok(Some(data)),
+            Err(TrySendError::Disconnected(_)) => Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "Project terminal closed",
+            )),
+        }
+    }
+
+    fn show_input_notice(&mut self, message: Option<&'static str>) {
         self.dirty |= self.input_notice != message;
         self.input_notice = message;
-        Ok(())
     }
 }
 

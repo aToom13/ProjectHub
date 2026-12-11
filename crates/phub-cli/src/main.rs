@@ -24,6 +24,8 @@ use projecthub_core::{
     runner::SystemRunner,
 };
 
+const DASHBOARD_SHELL: &str = "dashboard-shell";
+
 #[derive(Parser)]
 #[command(
     version,
@@ -191,7 +193,7 @@ enum Command {
         #[arg(long, hide = true)]
         project: Option<String>,
     },
-    #[command(hide = true)]
+    #[command(name = DASHBOARD_SHELL, hide = true)]
     DashboardShell { name: String, id: String },
 }
 
@@ -292,7 +294,7 @@ fn main() -> ExitCode {
         Err(err) => {
             if env::args_os()
                 .nth(1)
-                .is_some_and(|arg| arg == "dashboard-shell")
+                .is_some_and(|arg| arg == DASHBOARD_SHELL)
             {
                 eprint!("\x1b]777;projecthub;launcher-error\x07");
             }
