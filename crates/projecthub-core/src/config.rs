@@ -248,14 +248,15 @@ impl ProjectConfig {
                 "/lib64",
                 "/var/lib",
                 "/var/cache",
+                "/var/run",
                 "/tmp/.X11-unix",
             ]
             .iter()
             .any(|reserved| target.starts_with(reserved) || Path::new(reserved).starts_with(target))
         {
-            return Err(invalid(
-                "workspace.container_path must be an absolute, normalized path outside system mounts",
-            ));
+            return Err(invalid(format!(
+                "workspace.container_path {value:?} must be absolute, normalized and outside system mounts. Set it to /workspace to use the default mount."
+            )));
         }
         for device in &self.devices {
             if !device.is_absolute() || device.to_str().is_none_or(|p| p.contains([':', '\0'])) {
@@ -436,6 +437,8 @@ mod tests {
             "/var",
             "/var/lib/dpkg",
             "/var/cache/pacman",
+            "/var/run",
+            "/var/run/projecthub-state",
             "/other/../home",
             "relative",
         ] {

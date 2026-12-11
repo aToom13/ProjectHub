@@ -143,7 +143,8 @@ Arşivler konteynerin `/etc/shadow` parola karmalarını içerebilir.
 `phub switch PROJE` aynı TUI içindeki açık kabuklar arasında geçer.
 Bash ve Fish'te `Tab` komutları ve kabuk açılırken kayıtlı proje adlarını tamamlar.
 `phub close` kabuğu kapatır. Proje kabuğundan çalıştırılan `phub stop` onay ister.
-`Shift+PageUp/PageDown` kabuk geçmişini kaydırır.
+`Shift+PageUp/PageDown` kabuk geçmişini kaydırır. TUI, bracketed paste
+desteği olmayan kabuklarda tek seferde en fazla 1 KiB yapıştırır.
 
 `c` proje dosyalarını koruyarak ortamı temizler. `d`, proje adını doğruladıktan
 sonra proje klasörünü ve ortamı tamamen siler. Liste yaklaşık iki saniyede
@@ -162,6 +163,10 @@ Cihaz değişikliklerinde önceki `projecthub.yaml` aynı dizinde korunur.
 `--terminal-profile` mevcut VS Code ayarlarını değiştirirse önceki
 `settings.json` da korunur. Komut önceki dosyanın yolunu bildirir.
 ProjectHub bu dosyaları `Containerfile` derleme girdilerinden hariç tutar.
+
+Eski bir proje `workspace.container_path` için `/root`, `/opt/ros`,
+`/var/lib`, `/var/cache`, `/var/run` veya bunlarla çakışan bir yol
+kullanıyorsa hedefi `/workspace` olarak değiştirip `phub apply` çalıştırın.
 
 `projecthub.yaml` içinde `image` veya `build` kullanın. `build.context` proje
 köküne, `build.containerfile` bağlama göre göreli olmalıdır. Kullanıcı

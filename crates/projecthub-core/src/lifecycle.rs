@@ -1531,7 +1531,7 @@ mod tests {
     use super::*;
 
     #[derive(Default)]
-    struct MockRunner(Mutex<VecDeque<Call>>);
+    struct MockRunner(Mutex<VecDeque<Call>>, Mutex<Vec<String>>);
 
     struct Call {
         prefix: &'static [&'static str],
@@ -1559,6 +1559,23 @@ mod tests {
     }
 
     impl CommandRunner for MockRunner {
+        fn run_capture_with_file(
+            &self,
+            program: &str,
+            args: &[String],
+            file: &fs::File,
+        ) -> Result<CommandOutput, CoreError> {
+            use io::Read;
+
+            let mut input = String::new();
+            file.try_clone()
+                .unwrap()
+                .read_to_string(&mut input)
+                .unwrap();
+            self.1.lock().unwrap().push(input);
+            self.run_capture(program, args)
+        }
+
         fn run_capture(&self, program: &str, args: &[String]) -> Result<CommandOutput, CoreError> {
             let call = self
                 .0
@@ -1597,6 +1614,29 @@ mod tests {
         runner.queue(&["podman", "container", "inspect"], 0, format!(
             r#"{{"Id":"container-id","State":{{"Status":"running"}},"Config":{{"Labels":{{"managed-by":"projecthub","projecthub.id":"{}"}}}}}}"#, entry.id
         ));
+    }
+
+    #[test]
+    fn bootstrap_delivers_the_private_root_policy_on_stdin() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = hub(dir.path());
+        let entry = hub
+            .create(
+                "sample",
+                &dir.path().join("workspace"),
+                &RegisterOptions::default(),
+                |_| {},
+            )
+            .unwrap();
+        hub.write_root_hash(&entry, "!").unwrap();
+        hub.runner.queue(&["id", "-un"], 0, "dev\n");
+        let host = hub.host().unwrap();
+        hub.runner
+            .queue(&["podman", "exec", "-i", "--user", "0:0"], 0, "");
+        hub.bootstrap_user(&entry, &host, "container-id", false, |_| {})
+            .unwrap();
+        assert_eq!(hub.runner.1.lock().unwrap().as_slice(), ["!\n"]);
+        hub.runner.finished();
     }
 
     #[test]

@@ -60,13 +60,13 @@ pub(crate) fn run(hub: &Hub, project: Option<&str>) -> Result<i32> {
     }
     let mut screen = Screen::open().context("Open ProjectHub terminal")?;
     let mut state = Dashboard::default();
-    state.refresh(hub);
     let mut overview = Overview::start()?;
+    overview.request();
     let mut jobs = Jobs::start()?;
     let mut sessions = Vec::<Session>::new();
     let mut size = terminal::size()?;
     let mut active = if let Some(name) = project {
-        state.select(name);
+        state.pending_selection = Some(name.to_owned());
         Some(open_shell(hub, &mut sessions, name, size)?)
     } else {
         None
@@ -80,29 +80,30 @@ pub(crate) fn run(hub: &Hub, project: Option<&str>) -> Result<i32> {
         if jobs.busy {
             match jobs.poll() {
                 Ok(Some(Finished::Runtime(action, entry, result))) => {
-                    if result.is_ok() {
-                        sessions.retain(|shell| shell.entry.id != entry.id);
-                        if action == Action::Remove {
-                            windows.retain_mut(|window| {
-                                if window.id == entry.id {
-                                    let _ = window.child.kill();
-                                    let _ = window.child.wait();
-                                    false
-                                } else {
-                                    true
-                                }
-                            });
-                        }
+                    if result.is_ok() && action == Action::Remove {
+                        windows.retain_mut(|window| {
+                            if window.id == entry.id {
+                                let _ = window.child.kill();
+                                let _ = window.child.wait();
+                                false
+                            } else {
+                                true
+                            }
+                        });
                     }
-                    state.runtime_finished(hub, action, &entry, result);
+                    state.runtime_finished(action, &entry, result);
+                    state.refreshed = Some(Instant::now());
+                    overview.request();
                     redraw = true;
                 }
                 Ok(Some(Finished::Register(mut form, result))) => {
                     state.message = None;
                     match result {
                         Ok(entry) => {
-                            state.refresh(hub);
-                            state.select(&entry.name);
+                            state.pending_selection = Some(entry.name.clone());
+                            state.selection.select(None);
+                            state.refreshed = Some(Instant::now());
+                            overview.request();
                             state.message = Some((
                                 false,
                                 format!("{} ready. Press Enter to open a shell.", entry.name),
@@ -197,8 +198,11 @@ pub(crate) fn run(hub: &Hub, project: Option<&str>) -> Result<i32> {
                 Request::Switch(name) => {
                     let index = sessions.iter().position(|shell| shell.entry.name == name);
                     if index.is_none() {
-                        state.refresh(hub);
-                        state.message = Some(if state.select(&name) {
+                        state.message = Some(if hub.resolve(Some(&name), Path::new("")).is_ok() {
+                            if !state.select(&name) {
+                                state.pending_selection = Some(name.clone());
+                                overview.request();
+                            }
                             (false, format!("Press Enter to open a shell for {name}."))
                         } else {
                             (true, format!("No project named {name}."))
@@ -268,6 +272,15 @@ pub(crate) fn run(hub: &Hub, project: Option<&str>) -> Result<i32> {
             continue;
         }
         if jobs.busy {
+            if let Event::Key(key) = event
+                && (matches!(key.code, KeyCode::Esc | KeyCode::Char('q'))
+                    || (key.code == KeyCode::Char('c')
+                        && key.modifiers.contains(KeyModifiers::CONTROL)))
+            {
+                state.message =
+                    Some((false, "Waiting for the project operation to finish.".into()));
+                redraw = true;
+            }
             continue;
         }
         if let Event::Paste(text) = event {
@@ -312,7 +325,13 @@ pub(crate) fn run(hub: &Hub, project: Option<&str>) -> Result<i32> {
                 && confirm.key(key)
                 && let Some(confirm) = state.confirm.take()
             {
-                state.submit(&mut jobs, Job::Runtime(confirm.action, confirm.entry));
+                submit_runtime(
+                    &mut state,
+                    &mut jobs,
+                    &mut sessions,
+                    confirm.action,
+                    confirm.entry,
+                );
             }
             continue;
         }
@@ -351,7 +370,13 @@ pub(crate) fn run(hub: &Hub, project: Option<&str>) -> Result<i32> {
                         Ok(entry) if key.code == KeyCode::Char('d') => {
                             state.confirm = Some(Confirmation::new(Action::Remove, entry));
                         }
-                        Ok(entry) => state.submit(&mut jobs, Job::Runtime(Action::Stop, entry)),
+                        Ok(entry) => submit_runtime(
+                            &mut state,
+                            &mut jobs,
+                            &mut sessions,
+                            Action::Stop,
+                            entry,
+                        ),
                         Err(err) => {
                             state.report(err);
                             overview.request();
@@ -385,6 +410,18 @@ pub(crate) fn run(hub: &Hub, project: Option<&str>) -> Result<i32> {
             _ => {}
         }
     }
+}
+
+fn submit_runtime(
+    state: &mut Dashboard,
+    jobs: &mut Jobs,
+    sessions: &mut Vec<Session>,
+    action: Action,
+    entry: ProjectEntry,
+) {
+    // Detach our own Podman exec clients before waiting on the container lifecycle.
+    sessions.retain(|shell| shell.entry.id != entry.id);
+    state.submit(jobs, Job::Runtime(action, entry));
 }
 
 fn open_shell(
@@ -628,6 +665,7 @@ struct Dashboard {
     message: Option<(bool, String)>,
     refresh_error: Option<String>,
     refreshed: Option<Instant>,
+    pending_selection: Option<String>,
 }
 
 impl Dashboard {
@@ -662,10 +700,6 @@ impl Dashboard {
         Ok(entry)
     }
 
-    fn refresh(&mut self, hub: &Hub) {
-        self.update(Instant::now(), hub.overview());
-    }
-
     fn update(
         &mut self,
         started: Instant,
@@ -674,18 +708,26 @@ impl Dashboard {
         if self.refreshed.is_some_and(|last| last > started) {
             return false;
         }
-        self.refreshed = Some(started);
+        let loading = self.refreshed.replace(started).is_none();
         match projects {
             Ok(mut projects) => {
                 projects.sort_by(|a, b| a.name.cmp(&b.name));
-                if projects == self.projects && self.refresh_error.is_none() {
+                if !loading
+                    && projects == self.projects
+                    && self.refresh_error.is_none()
+                    && self.pending_selection.is_none()
+                {
                     return false;
                 }
-                let index = self.selected().and_then(|project| {
-                    projects
-                        .iter()
-                        .position(|candidate| candidate.name == project.name)
-                });
+                let wanted = self
+                    .pending_selection
+                    .as_deref()
+                    .or_else(|| self.selected().map(|project| project.name.as_str()));
+                let index = wanted
+                    .and_then(|name| projects.iter().position(|project| project.name == name));
+                if index.is_some() {
+                    self.pending_selection = None;
+                }
                 self.selection
                     .select(index.or_else(|| (!projects.is_empty()).then_some(0)));
                 self.projects = projects;
@@ -728,13 +770,7 @@ impl Dashboard {
         }
     }
 
-    fn runtime_finished(
-        &mut self,
-        hub: &Hub,
-        action: Action,
-        entry: &ProjectEntry,
-        result: Result<()>,
-    ) {
+    fn runtime_finished(&mut self, action: Action, entry: &ProjectEntry, result: Result<()>) {
         self.message = Some(match result {
             Ok(()) => match action {
                 Action::Clean => (
@@ -746,7 +782,6 @@ impl Dashboard {
             },
             Err(err) => (true, format!("{err:#}")),
         });
-        self.refresh(hub);
     }
 }
 
@@ -859,9 +894,13 @@ fn render(frame: &mut Frame<'_>, state: &mut Dashboard, sessions: &[Session]) {
         .border_style(secondary);
     if state.projects.is_empty() {
         frame.render_widget(
-            Paragraph::new("No projects. Press n to create one.")
-                .wrap(Wrap { trim: true })
-                .block(list_panel),
+            Paragraph::new(if state.refreshed.is_none() {
+                "Loading projects…"
+            } else {
+                "No projects. Press n to create one."
+            })
+            .wrap(Wrap { trim: true })
+            .block(list_panel),
             catalog,
         );
     } else {

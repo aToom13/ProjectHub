@@ -290,6 +290,12 @@ fn main() -> ExitCode {
     match run() {
         Ok(code) => ExitCode::from(u8::try_from(code).unwrap_or(1)),
         Err(err) => {
+            if env::args_os()
+                .nth(1)
+                .is_some_and(|arg| arg == "dashboard-shell")
+            {
+                eprint!("\x1b]777;projecthub;launcher-error\x07");
+            }
             // Downstream consumers can close a pipeline early (for example, head).
             if err
                 .downcast_ref::<io::Error>()

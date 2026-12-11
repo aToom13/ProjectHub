@@ -16,6 +16,8 @@ use rustix::process::{Pid, Signal, kill_process_group};
 use zeroize::Zeroizing;
 
 const MAX_PASTE: usize = 256 * 1024;
+// Conmon may block teardown when a raw guest stops reading a large input buffer.
+const MAX_RAW_PASTE: usize = 1024;
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Request {
@@ -29,10 +31,15 @@ pub(crate) enum Request {
 struct ShellCallbacks {
     request: Option<Request>,
     responses: Vec<u8>,
+    launch_failed: bool,
 }
 
 impl vt100::Callbacks for ShellCallbacks {
     fn unhandled_osc(&mut self, _: &mut vt100::Screen, params: &[&[u8]]) {
+        if matches!(params, [b"777", b"projecthub", b"launcher-error"]) {
+            self.launch_failed = true;
+            return;
+        }
         if self.request.is_some() {
             return;
         }
@@ -86,6 +93,7 @@ pub(crate) struct Session {
     parser: vt100::Parser<ShellCallbacks>,
     dirty: bool,
     input_notice: Option<&'static str>,
+    pending_input: Zeroizing<Vec<u8>>,
 }
 
 impl Session {
@@ -148,6 +156,7 @@ impl Session {
             ),
             dirty: true,
             input_notice: None,
+            pending_input: Zeroizing::default(),
         })
     }
 
@@ -169,6 +178,10 @@ impl Session {
             self.parser.callbacks_mut().request = None;
         }
         let status = self.child.try_wait().context("Read project shell status")?;
+        if status.is_none() && !self.pending_input.is_empty() {
+            let pending = std::mem::take(&mut self.pending_input);
+            self.send_input(pending).context("Write project terminal")?;
+        }
         let responses = std::mem::take(&mut self.parser.callbacks_mut().responses);
         if status.is_none()
             && !responses.is_empty()
@@ -185,6 +198,9 @@ impl Session {
     }
 
     pub(crate) fn launcher_error(&mut self) -> Option<String> {
+        if !self.parser.callbacks().launch_failed {
+            return None;
+        }
         let screen = self.parser.screen_mut();
         let current = screen.scrollback();
         let max = screen.scrollback_len();
@@ -272,13 +288,19 @@ impl Session {
 
     pub(crate) fn paste(&mut self, text: String) -> io::Result<()> {
         let text = Zeroizing::new(text);
+        let bracketed = self.parser.screen().bracketed_paste();
         if text.len() > MAX_PASTE {
             self.input_notice = Some("Paste exceeds 256 KiB");
             self.dirty = true;
             return Ok(());
         }
+        if !bracketed && text.len() > MAX_RAW_PASTE {
+            self.input_notice = Some("Large pastes require bracketed paste mode");
+            self.dirty = true;
+            return Ok(());
+        }
         let mut data = Zeroizing::new(Vec::with_capacity(text.len() + 12));
-        if self.parser.screen().bracketed_paste() {
+        if bracketed {
             data.extend_from_slice(b"\x1b[200~");
             data.extend(text.bytes().filter(|&byte| byte != 0x1b));
             data.extend_from_slice(b"\x1b[201~");
@@ -292,14 +314,26 @@ impl Session {
         if data.is_empty() {
             return Ok(());
         }
-        let message = match self.input.try_send(data) {
-            Ok(()) => None,
-            Err(TrySendError::Full(_)) => Some("Project terminal input is busy"),
-            Err(TrySendError::Disconnected(_)) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::BrokenPipe,
-                    "Project terminal closed",
-                ));
+        let message = if !self.pending_input.is_empty() {
+            if self.pending_input.len() + data.len() <= MAX_PASTE + 4096 {
+                self.pending_input.extend_from_slice(&data);
+                Some("Project terminal input is busy")
+            } else {
+                Some("Input queue is full")
+            }
+        } else {
+            match self.input.try_send(data) {
+                Ok(()) => None,
+                Err(TrySendError::Full(data)) => {
+                    self.pending_input = data;
+                    Some("Project terminal input is busy")
+                }
+                Err(TrySendError::Disconnected(_)) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "Project terminal closed",
+                    ));
+                }
             }
         };
         self.dirty |= self.input_notice != message;
