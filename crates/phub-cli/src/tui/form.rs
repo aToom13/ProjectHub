@@ -110,13 +110,13 @@ enum Row {
 }
 
 #[derive(Default)]
-struct Field {
-    value: String,
-    cursor: usize,
+pub(super) struct Field {
+    pub(super) value: String,
+    pub(super) cursor: usize,
 }
 
 impl Field {
-    fn insert(&mut self, text: &str) {
+    pub(super) fn insert(&mut self, text: &str) {
         let text: String = text.chars().filter(|c| !c.is_control()).collect();
         if self.value.len().saturating_add(text.len()) <= 4096 {
             self.value.insert_str(self.cursor, &text);
@@ -124,7 +124,7 @@ impl Field {
         }
     }
 
-    fn key(&mut self, key: KeyEvent) {
+    pub(super) fn key(&mut self, key: KeyEvent) {
         let before = self.value[..self.cursor]
             .char_indices()
             .next_back()

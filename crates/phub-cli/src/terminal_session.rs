@@ -88,8 +88,8 @@ impl vt100::Callbacks for ShellCallbacks {
     }
 }
 
-pub(crate) struct Session {
-    pub(crate) entry: ProjectEntry,
+pub(crate) struct Session<T = ProjectEntry> {
+    pub(crate) entry: T,
     master: Box<dyn MasterPty + Send>,
     child: Box<dyn Child + Send + Sync>,
     input: SyncSender<Zeroizing<Vec<u8>>>,
@@ -102,12 +102,27 @@ pub(crate) struct Session {
 
 impl Session {
     pub(crate) fn open(entry: ProjectEntry, size: (u16, u16)) -> Result<Self> {
+        let mut cmd = CommandBuilder::new(env::current_exe().context("Find phub executable")?);
+        cmd.args([DASHBOARD_SHELL, &entry.name, &entry.id]);
+        Self::spawn(entry, cmd, size)
+    }
+}
+
+impl Session<()> {
+    pub(crate) fn command(args: &[String], size: (u16, u16)) -> Result<Self> {
+        let mut cmd = CommandBuilder::new(env::current_exe().context("Find phub executable")?);
+        cmd.args(args);
+        cmd.cwd(env::current_dir().context("Read current directory")?);
+        Self::spawn((), cmd, size)
+    }
+}
+
+impl<T> Session<T> {
+    fn spawn(entry: T, mut cmd: CommandBuilder, size: (u16, u16)) -> Result<Self> {
         let (columns, rows) = shell_size(size);
         let pair = native_pty_system()
             .openpty(pty_size(columns, rows))
             .context("Open project terminal")?;
-        let mut cmd = CommandBuilder::new(env::current_exe().context("Find phub executable")?);
-        cmd.args([DASHBOARD_SHELL, &entry.name, &entry.id]);
         // The child speaks xterm controls. Indexed colors use the host terminal's palette.
         cmd.env("TERM", "xterm-256color");
         let mut writer = pair.master.take_writer().context("Open PTY input")?;
@@ -233,7 +248,7 @@ impl Session {
         Ok(())
     }
 
-    pub(crate) fn draw(&mut self, size: (u16, u16), force: bool) -> io::Result<()> {
+    pub(crate) fn draw(&mut self, size: (u16, u16), force: bool, footer: &str) -> io::Result<()> {
         if !self.dirty && !force {
             return Ok(());
         }
@@ -244,11 +259,12 @@ impl Session {
         // Render retained terminal cells and restore the guest cursor after drawing the status line.
         write!(out, "\x1b[0m\x1b[2J\x1b[H{}", screen.contents_formatted())?;
         if height > 1 {
-            let notice = match self.input_notice {
-                Some(message) => format!(" {message}  ·  F2 Projects"),
-                None => format!(" {}  ·  F2 Projects  ·  phub --help", self.entry.name),
-            };
-            let notice: String = notice.chars().take(usize::from(width)).collect();
+            let notice: String = self
+                .input_notice
+                .unwrap_or(footer)
+                .chars()
+                .take(usize::from(width))
+                .collect();
             write!(out, "\x1b[{height};1H\x1b[0;7m\x1b[2K{notice}\x1b[0m")?;
         }
         write!(out, "{}", screen.cursor_state_formatted())?;
@@ -378,7 +394,7 @@ impl Session {
     }
 }
 
-impl Drop for Session {
+impl<T> Drop for Session<T> {
     fn drop(&mut self) {
         if matches!(self.child.try_wait(), Ok(None)) {
             // Both the shell helper and its Podman client belong to this PTY process group.

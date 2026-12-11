@@ -298,9 +298,15 @@ impl<R: CommandRunner> Hub<R> {
         notify: impl Fn(&str),
     ) -> Result<(), CoreError> {
         if start {
-            let _lock = self.lock_project(entry)?;
-            self.ensure_started(entry, &self.load_config(entry)?, &mut self.host()?, notify)?;
+            self.start(entry, notify)?;
         }
+        Ok(())
+    }
+
+    /// Start a registered project and run its first-start setup, if pending.
+    pub fn start(&self, entry: &ProjectEntry, notify: impl Fn(&str)) -> Result<(), CoreError> {
+        let _lock = self.lock_project(entry)?;
+        self.ensure_started(entry, &self.load_config(entry)?, &mut self.host()?, notify)?;
         Ok(())
     }
 
@@ -414,6 +420,9 @@ impl<R: CommandRunner> Hub<R> {
         }
         if command[0].starts_with('-') {
             return Err(invalid("The command name cannot begin with '-'"));
+        }
+        if shell_tools {
+            notify(&format!("Opening project {}…", entry.name));
         }
         let mut host = self.host()?;
         let (id, shell, protected) = {
@@ -1009,6 +1018,9 @@ impl<R: CommandRunner> Hub<R> {
                 self.prepare_image(entry, config, &notify)?
             };
             self.prepare_service_images(config, seed.as_ref(), &notify)?;
+            if interactive {
+                notify("Creating project container");
+            }
             let (id, meta) = self.create_runtime(entry, config, host, build_hash, seed.as_ref())?;
             if seed.is_none()
                 && let Err(err) = self.cleanup_builds(entry, config)
@@ -1096,6 +1108,9 @@ impl<R: CommandRunner> Hub<R> {
     ) -> Result<(), CoreError> {
         let path = self.env_dir(entry).join("meta.json");
         if !running {
+            if interactive {
+                notify("Starting project environment");
+            }
             if meta.pod {
                 let pod = self
                     .pod_id(entry)?
@@ -1180,22 +1195,18 @@ impl<R: CommandRunner> Hub<R> {
             },
             if interactive { "interactive" } else { "batch" },
         ]));
-        let bootstrap_result = match policy {
-            Some(file) => self
-                .runner
-                .run_capture_with_file("podman", &bootstrap, &file)?,
-            None => self.capture(&bootstrap)?,
-        }
-        .checked("Bootstrap container user")?;
-        if !bootstrap_result.stdout.trim().is_empty() {
-            self.write_root_hash(entry, bootstrap_result.stdout.trim())?;
-        }
-        for message in bootstrap_result
-            .stderr
-            .lines()
-            .filter_map(|line| line.strip_prefix("phub: "))
-        {
-            notify(message);
+        let mut result =
+            self.runner
+                .run_capture_reporting("podman", &bootstrap, policy.as_ref(), &|line| {
+                    if let Some(message) = line.strip_prefix("phub: ") {
+                        notify(message);
+                    }
+                })?;
+        // Stdout may hold the root hash inherited from a snapshot.
+        let hash = std::mem::take(&mut result.stdout);
+        result.checked("Bootstrap container user")?;
+        if !hash.trim().is_empty() {
+            self.write_root_hash(entry, hash.trim())?;
         }
         self.record_applied_root_policy(entry)?;
         Ok(())

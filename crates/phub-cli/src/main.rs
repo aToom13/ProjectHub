@@ -1,6 +1,7 @@
 //! Command-line interface for ProjectHub.
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
+mod project_options;
 mod terminal_session;
 mod tui;
 
@@ -8,6 +9,7 @@ use std::{
     env,
     ffi::OsString,
     io::{self, IsTerminal, Write},
+    os::unix::process::ExitStatusExt,
     path::{Path, PathBuf},
     process::ExitCode,
 };
@@ -21,8 +23,12 @@ use projecthub_core::{
     ide::Editor,
     lifecycle::{Hub, ProjectSummary, RegisterOptions},
     probe::doctor,
+    provisioning::{Base, Package, Provisioning},
     runner::SystemRunner,
+    terminal::Emulator,
 };
+
+use project_options::{LocalOptions, ShellOptions, base_parser, package_parser, value_name};
 
 const DASHBOARD_SHELL: &str = "dashboard-shell";
 
@@ -50,6 +56,8 @@ enum Command {
         /// Register the project without starting its container
         #[arg(long)]
         no_start: bool,
+        #[command(flatten)]
+        settings: LocalOptions,
     },
     /// Register the current directory as a project
     Init {
@@ -61,10 +69,15 @@ enum Command {
         /// Start the container and run setup immediately
         #[arg(long)]
         start: bool,
+        /// Workspace directory (defaults to the current directory)
+        #[arg(long)]
+        path: Option<PathBuf>,
+        #[command(flatten)]
+        settings: LocalOptions,
     },
     /// Open an interactive shell
     #[command(visible_alias = "enter")]
-    Shell(TargetUser),
+    Shell(ShellOptions),
     /// Run a command and return its exit status
     #[command(
         after_help = "Use 'phub run -- COMMAND' in the current project or 'phub run NAME -- COMMAND' to select a project explicitly."
@@ -185,9 +198,24 @@ enum Command {
     Delete(Removal),
     /// List built-in and user project templates
     Templates,
+    /// List OS profiles and installable packages in the project catalog
+    Catalog {
+        /// Show packages compatible with this OS profile
+        #[arg(long, value_parser = base_parser())]
+        os: Option<Base>,
+    },
+    /// List local OCI images available for project creation
+    Images,
+    /// Read or update the project's terminal, shell and root password settings
+    Settings {
+        #[command(flatten)]
+        target: Target,
+        #[command(flatten)]
+        settings: LocalOptions,
+    },
     /// Check Podman, permissions, graphics and desktop connections
     Doctor,
-    /// Create, register, open, stop, clean or remove project environments
+    /// Manage projects in the interactive dashboard
     Tui {
         /// Open a project shell immediately in this terminal
         #[arg(long, hide = true)]
@@ -251,15 +279,6 @@ struct Target {
 }
 
 #[derive(Args)]
-struct TargetUser {
-    #[command(flatten)]
-    target: Target,
-    /// Run as container root
-    #[arg(long)]
-    root: bool,
-}
-
-#[derive(Args)]
 struct Removal {
     #[command(flatten)]
     target: Target,
@@ -276,14 +295,27 @@ struct Source {
     /// OCI image reference
     #[arg(long)]
     image: Option<String>,
+    /// OS profile from phub catalog
+    #[arg(long, conflicts_with = "template", value_parser = base_parser())]
+    os: Option<Base>,
+    /// Install a catalog package on first startup (repeatable)
+    #[arg(long = "package", value_parser = package_parser())]
+    packages: Vec<Package>,
 }
 
 impl Source {
-    fn options(&self, start: bool) -> RegisterOptions<'_> {
+    fn options(&self) -> RegisterOptions<'_> {
         RegisterOptions {
             template: self.template.as_deref(),
             image: self.image.as_deref(),
-            start,
+            start: false,
+        }
+    }
+
+    fn provisioning(&self) -> Provisioning<'_> {
+        Provisioning {
+            base: self.os,
+            packages: &self.packages,
         }
     }
 }
@@ -385,9 +417,21 @@ fn run() -> Result<i32> {
             path,
             source,
             no_start,
+            settings,
         } => {
             let path = path.as_deref().unwrap_or_else(|| Path::new(&name));
-            let entry = hub.create(&name, path, &source.options(!no_start), output)?;
+            let password = settings.password()?;
+            let entry = hub.create_provisioned(
+                &name,
+                path,
+                &source.options(),
+                &source.provisioning(),
+                output,
+            )?;
+            settings.save(&hub, &entry, password.as_ref().map(|p| p.as_str()))?;
+            if !no_start {
+                hub.start(&entry, output)?;
+            }
             writeln!(
                 out,
                 "Created {} at {}",
@@ -399,8 +443,22 @@ fn run() -> Result<i32> {
             name,
             source,
             start,
+            path,
+            settings,
         } => {
-            let entry = hub.init(&cwd()?, name.as_deref(), &source.options(start), output)?;
+            let path = path.map_or_else(cwd, Ok)?;
+            let password = settings.password()?;
+            let entry = hub.init_provisioned(
+                &path,
+                name.as_deref(),
+                &source.options(),
+                &source.provisioning(),
+                output,
+            )?;
+            settings.save(&hub, &entry, password.as_ref().map(|p| p.as_str()))?;
+            if start {
+                hub.start(&entry, output)?;
+            }
             writeln!(
                 out,
                 "Registered {} at {}",
@@ -409,10 +467,33 @@ fn run() -> Result<i32> {
             )?;
         }
         Command::Shell(args) => {
+            let entry = resolve(args.target.name.as_deref())?;
+            let emulator = match args.terminal {
+                Some(emulator) => emulator,
+                None if args.workspace => hub.terminal_preferences(&entry)?.emulator,
+                None => Emulator::Integrated,
+            };
+            drop(out);
+            if emulator != Emulator::Integrated {
+                let mut command = vec!["shell", &entry.name, "--terminal", "integrated"];
+                if args.workspace {
+                    command.push("--workspace");
+                }
+                if args.root {
+                    command.push("--root");
+                }
+                let (mut child, _) = tui::spawn_terminal(&entry, emulator, &command)?;
+                let status = child.wait()?;
+                return Ok(status
+                    .code()
+                    .unwrap_or_else(|| 128 + status.signal().unwrap_or(1)));
+            }
+            if args.workspace {
+                return tui::run(&hub, Some(&entry.name));
+            }
             if !io::stdin().is_terminal() || !stdout.is_terminal() {
                 bail!("phub shell needs a terminal; use phub run for pipelines");
             }
-            let entry = resolve(args.target.name.as_deref())?;
             return Ok(hub.shell(&entry, args.root, output)?);
         }
         Command::DashboardShell { name, id } => {
@@ -657,6 +738,42 @@ fn run() -> Result<i32> {
                     eprintln!("{}: {error}", template.name);
                 }
             }
+        }
+        Command::Catalog { os: Some(base) } => {
+            writeln!(out, "{}", base.label())?;
+            if let Some(reason) = base.unavailable_reason() {
+                writeln!(out, "{reason}")?;
+            }
+            for &package in Package::ALL {
+                if package.unavailable_reason(Some(base), &[]).is_none() {
+                    writeln!(out, "{}  {}", value_name(package)?, package.description())?;
+                }
+            }
+        }
+        Command::Catalog { os: None } => {
+            for &base in Base::ALL {
+                writeln!(out, "{}  {}", value_name(base)?, base.description())?;
+            }
+            writeln!(out, "Use phub catalog --os PROFILE to list its packages.")?;
+        }
+        Command::Images => {
+            for image in hub.local_images()? {
+                writeln!(out, "{image}")?;
+            }
+        }
+        Command::Settings { target, settings } => {
+            let entry = resolve(target.name.as_deref())?;
+            let password = settings.password()?;
+            settings.save(&hub, &entry, password.as_ref().map(|p| p.as_str()))?;
+            let preferences = hub.terminal_preferences(&entry)?;
+            let protected = hub.has_root_password(&entry)?;
+            writeln!(out, "Terminal       {}", value_name(preferences.emulator)?)?;
+            writeln!(out, "Shell          {}", value_name(preferences.shell)?)?;
+            writeln!(
+                out,
+                "Root password  {}",
+                if protected { "Enabled" } else { "Disabled" }
+            )?;
         }
         Command::Doctor | Command::Tui { .. } => {}
     }

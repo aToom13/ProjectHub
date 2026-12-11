@@ -3,8 +3,10 @@
 use std::{
     ffi::{OsStr, OsString},
     fs::File,
+    io::{self, BufRead, BufReader},
     os::unix::process::ExitStatusExt,
     process::{Command, ExitStatus, Stdio},
+    thread,
 };
 
 use crate::error::CoreError;
@@ -66,6 +68,22 @@ pub trait CommandRunner: Send + Sync {
         )))
     }
 
+    /// Capture stdout and stderr, reporting stderr lines as they arrive.
+    fn run_capture_reporting(
+        &self,
+        program: &str,
+        args: &[String],
+        input: Option<&File>,
+        report: &dyn Fn(&str),
+    ) -> Result<CommandOutput, CoreError> {
+        let output = match input {
+            Some(input) => self.run_capture_with_file(program, args, input),
+            None => self.run_capture(program, args),
+        }?;
+        output.stderr.lines().for_each(report);
+        Ok(output)
+    }
+
     /// Run with the caller's stdin, stdout and stderr.
     fn run_streaming(&self, program: &str, args: &[String]) -> Result<i32, CoreError>;
 
@@ -101,6 +119,49 @@ impl CommandRunner for SystemRunner {
         capture(program, args, Stdio::from(stdin))
     }
 
+    fn run_capture_reporting(
+        &self,
+        program: &str,
+        args: &[String],
+        input: Option<&File>,
+        report: &dyn Fn(&str),
+    ) -> Result<CommandOutput, CoreError> {
+        let execute = |source| CoreError::Execute {
+            program: program.into(),
+            source,
+        };
+        let stdin = match input {
+            Some(input) => Stdio::from(input.try_clone().map_err(execute)?),
+            None => Stdio::null(),
+        };
+        let mut child = host_command(program, args)
+            .args(args)
+            .stdin(stdin)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(execute)?;
+        let stderr = child
+            .stderr
+            .take()
+            .ok_or_else(|| execute(io::Error::other("Missing command stderr pipe")))?;
+        let (output, stderr) = thread::scope(|scope| {
+            let wait = scope.spawn(move || child.wait_with_output());
+            let received = collect_progress(BufReader::new(stderr), report);
+            let output = wait
+                .join()
+                .map_err(|_| io::Error::other("Wait for command panicked"))
+                .and_then(|output| output);
+            (output, received)
+        });
+        let output = output.map_err(execute)?;
+        Ok(CommandOutput {
+            exit_code: exit_code(output.status),
+            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&stderr.map_err(execute)?).into_owned(),
+        })
+    }
+
     fn run_streaming(&self, program: &str, args: &[String]) -> Result<i32, CoreError> {
         host_command(program, args)
             .args(args)
@@ -131,6 +192,17 @@ impl CommandRunner for SystemRunner {
             stdout: String::new(),
             stderr: String::new(),
         })
+    }
+}
+
+fn collect_progress(mut reader: impl BufRead, report: &dyn Fn(&str)) -> io::Result<Vec<u8>> {
+    let mut stderr = Vec::new();
+    loop {
+        let start = stderr.len();
+        if reader.read_until(b'\n', &mut stderr)? == 0 {
+            return Ok(stderr);
+        }
+        report(String::from_utf8_lossy(&stderr[start..]).trim_end_matches(['\r', '\n']));
     }
 }
 
@@ -212,5 +284,37 @@ mod tests {
         assert_eq!(output.exit_code, 0);
         assert_eq!(output.stdout, "fixture payload\n");
         assert!(output.stderr.is_empty());
+    }
+
+    #[test]
+    fn reports_stderr_before_exit_and_keeps_stdout_private() {
+        let dir = tempfile::tempdir().unwrap();
+        let gate = dir.path().join("continue");
+        let mut input = tempfile::tempfile().unwrap();
+        input.write_all(b"fixture payload\n").unwrap();
+        input.rewind().unwrap();
+        let output = SystemRunner
+            .run_capture_reporting(
+                "sh",
+                &[
+                    "-c".into(),
+                    "cat; printf 'Preparing\n' >&2; for n in 1 2 3 4 5; do
+                         test ! -f \"$1\" || exit 0
+                         sleep 1
+                     done; exit 1"
+                        .into(),
+                    "sh".into(),
+                    gate.to_str().unwrap().into(),
+                ],
+                Some(&input),
+                &|line| {
+                    assert_eq!(line, "Preparing");
+                    File::create(&gate).unwrap();
+                },
+            )
+            .unwrap();
+        assert_eq!(output.exit_code, 0);
+        assert_eq!(output.stdout, "fixture payload\n");
+        assert_eq!(output.stderr, "Preparing\n");
     }
 }

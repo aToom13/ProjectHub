@@ -29,14 +29,35 @@ write_shell_file /usr/local/lib/projecthub/phub 0755 "$5"
 write_shell_file /usr/local/lib/projecthub/project-shell 0644 "$6"
 write_shell_file /etc/projecthub.fish 0644 "$7"
 
+# Podman may omit the guest hostname from /etc/hosts with host networking.
+# Repair it here so existing containers also resolve their name after reopening.
+hostname=$(uname -n 2>/dev/null) || hostname=
+case "$hostname" in
+    *[!a-z0-9_-]*|phub-) ;;
+    phub-*)
+        if [ -f /etc/hosts ] && [ ! -L /etc/hosts ] && [ -w /etc/hosts ] &&
+            awk -v name="$hostname" '
+                { sub(/#.*/, ""); for (i = 2; i <= NF; i++) if ($i == name) found = 1 }
+                END { exit found ? 1 : 0 }
+            ' /etc/hosts; then
+            printf '\n127.0.1.1\t%s\n' "$hostname" >> /etc/hosts ||
+                echo 'phub: Could not add the project hostname to /etc/hosts.' >&2
+        fi
+        ;;
+esac
+
 install_sudo() {
     if command -v apt-get >/dev/null 2>&1; then
         export DEBIAN_FRONTEND=noninteractive
-        apt-get -o APT::Update::Error-Mode=any -o Acquire::Retries=0 -o Acquire::http::Timeout=10 update >&2 &&
-            apt-get -o Acquire::Retries=0 -o Acquire::http::Timeout=10 install -y --no-install-recommends sudo >&2
+        echo 'phub: Downloading APT package indexes for sudo' >&2
+        apt-get -o APT::Update::Error-Mode=any -o Acquire::Retries=0 -o Acquire::http::Timeout=10 update >&2 || return 1
+        echo 'phub: Installing sudo' >&2
+        apt-get -o Acquire::Retries=0 -o Acquire::http::Timeout=10 install -y --no-install-recommends sudo >&2
     elif command -v apk >/dev/null 2>&1; then
+        echo 'phub: Installing sudo' >&2
         apk add --no-cache --timeout 10 sudo >&2
     elif [ -f /etc/arch-release ] && command -v pacman >/dev/null 2>&1; then
+        echo 'phub: Installing sudo' >&2
         pacman -Syu --needed --noconfirm sudo >&2
     else
         return 1
@@ -80,7 +101,8 @@ configure_root() {
     if [ "${9:-batch}" = interactive ] && command -v apt-get >/dev/null 2>&1 &&
         [ ! -f /etc/.projecthub-apt-ready ]; then
         if apt-cache show git >/dev/null 2>&1 ||
-            { apt-get -o APT::Update::Error-Mode=any -o Acquire::Retries=0 -o Acquire::http::Timeout=10 update >&2 &&
+            { echo 'phub: Downloading APT package indexes' >&2 &&
+              apt-get -o APT::Update::Error-Mode=any -o Acquire::Retries=0 -o Acquire::http::Timeout=10 update >&2 &&
               apt-cache show git >/dev/null 2>&1; }; then
             touch /etc/.projecthub-apt-ready
         else

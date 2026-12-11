@@ -1,5 +1,6 @@
 //! Project dashboard and isolated shell workspace.
 
+mod commands;
 mod form;
 mod jobs;
 mod terminal_form;
@@ -46,6 +47,7 @@ const SECONDARY: Color = Color::Rgb(169, 190, 213);
 const SELECTION: Color = Color::Rgb(144, 233, 219);
 const WARNING: Color = Color::Rgb(255, 178, 165);
 
+use commands::Palette;
 use form::Form;
 use jobs::{Finished, Job, Jobs};
 
@@ -64,6 +66,7 @@ pub(crate) fn run(hub: &Hub, project: Option<&str>) -> Result<i32> {
     overview.request();
     let mut jobs = Jobs::start()?;
     let mut sessions = Vec::<Session>::new();
+    let mut command = None::<(Session<()>, Option<String>)>;
     let mut size = terminal::size()?;
     let mut active = if let Some(name) = project {
         state.pending_selection = Some(SelectionRequest::Focus(name.to_owned()));
@@ -215,8 +218,29 @@ pub(crate) fn run(hub: &Hub, project: Option<&str>) -> Result<i32> {
             redraw = true;
         }
 
-        if let Some(index) = active {
-            sessions[index].draw(size, redraw)?;
+        if let Some((session, finished)) = &mut command {
+            if finished.is_none()
+                && let Some(status) = session.update(false)?
+            {
+                *finished = Some(format!(" Exit {}  ·  Enter / F2 Back", status.exit_code()));
+                overview.request();
+                redraw = true;
+            }
+            session.draw(
+                size,
+                redraw,
+                finished
+                    .as_deref()
+                    .unwrap_or(" Running phub  ·  Ctrl+C Interrupt"),
+            )?;
+            displayed_shell = true;
+            redraw = false;
+        } else if let Some(index) = active {
+            let footer = format!(
+                " {}  ·  F2 Projects  ·  phub --help",
+                sessions[index].entry.name
+            );
+            sessions[index].draw(size, redraw, &footer)?;
             displayed_shell = true;
             redraw = false;
         } else if redraw {
@@ -240,7 +264,39 @@ pub(crate) fn run(hub: &Hub, project: Option<&str>) -> Result<i32> {
             for session in &mut sessions {
                 session.resize(size)?;
             }
+            if let Some((session, _)) = &mut command {
+                session.resize(size)?;
+            }
             redraw = true;
+            continue;
+        }
+        if let Some((session, finished)) = &mut command {
+            match event {
+                Event::Key(key) if key.kind != KeyEventKind::Release => {
+                    if finished.is_some() {
+                        if matches!(key.code, KeyCode::Enter | KeyCode::Esc | KeyCode::F(2)) {
+                            command = None;
+                            redraw = true;
+                        } else if key.modifiers == KeyModifiers::SHIFT
+                            && matches!(key.code, KeyCode::PageUp | KeyCode::PageDown)
+                        {
+                            session.key(key)?;
+                        }
+                    } else if let Err(err) = session.key(key)
+                        && err.kind() != io::ErrorKind::BrokenPipe
+                    {
+                        return Err(err.into());
+                    }
+                }
+                Event::Paste(text) if finished.is_none() => {
+                    if let Err(err) = session.paste(text)
+                        && err.kind() != io::ErrorKind::BrokenPipe
+                    {
+                        return Err(err.into());
+                    }
+                }
+                _ => {}
+            }
             continue;
         }
         if let Some(index) = active {
@@ -285,7 +341,10 @@ pub(crate) fn run(hub: &Hub, project: Option<&str>) -> Result<i32> {
             continue;
         }
         if let Event::Paste(text) = event {
-            if let Some(form) = &mut state.form {
+            if let Some(palette) = &mut state.palette {
+                palette.paste(&text);
+                redraw = true;
+            } else if let Some(form) = &mut state.form {
                 form.paste(text);
                 redraw = true;
             }
@@ -299,6 +358,24 @@ pub(crate) fn run(hub: &Hub, project: Option<&str>) -> Result<i32> {
             return Ok(0);
         }
         redraw = true;
+        if state.palette.is_some() {
+            if key.code == KeyCode::Esc {
+                state.palette = None;
+            } else if size.0 >= 24 && size.1 >= 8 {
+                let project = state.selected().map(|project| project.name.clone());
+                if let Some(palette) = &mut state.palette {
+                    match palette.key(key, project.as_deref()) {
+                        Ok(Some(args)) => match Session::command(&args, size) {
+                            Ok(session) => command = Some((session, None)),
+                            Err(err) => palette.error = Some(format!("{err:#}")),
+                        },
+                        Ok(None) => {}
+                        Err(err) => palette.error = Some(format!("{err:#}")),
+                    }
+                }
+            }
+            continue;
+        }
         if let Some(form) = &mut state.form {
             if key.code == KeyCode::Esc && form.back() {
                 state.form = None;
@@ -343,6 +420,7 @@ pub(crate) fn run(hub: &Hub, project: Option<&str>) -> Result<i32> {
             continue;
         }
         match key.code {
+            KeyCode::Char(':') => state.palette = Some(Palette::new()),
             KeyCode::Down | KeyCode::Char('j') => {
                 state.cancel_selection_request();
                 state.selection.select_next();
@@ -464,30 +542,38 @@ struct Window {
 
 impl Window {
     fn open(entry: &ProjectEntry, emulator: Emulator) -> Result<Self> {
-        let program = match emulator {
-            Emulator::Integrated => bail!("Select a terminal window to launch"),
-            Emulator::Foot => "foot",
-            Emulator::Kitty => "kitty",
-        };
-        let mut command = Command::new(program);
-        let exe = env::current_exe().context("Find phub executable")?;
-        command
-            .args(["--title", &entry.name])
-            .arg(exe)
-            .args(["tui", "--project", &entry.name])
-            .current_dir(&entry.workspace_path)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        let child = command.spawn().with_context(|| {
-            format!("Open {program}; check that it is installed and available in PATH")
-        })?;
+        let (child, program) = spawn_terminal(entry, emulator, &["tui", "--project", &entry.name])?;
         Ok(Self {
             id: entry.id.clone(),
             program,
             child,
         })
     }
+}
+
+pub(crate) fn spawn_terminal(
+    entry: &ProjectEntry,
+    emulator: Emulator,
+    args: &[&str],
+) -> Result<(Child, &'static str)> {
+    let program = match emulator {
+        Emulator::Integrated => bail!("Select a terminal window to launch"),
+        Emulator::Foot => "foot",
+        Emulator::Kitty => "kitty",
+    };
+    let child = Command::new(program)
+        .args(["--title", &entry.name])
+        .arg(env::current_exe().context("Find phub executable")?)
+        .args(args)
+        .current_dir(&entry.workspace_path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .with_context(|| {
+            format!("Open {program}; check that it is installed and available in PATH")
+        })?;
+    Ok((child, program))
 }
 
 struct Overview {
@@ -672,6 +758,7 @@ impl Confirmation {
 
 #[derive(Default)]
 struct Dashboard {
+    palette: Option<Palette>,
     projects: Vec<ProjectSummary>,
     selection: ListState,
     confirm: Option<Confirmation>,
@@ -884,6 +971,10 @@ fn render(frame: &mut Frame<'_>, state: &mut Dashboard, sessions: &[Session]) {
         form.render(frame, area);
         return;
     }
+    if let Some(palette) = &mut state.palette {
+        palette.render(frame, area);
+        return;
+    }
     let wide = area.width >= 76;
     let mut bottom = action_rows(area, state.selected().is_some());
     let action_rows = u16::try_from(bottom.len()).unwrap_or(u16::MAX);
@@ -1043,6 +1134,7 @@ fn action_rows(area: Rect, has_project: bool) -> Vec<Line<'static>> {
         ("c", "Clean", true),
         ("d", "Remove", true),
         ("r", "Refresh", false),
+        (":", "Commands", false),
         ("Esc", "Quit", false),
     ];
     for (shortcut, name, needs_project) in actions {

@@ -13,12 +13,14 @@ workspace = true
 
 [dependencies]
 anyhow.workspace = true
-clap.workspace = true
+clap = { workspace = true, features = ["string"] }
 crossterm.workspace = true
 portable-pty.workspace = true
 projecthub-core.workspace = true
 ratatui.workspace = true
 rustix.workspace = true
+serde.workspace = true
 serde_json.workspace = true
+shell-words = "1.1"
 vt100.workspace = true
 zeroize.workspace = true
