@@ -8,20 +8,22 @@ ProjectHub supports local OCI images, Containerfile builds, application provisio
 
 - Linux and a regular user account with working rootless Podman.
 - The `crun` OCI runtime for supplementary host group access.
-- Rust 1.100 or later to build from source.
+- Bash and curl for the installer. Rust 1.100 or later for source builds.
+- tmux for persistent dashboard tabs and background application launches.
 - Foot or Kitty for their respective terminal options. The integrated terminal uses the current terminal.
 - `curl` and `tar` on the host for automatic Fastfetch installation on supported glibc images.
 
 ## Install and start
 
+On Arch Linux or CachyOS x86-64, open the interactive setup menu:
+
 ```sh
-git clone https://github.com/aToom13/ProjectHub.git
-cd ProjectHub
-cargo install --locked --path crates/phub-cli
-phub doctor
+curl -fsSL https://raw.githubusercontent.com/aToom13/ProjectHub/v0.2.0/setup.sh | bash
 ```
 
-Ensure Cargo's binary directory is on your `PATH`, typically `~/.cargo/bin`.
+Run setup as your regular user. It downloads the latest GitHub release, checks download integrity against the release SHA-256 checksum, and installs a stable `~/.local/bin/phub` command. It uses `sudo pacman` only when system packages are missing. If pacman reports outdated package lists or failed mirror downloads, complete your usual system upgrade before retrying setup. For unattended setup, pass `bash -s -- --install --yes` on the right of the pipe.
+
+Open a terminal and run `phub` for the dashboard or `phub doctor` to inspect the host. Use `phub --update` to update a setup-managed installation and `phub --remove` to uninstall it. Removal keeps registered projects, isolated homes, Podman objects, and system packages. On Fish, setup adds the command to new sessions when the user bin directory is missing from PATH. Setup prints the binary location and PATH guidance for other shells.
 
 ```sh
 phub catalog --os ubuntu-24.04
@@ -29,9 +31,9 @@ phub create demo --os ubuntu-24.04 --package python-3.12 --package git --no-star
 phub shell demo
 ```
 
-The first shell starts the container and installs the selected software. It reports progress while preparing the image, account, and tools. Run `exit` to close the shell. Use `phub stop demo` to stop the container.
+The first shell prepares the selected software and starts the container. New projects with the same stock catalog image and package recipe can reuse the prepared image. It reports progress while preparing the image, account, and tools. Run `exit` to close the shell. Use `phub stop demo` to stop the container.
 
-You can also register an existing directory with `phub init --path ./my-project` or open the dashboard with `phub tui`. In the dashboard, press `n` to create a project, `Enter` to open its shell, or `:` to open the command menu.
+You can also register an existing directory with `phub init --path ./my-project` or open the dashboard with `phub tui`. In the dashboard, press `n` to create a project, `Enter` to open its shell, or `a` to manage exported applications. With tmux, use `q` to detach and reopen the dashboard to resume live shells.
 
 ## Common workflows
 
@@ -42,6 +44,7 @@ You can also register an existing directory with `phub init --path ./my-project`
 | Run a project command | `phub run demo -- python3 --version` |
 | Choose a shell and terminal | `phub settings demo --shell fish --terminal foot` |
 | Open managed sessions from the CLI | `phub shell demo --workspace` |
+| Attach VS Code Dev Containers | `phub code demo --attach-podman` |
 | Apply changes to the project configuration | `phub apply demo` |
 | Save an installed environment | `phub snapshot demo --tag baseline` |
 | Create a portable archive | `phub export demo --snapshot baseline --output demo.phub.tar.zst` |
@@ -60,6 +63,8 @@ You can also register an existing directory with `phub init --path ./my-project`
 | [Development and testing](docs/development.md) | Build checks, smoke tests, and module ownership |
 
 ## Build from the working tree
+
+On other Linux distributions, install the host requirements, run `cargo install --locked --path crates/phub-cli`, and add `~/.cargo/bin` to PATH.
 
 ```sh
 cargo run --locked -p phub-cli -- tui

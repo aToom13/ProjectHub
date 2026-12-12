@@ -7,6 +7,7 @@ use std::{
 };
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use sha2::{Digest, Sha256};
 
 use crate::{
     build::{Recipe, image_for, image_tag},
@@ -56,6 +57,12 @@ struct Meta {
     pod: bool,
 }
 
+#[derive(Default)]
+struct PreparedImage {
+    build_hash: Option<String>,
+    catalog_image: Option<String>,
+}
+
 /// Summary of one project for CLI tables and JSON.
 #[derive(Debug, Serialize, PartialEq, Eq)]
 pub struct ProjectSummary {
@@ -73,12 +80,15 @@ pub struct ProjectSummary {
     pub config_error: Option<String>,
     /// Podman state or `not-created`.
     pub state: String,
+    /// Configured sidecars and their current Podman states.
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub services: std::collections::BTreeMap<String, String>,
     /// Allocated space for the isolated home if readable.
     pub home_bytes: Option<u64>,
 }
 
 /// Detailed status for one project.
-#[derive(Debug)]
+#[derive(Debug, Serialize)]
 pub struct ProjectStatus {
     /// Podman state or `not-created`.
     pub state: String,
@@ -146,6 +156,11 @@ impl<R: CommandRunner> Hub<R> {
         let data = canonical(data)?;
         mount_path(&data)?;
         Ok(Self { runner, home, data })
+    }
+
+    /// Canonical location of this registry's local state.
+    pub fn data_path(&self) -> &Path {
+        &self.data
     }
 
     /// Create a fresh workspace and register it, optionally starting it.
@@ -471,6 +486,9 @@ impl<R: CommandRunner> Hub<R> {
                 args.extend(strings(["HOME=/root", "USER=root", "LOGNAME=root"]));
             }
             if shell_tools {
+                if env::var_os("PROJECTHUB_TMUX").as_deref() == Some(std::ffi::OsStr::new("1")) {
+                    args.push("PHUB_TMUX=1".into());
+                }
                 args.extend([
                     format!("PHUB_PROJECT={}", entry.name),
                     format!("PHUB_PROJECTS={projects}"),
@@ -515,10 +533,35 @@ impl<R: CommandRunner> Hub<R> {
             .projects
             .into_iter()
             .map(|entry| {
-                let (image, config_error) = match self.load_config(&entry) {
-                    Ok(config) => (Some(image_for(&config, &entry)), None),
-                    Err(err) => (None, Some(err.to_string())),
+                let (image, config_error, mut services) = match self.load_config(&entry) {
+                    Ok(config) => (
+                        Some(image_for(&config, &entry)),
+                        None,
+                        config
+                            .services
+                            .into_keys()
+                            .map(|name| (name, "not-created".into()))
+                            .collect(),
+                    ),
+                    Err(err) => (
+                        None,
+                        Some(err.to_string()),
+                        std::collections::BTreeMap::new(),
+                    ),
                 };
+                let prefix = format!("phub-svc-{}-", entry.id);
+                for container in &containers {
+                    if container.labels.get("projecthub.id") != Some(&entry.id) {
+                        continue;
+                    }
+                    for name in container
+                        .names
+                        .iter()
+                        .filter_map(|name| name.strip_prefix(&prefix))
+                    {
+                        services.insert(name.to_owned(), container.state.clone());
+                    }
+                }
                 let state = containers
                     .iter()
                     .find(|container| {
@@ -537,6 +580,7 @@ impl<R: CommandRunner> Hub<R> {
                     image,
                     config_error,
                     state,
+                    services,
                     home_bytes,
                 })
             })
@@ -560,7 +604,8 @@ impl<R: CommandRunner> Hub<R> {
             drift: false,
         };
         if let Some(container) = container {
-            status.drift = is_drifted(meta.as_ref(), &config, entry)?;
+            let resuming_setup = meta.as_ref().is_some_and(|meta| !meta.setup_completed);
+            status.drift = is_drifted(meta.as_ref(), &config, entry, resuming_setup)?;
             status.state = container.state.status;
             status.container_id = Some(container.id);
             for mount in container.mounts {
@@ -587,7 +632,9 @@ impl<R: CommandRunner> Hub<R> {
                     if matches!(device.as_str(), "/dev/dri" | "nvidia.com/gpu=all") {
                         status.gpu.push(device.clone());
                     } else {
-                        status.devices.push(device.clone());
+                        status
+                            .devices
+                            .push(device.split(':').next().unwrap_or(device).to_owned());
                     }
                 }
             }
@@ -655,10 +702,10 @@ impl<R: CommandRunner> Hub<R> {
         config.validate_runtime_architecture()?;
         let mut host = self.host()?;
         check_devices(&config)?;
-        let build_hash = self.prepare_image(entry, &config, &notify)?;
+        let prepared = self.prepare_image(entry, &config, &notify)?;
         self.prepare_service_images(&config, None, &notify)?;
         self.remove_runtime(entry)?;
-        let runtime = self.create_runtime(entry, &config, &mut host, build_hash, None);
+        let runtime = self.create_runtime(entry, &config, &mut host, prepared, None);
         if let Err(err) = runtime.and_then(|(id, meta)| {
             self.start_runtime(entry, &config, &host, (&id, false, false), meta, &notify)
         }) {
@@ -890,14 +937,17 @@ impl<R: CommandRunner> Hub<R> {
         entry: &ProjectEntry,
         config: &ProjectConfig,
         notify: &impl Fn(&str),
-    ) -> Result<Option<String>, CoreError> {
+    ) -> Result<PreparedImage, CoreError> {
         let Some(build) = &config.build else {
             let image = config
                 .image
                 .as_deref()
                 .ok_or_else(|| invalid("Project has no image or build recipe"))?;
             self.ensure_image(image, notify)?;
-            return Ok(None);
+            return Ok(PreparedImage {
+                catalog_image: self.prepare_catalog_image(config, image, notify)?,
+                ..PreparedImage::default()
+            });
         };
         let recipe = Recipe::read(&entry.workspace_path, build)?;
         let ignore = recipe.ignore_file(&self.data)?;
@@ -910,7 +960,100 @@ impl<R: CommandRunner> Hub<R> {
         self.runner
             .run_progress("podman", &recipe.args(entry, build, ignore.path())?)?
             .checked("Build project image")?;
-        Ok(Some(recipe.hash))
+        Ok(PreparedImage {
+            build_hash: Some(recipe.hash),
+            ..PreparedImage::default()
+        })
+    }
+
+    fn prepare_catalog_image(
+        &self,
+        config: &ProjectConfig,
+        base: &str,
+        notify: &impl Fn(&str),
+    ) -> Result<Option<String>, CoreError> {
+        let Some(provision) = config
+            .provision
+            .as_ref()
+            .filter(|p| p.base.image().is_some())
+        else {
+            return Ok(None);
+        };
+        let Some(command) = provision.image_command() else {
+            return Ok(None);
+        };
+        let base_id = self
+            .capture(&strings([
+                "image", "inspect", "--format", "{{.Id}}", "--", base,
+            ]))?
+            .checked("Inspect catalog base image")?;
+        let base_id = base_id.stdout.trim();
+        let digest = base_id.strip_prefix("sha256:").unwrap_or(base_id);
+        if digest.len() != 64 || !digest.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Err(invalid("Podman returned an invalid catalog base image ID"));
+        }
+        let run = serde_json::json!(["/bin/sh", "-c", command]);
+        let containerfile = format!("FROM containers-storage:{base_id}\nUSER root\nRUN {run}\n");
+        let key = format!("{:x}", Sha256::digest(&containerfile));
+        let tag = format!("localhost/phub-catalog:{key}");
+        let find = || self.capture(&strings(["image", "exists", "--", &tag]));
+        // Use the application-wide lock directory so unrelated projects share one build.
+        let locks = self.data.join("catalog-locks");
+        private_dir(&locks)?;
+        let lock_path = locks.join(&key);
+        let lock = open_lock(&lock_path)?;
+        lock.lock()
+            .map_err(|err| io_error("Lock catalog image", &lock_path, err))?;
+        let exists = find()?;
+        if exists.exit_code == 1 {
+            notify("Preparing reusable catalog image (downloading selected packages)");
+            let stage = tempfile::tempdir_in(&self.data)
+                .map_err(|err| io_error("Stage catalog build", &self.data, err))?;
+            let recipe = stage.path().join("Containerfile");
+            fs::write(&recipe, containerfile)
+                .map_err(|err| io_error("Write catalog Containerfile", &recipe, err))?;
+            let start = std::time::Instant::now();
+            self.runner
+                .run_progress(
+                    "podman",
+                    &strings([
+                        "build",
+                        "--pull=never",
+                        "--tag",
+                        &tag,
+                        "--label",
+                        &format!("projecthub.catalog.key={key}"),
+                        "--file",
+                        mount_path(&recipe)?,
+                        "--",
+                        mount_path(stage.path())?,
+                    ]),
+                )?
+                .checked("Build catalog image")?;
+            notify(&format!(
+                "Catalog image prepared in {:.1}s",
+                start.elapsed().as_secs_f64()
+            ));
+        } else {
+            exists.checked("Check catalog image cache")?;
+            notify("Using cached catalog image");
+        }
+        let label = self
+            .capture(&strings([
+                "image",
+                "inspect",
+                "--format",
+                "{{index .Labels \"projecthub.catalog.key\"}}",
+                "--",
+                &tag,
+            ]))?
+            .checked("Inspect catalog image cache")?;
+        if label.stdout.trim() != key {
+            return Err(invalid(format!(
+                "Catalog cache tag {tag} is occupied by a different image"
+            )));
+        }
+        Ok(Some(tag))
     }
 
     fn owned_build_exists(&self, entry: &ProjectEntry, tag: &str) -> Result<bool, CoreError> {
@@ -1002,8 +1145,8 @@ impl<R: CommandRunner> Hub<R> {
             let meta = self
                 .meta(entry)?
                 .ok_or_else(|| invalid("Missing container state; run phub apply to recreate it"))?;
-            if is_drifted(Some(&meta), config, entry)? {
-                const DRIFT: &str = "Project configuration changed. Run phub apply to recreate the container and keep the isolated HOME.";
+            if is_drifted(Some(&meta), config, entry, !meta.setup_completed)? {
+                const DRIFT: &str = "Project configuration or build context changed. Run phub apply to recreate the container and keep the isolated HOME.";
                 if !meta.setup_completed {
                     return Err(invalid(format!("Setup is incomplete. {DRIFT}")));
                 }
@@ -1012,8 +1155,11 @@ impl<R: CommandRunner> Hub<R> {
             (container.id, container.state.status == "running", meta)
         } else {
             let seed = self.seed(entry, config)?;
-            let build_hash = if let Some(seed) = &seed {
-                seed.build_hash.clone()
+            let prepared = if let Some(seed) = &seed {
+                PreparedImage {
+                    build_hash: seed.build_hash.clone(),
+                    ..PreparedImage::default()
+                }
             } else {
                 self.prepare_image(entry, config, &notify)?
             };
@@ -1021,7 +1167,7 @@ impl<R: CommandRunner> Hub<R> {
             if interactive {
                 notify("Creating project container");
             }
-            let (id, meta) = self.create_runtime(entry, config, host, build_hash, seed.as_ref())?;
+            let (id, meta) = self.create_runtime(entry, config, host, prepared, seed.as_ref())?;
             if seed.is_none()
                 && let Err(err) = self.cleanup_builds(entry, config)
             {
@@ -1045,7 +1191,7 @@ impl<R: CommandRunner> Hub<R> {
         entry: &ProjectEntry,
         config: &ProjectConfig,
         host: &mut HostEnvironment,
-        build_hash: Option<String>,
+        prepared: PreparedImage,
         seed: Option<&Seed>,
     ) -> Result<(String, Meta), CoreError> {
         let home = self.prepare_home(entry)?;
@@ -1064,8 +1210,8 @@ impl<R: CommandRunner> Hub<R> {
             digest: config.digest()?,
             setup_completed: seed.is_some(),
             setup_next: 0,
-            provision_completed: false,
-            build_hash,
+            provision_completed: prepared.catalog_image.is_some(),
+            build_hash: prepared.build_hash,
             pod: !config.services.is_empty(),
         };
         if self.meta(entry)?.is_some_and(|previous| previous.pod) {
@@ -1079,7 +1225,8 @@ impl<R: CommandRunner> Hub<R> {
             host,
             &home,
             pod.as_deref(),
-            seed.map(|seed| seed.main_image.as_str()),
+            seed.map(|seed| seed.main_image.as_str())
+                .or(prepared.catalog_image.as_deref()),
         )
         .and_then(|args| self.capture(&args))
         .and_then(|out| out.checked("Create container"))
@@ -1436,6 +1583,7 @@ fn is_drifted(
     meta: Option<&Meta>,
     config: &ProjectConfig,
     entry: &ProjectEntry,
+    allow_legacy_build: bool,
 ) -> Result<bool, CoreError> {
     let digest = config.digest()?;
     let Some(meta) = meta.filter(|meta| meta.digest == digest) else {
@@ -1444,8 +1592,12 @@ fn is_drifted(
     let Some(build) = &config.build else {
         return Ok(false);
     };
-    let recipe = Recipe::read(&entry.workspace_path, build)?;
-    Ok(meta.build_hash.as_deref() != Some(&recipe.hash))
+    Ok(!Recipe::matches_saved(
+        &entry.workspace_path,
+        build,
+        meta.build_hash.as_deref(),
+        allow_legacy_build,
+    )?)
 }
 
 fn check_devices(config: &ProjectConfig) -> Result<(), CoreError> {

@@ -98,18 +98,6 @@ configure_root() {
             return 0
         fi
     fi
-    if [ "${9:-batch}" = interactive ] && command -v apt-get >/dev/null 2>&1 &&
-        [ ! -f /etc/.projecthub-apt-ready ]; then
-        if apt-cache show git >/dev/null 2>&1 ||
-            { echo 'phub: Downloading APT package indexes' >&2 &&
-              apt-get -o APT::Update::Error-Mode=any -o Acquire::Retries=0 -o Acquire::http::Timeout=10 update >&2 &&
-              apt-cache show git >/dev/null 2>&1; }; then
-            touch /etc/.projecthub-apt-ready
-        else
-            echo 'phub: APT package indexes are unavailable. Run phub sudo apt-get update once connected.' >&2
-        fi
-    fi
-
     if [ -n "$hash" ] && [ "$hash" != '!' ]; then
         write_shell_file "$policy" 0440 "Defaults:$username authenticate,rootpw,!targetpw,!runaspw,!exempt_group,timestamp_timeout=0
 $username ALL=(ALL:ALL) PASSWD: ALL"

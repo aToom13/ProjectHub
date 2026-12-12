@@ -16,6 +16,8 @@ ProjectHub probes the host before building the runtime specification. Enabled ca
 
 Host networking makes container listeners reachable through the host network stack. With host IPC, the guest shares the host IPC namespace. Projects that need fewer host connections can choose `network: isolated`, `ipc: private`, and disable unused graphics or audio capabilities. Create a new runtime with `phub apply NAME` after changing these settings.
 
+For an NVIDIA hardware check, confirm the host driver with `nvidia-smi` and list CDI devices with `nvidia-ctk cdi list`. Run `phub doctor`, apply the project, then run `phub run NAME -- nvidia-smi` in a compatible CUDA image. Run the project's CUDA workload to verify compute access as well as enumeration.
+
 ## Serial, camera, HID, and USB devices
 
 ```sh
@@ -26,7 +28,7 @@ phub devices detach robot /dev/ttyACM0
 phub apply robot
 ```
 
-The scanner reports supported devices and current host read/write access. The Podman runtime preserves supplementary groups through `crun`, so the host account and device rules determine access. Prefer a stable `/dev/serial/by-id/...` path when available. Attaching validates the device and edits YAML, preserving the previous configuration as a backup when it changes. Detaching can remove entries for disconnected devices. Missing configured devices can block launch. For applications that enumerate the USB bus through libusb, enable `capabilities.usb_bus` to forward `/dev/bus/usb`.
+The scanner reports supported devices and current host read/write access. The Podman runtime preserves supplementary groups through `crun`, so the host account and device rules determine access. Prefer a stable `/dev/serial/by-id/...` path when available. ProjectHub maps a symbolic device alias to the same path in the guest. Run `phub apply NAME` to refresh device mappings in an existing environment. Attaching validates the device and edits YAML, preserving the previous configuration as a backup when it changes. Detaching can remove entries for disconnected devices. Missing configured devices can block launch. For applications that enumerate the USB bus through libusb, enable `capabilities.usb_bus` to forward `/dev/bus/usb`.
 
 ## Editors and language servers
 
@@ -38,6 +40,18 @@ phub lsp-shim robot --bin clangd
 The editor runs on the host against the host workspace. Available editor values are `code`, `cursor`, `zed`, and `nvim`. Code and Cursor support the optional workspace terminal profile. ProjectHub merges the profile into `.vscode/settings.json`, preserves the existing default profile, and backs up settings before a change.
 
 The LSP shim is an executable host wrapper for a program already available in the guest. Use the emitted path as the editor's language server command. Match the server and client's workspace paths if the editor uses absolute file URIs. The wrapper forwards arguments and streams and is removed when the isolated environment is cleaned.
+
+### Attach VS Code to the project container
+
+Install Microsoft Visual Studio Code and the Dev Containers extension. The extension uses the Docker CLI by default. If you configure a different compatible CLI in the extension, it must be able to access rootless Podman. Then run:
+
+```sh
+phub code robot --attach-podman
+```
+
+ProjectHub starts the project, opens its configured guest workspace path, and starts the rootless `podman.socket` user unit if needed. The connection uses the current user's local Podman socket. This gives Dev Containers access to that user's Podman resources. Use this mode with a trusted editor and extension. ProjectHub leaves the socket running so the editor can reconnect.
+
+The first attach can take time while VS Code downloads and installs its guest server. VS Code uses the container's development tools and extensions in this mode. Install tools such as `clangd` in the project image or setup and install the relevant VS Code extensions in the attached container. The Dev Containers server has its own guest OS requirements. The host-editor profile remains available for images that cannot run the server.
 
 ## Desktop application launchers
 

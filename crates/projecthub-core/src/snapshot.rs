@@ -169,7 +169,9 @@ impl<R: CommandRunner> Hub<R> {
             )));
         }
         let previous = self.inspect(entry)?;
-        if previous.is_some() && is_drifted(self.meta(entry)?.as_ref(), &config, entry)? {
+        // Let older runtimes export a backup before applying the new fingerprint.
+        // Their archives still validate against the original build hash.
+        if previous.is_some() && is_drifted(self.meta(entry)?.as_ref(), &config, entry, true)? {
             return Err(invalid(
                 "Run phub apply before exporting a changed configuration",
             ));
@@ -409,12 +411,15 @@ impl<R: CommandRunner> Hub<R> {
             let config = ProjectConfig::load(&workspace)?;
             if config.digest()? != manifest.seed.digest
                 || config.services.keys().ne(manifest.seed.services.keys())
-                || config
-                    .build
-                    .as_ref()
-                    .map(|build| Recipe::read(&workspace, build).map(|recipe| recipe.hash))
-                    .transpose()?
-                    != manifest.seed.build_hash
+                || match &config.build {
+                    Some(build) => !Recipe::matches_saved(
+                        &workspace,
+                        build,
+                        manifest.seed.build_hash.as_deref(),
+                        true,
+                    )?,
+                    None => manifest.seed.build_hash.is_some(),
+                }
             {
                 return Err(invalid(
                     "Archived configuration does not match the image manifest",
@@ -753,11 +758,15 @@ impl<R: CommandRunner> Hub<R> {
         if seed.retired || seed.digest != config.digest()? {
             return Ok(None);
         }
-        if let Some(build) = &config.build {
-            let recipe = Recipe::read(&entry.workspace_path, build)?;
-            if seed.build_hash.as_deref() != Some(&recipe.hash) {
-                return Ok(None);
-            }
+        if let Some(build) = &config.build
+            && !Recipe::matches_saved(
+                &entry.workspace_path,
+                build,
+                seed.build_hash.as_deref(),
+                true,
+            )?
+        {
+            return Ok(None);
         }
         for image in seed.images() {
             if !self.image_exists(image)? {

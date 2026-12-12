@@ -42,10 +42,10 @@ The guest-side scripts include [bootstrap](crates/projecthub-core/src/bootstrap.
 ## Runtime flow
 
 1. Registration validates the selected source, records a canonical workspace and identity, and creates private environment state.
-2. A shell or command resolves the project, checks ownership and the configuration, then finds or creates the runtime. Creation prepares the main and service images before building the Podman specification.
+2. A shell or command resolves the project, checks ownership and the configuration, then finds or creates the runtime. Creation prepares the main and service images before building the Podman specification. Stock catalog recipes share a local image keyed by the base image ID and installation script. A per-recipe lock serializes image creation.
 3. Bootstrap maps the invoking user's UID, GID, and username into the container. It prepares the guest home, shell controls, local hostname resolution, and sudo policy. The host's real home directory stays separate from the guest home.
-4. On a fresh runtime, catalog provisioning precedes ordered setup. Runtime metadata tracks configuration drift and successful setup steps. Interactive launches also prepare the selected shell and attempt Fastfetch installation.
-5. The command runs in the guest. Each managed interactive shell has a PTY. Shell navigation emits a project-scoped terminal control sequence that the dashboard consumes.
+4. On a fresh runtime, pending catalog provisioning precedes ordered setup. Stock catalog images already contain their selected packages. Runtime metadata tracks configuration drift and successful setup steps. Interactive launches also prepare the selected shell and attempt Fastfetch installation.
+5. The command runs in the guest. Each managed interactive shell has a PTY. When tmux is available, the workspace owns one tmux session per terminal tab and runs background application launches on the same private server. Closing the dashboard ends its attachments, allowing it to reconnect later. Shell navigation emits a project-scoped terminal control sequence that the dashboard consumes. The MCP stdio entry point uses the core for inspection and the existing non-interactive guest command path for execution.
 
 Project locks serialize state-changing operations for a single entry. Registry locks protect short registration transactions. Dashboard background work keeps project refresh and PTY handling independent of long Podman operations. The runner supports test doubles for failure and ordering tests.
 

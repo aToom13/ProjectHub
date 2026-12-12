@@ -100,7 +100,9 @@ pub(crate) fn create_args(
         }
     }
     for device in &config.devices {
-        args.extend(strings(["--device", mount_path(device)?]));
+        let path = mount_path(device)?;
+        // Podman otherwise uses the resolved device node as the guest path.
+        args.extend(["--device".into(), format!("{path}:{path}")]);
     }
     if config.capabilities.usb_bus {
         bind(&mut args, Path::new("/dev/bus/usb"), "/dev/bus/usb", false)?;
@@ -321,6 +323,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut config = configure("sample", None, None).unwrap();
         config.devices.push("/dev/ttyUSB0".into());
+        let serial_alias = dir.path().join("serial-by-id");
+        std::os::unix::fs::symlink("/dev/null", &serial_alias).unwrap();
+        config.devices.push(serial_alias.clone());
         let entry = ProjectEntry::new(&config, dir.path().into(), &[]).unwrap();
         let args =
             build_create_args(&config, &entry, &host(), Path::new("/data/envs/id/home")).unwrap();
@@ -357,7 +362,9 @@ mod tests {
                 "--device",
                 "/dev/dri",
                 "--device",
-                "/dev/ttyUSB0",
+                "/dev/ttyUSB0:/dev/ttyUSB0",
+                "--device",
+                &format!("{}:{}", serial_alias.display(), serial_alias.display()),
                 "-e",
                 "HOME=/home/dev",
                 "-e",

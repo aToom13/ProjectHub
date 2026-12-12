@@ -1,0 +1,291 @@
+//! Local stdio tools backed by the ProjectHub registry.
+
+use std::{
+    env, io,
+    path::Path,
+    process::Stdio,
+    time::{Duration, Instant},
+};
+
+use anyhow::{Context, Result};
+use projecthub_core::{config::validate_name, lifecycle::Hub, probe::doctor, runner::SystemRunner};
+use rmcp::{
+    ErrorData, ServerHandler, ServiceExt,
+    handler::server::wrapper::Parameters,
+    model::CallToolResult,
+    schemars::{self, JsonSchema},
+    tool, tool_handler, tool_router,
+    transport::stdio,
+};
+use rustix::process::{Pid, Signal, kill_process_group};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt},
+    process::Command,
+};
+
+const OUTPUT_LIMIT: usize = 64 * 1024;
+const DEFAULT_TIMEOUT: u64 = 180;
+const MAX_TIMEOUT: u64 = 600;
+
+// BusyBox timeout signals only its child. Put the command in its own
+// guest process group so its ordinary subprocesses also receive the deadline.
+const GUEST_COMMAND: &str = r#"
+on_timeout() {
+    kill -s TERM -- "-$pid" 2>/dev/null || :
+    sleep 0.2
+    kill -s KILL -- "-$pid" 2>/dev/null || :
+    wait "$pid" 2>/dev/null || :
+    exit 124
+}
+setsid -- "$@" &
+pid=$!
+trap on_timeout TERM
+wait "$pid"
+"#;
+
+pub(crate) fn run() -> Result<()> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(async {
+            let service = ProjectHub.serve(stdio()).await?;
+            service.waiting().await?;
+            Ok(())
+        })
+}
+
+#[derive(Clone)]
+struct ProjectHub;
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct ProjectParams {
+    /// Explicit registered ProjectHub project name.
+    project: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct RunParams {
+    /// Explicit registered ProjectHub project name.
+    project: String,
+    /// Guest executable followed by its literal arguments.
+    argv: Vec<String>,
+    /// Maximum command duration in seconds, from 1 to 600. Defaults to 180.
+    timeout_seconds: Option<u64>,
+}
+
+#[tool_router]
+impl ProjectHub {
+    #[tool(description = "List registered local Podman projects and their service states")]
+    async fn list_projects(&self) -> Result<CallToolResult, ErrorData> {
+        query(|| Ok(json!({"projects": Hub::open()?.overview()?}))).await
+    }
+
+    #[tool(
+        description = "Inspect a registered project's workspace, runtime, host connections, and drift"
+    )]
+    async fn project_status(
+        &self,
+        Parameters(ProjectParams { project }): Parameters<ProjectParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        validate_name(&project).map_err(|err| ErrorData::invalid_params(err.to_string(), None))?;
+        query(move || {
+            let hub = Hub::open()?;
+            let entry = hub.resolve(Some(&project), Path::new(""))?;
+            let status = hub.status(&entry)?;
+            let services = hub
+                .overview()?
+                .into_iter()
+                .find(|summary| summary.id == entry.id)
+                .map(|summary| summary.services)
+                .unwrap_or_default();
+            Ok(json!({
+                "project": entry.name,
+                "workspace": entry.workspace_path,
+                "runtime": status,
+                "services": services,
+            }))
+        })
+        .await
+    }
+
+    #[tool(description = "Check rootless Podman, permissions, graphics and audio connections")]
+    async fn doctor(&self) -> Result<CallToolResult, ErrorData> {
+        query(|| {
+            let host = Hub::open()?.host()?;
+            let checks: Vec<_> = doctor(&SystemRunner, &host).into_iter()
+                .map(|check| json!({"name": check.name, "ready": check.ready, "detail": check.detail}))
+                .collect();
+            Ok(json!({"checks": checks}))
+        }).await
+    }
+
+    #[tool(
+        description = "Run a non-interactive command as the project's regular guest user and capture output and exit status"
+    )]
+    async fn run_command(
+        &self,
+        Parameters(args): Parameters<RunParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        validate_name(&args.project)
+            .map_err(|err| ErrorData::invalid_params(err.to_string(), None))?;
+        if args
+            .argv
+            .first()
+            .is_none_or(|program| program.is_empty() || program.starts_with('-'))
+            || args.argv.iter().any(|word| word.contains('\0'))
+        {
+            return Err(ErrorData::invalid_params(
+                "argv must start with an executable and contain no NUL bytes",
+                None,
+            ));
+        }
+        let seconds = args.timeout_seconds.unwrap_or(DEFAULT_TIMEOUT);
+        if !(1..=MAX_TIMEOUT).contains(&seconds) {
+            return Err(ErrorData::invalid_params(
+                format!("timeout_seconds must be between 1 and {MAX_TIMEOUT}"),
+                None,
+            ));
+        }
+
+        match run_command(&args.project, &args.argv, seconds).await {
+            Ok(value) if value["exit_code"] == 0 => Ok(CallToolResult::structured(value)),
+            Ok(value) => Ok(CallToolResult::structured_error(value)),
+            Err(err) => Ok(CallToolResult::structured_error(
+                json!({"error": err.to_string()}),
+            )),
+        }
+    }
+}
+
+#[tool_handler(
+    name = "projecthub",
+    instructions = "Use list_projects to find an explicit project name. Only run commands in trusted local ProjectHub workspaces."
+)]
+impl ServerHandler for ProjectHub {}
+
+async fn query(
+    operation: impl FnOnce() -> Result<Value> + Send + 'static,
+) -> Result<CallToolResult, ErrorData> {
+    match tokio::task::spawn_blocking(operation).await {
+        Ok(Ok(value)) => Ok(CallToolResult::structured(value)),
+        Ok(Err(err)) => Ok(CallToolResult::structured_error(
+            json!({"error": err.to_string()}),
+        )),
+        Err(err) => Err(ErrorData::internal_error(
+            format!("ProjectHub worker: {err}"),
+            None,
+        )),
+    }
+}
+
+async fn run_command(project: &str, argv: &[String], seconds: u64) -> Result<Value> {
+    let exe = env::current_exe().context("Find phub executable")?;
+    // Bound the guest command as well as the host bridge. Guest timeout uses
+    // syntax supported by both GNU coreutils and BusyBox.
+    let start = Instant::now();
+    let mut child = Command::new(exe)
+        .args([
+            "run",
+            project,
+            "--",
+            "timeout",
+            "-k",
+            "2",
+            &seconds.to_string(),
+        ])
+        .args(["/bin/sh", "-c", GUEST_COMMAND, "phub-mcp"])
+        .args(argv)
+        .process_group(0)
+        .kill_on_drop(true)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("Start ProjectHub command")?;
+    let mut group = CommandGroup(
+        child
+            .id()
+            .and_then(|id| i32::try_from(id).ok())
+            .and_then(Pid::from_raw),
+    );
+    let stdout_pipe = child.stdout.take().context("Open command stdout")?;
+    let stderr_pipe = child.stderr.take().context("Open command stderr")?;
+    let mut stdout = Capture::default();
+    let mut stderr = Capture::default();
+    let result = tokio::time::timeout(Duration::from_secs(seconds + 3), async {
+        let (status, (), ()) = tokio::try_join!(
+            child.wait(),
+            stdout.read(stdout_pipe),
+            stderr.read(stderr_pipe),
+        )?;
+        Ok::<_, io::Error>(status)
+    })
+    .await;
+
+    let (exit_code, timed_out) = match result {
+        Ok(status) => {
+            use std::os::unix::process::ExitStatusExt;
+            let status = status.context("Read ProjectHub command result")?;
+            group.0 = None;
+            let code = status
+                .code()
+                .unwrap_or_else(|| 128 + status.signal().unwrap_or(1));
+            // BusyBox returns the signal status; GNU timeout normally returns 124.
+            let timed_out =
+                matches!(code, 124 | 137 | 143) && start.elapsed() >= Duration::from_secs(seconds);
+            (Some(code), timed_out)
+        }
+        Err(_) => {
+            drop(group);
+            child
+                .wait()
+                .await
+                .context("Reap timed-out ProjectHub command")?;
+            (None, true)
+        }
+    };
+    Ok(json!({
+        "project": project,
+        "exit_code": exit_code,
+        "timed_out": timed_out,
+        "stdout": String::from_utf8_lossy(&stdout.bytes),
+        "stderr": String::from_utf8_lossy(&stderr.bytes),
+        "stdout_truncated": stdout.truncated,
+        "stderr_truncated": stderr.truncated,
+    }))
+}
+
+struct CommandGroup(Option<Pid>);
+
+impl Drop for CommandGroup {
+    fn drop(&mut self) {
+        if let Some(pid) = self.0 {
+            let _ = kill_process_group(pid, Signal::KILL);
+        }
+    }
+}
+
+#[derive(Default)]
+struct Capture {
+    bytes: Vec<u8>,
+    truncated: bool,
+}
+
+impl Capture {
+    async fn read(&mut self, mut pipe: impl AsyncRead + Unpin) -> io::Result<()> {
+        let mut buffer = [0_u8; 8192];
+        loop {
+            let count = pipe.read(&mut buffer).await?;
+            if count == 0 {
+                return Ok(());
+            }
+            let retained = count.min(OUTPUT_LIMIT - self.bytes.len());
+            self.bytes.extend_from_slice(&buffer[..retained]);
+            self.truncated |= retained < count;
+        }
+    }
+}

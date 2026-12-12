@@ -2,6 +2,19 @@
 
 [ProjectHub README](../README.md) · [Configuration](configuration.md)
 
+## Setup and maintenance
+
+The installer supports Arch Linux and CachyOS on x86-64. On other Linux distributions, use the source build after setting up rootless Podman with crun and the documented host dependencies.
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/aToom13/ProjectHub/v0.2.0/setup.sh | bash
+phub
+phub --update
+phub --remove
+```
+
+The installer owns the launcher at `~/.local/bin/phub` and its stable target at `~/.local/lib/projecthub/phub`. Update downloads and verifies the current release before swapping the executable. A failed download or checksum leaves the installed program available. Remove prompts for confirmation and keeps the ProjectHub registry, workspace files, Podman state, and installed system packages. Use `phub --remove --yes` to confirm from automation. Existing desktop launchers and editor shims share the stable installed target.
+
 ## Registration and provisioning
 
 Run host commands from your regular Linux account. Host commands that accept a project normally take a registered name. When omitted, ProjectHub searches upward from the current directory for `projecthub.yaml` and resolves its registered workspace.
@@ -15,7 +28,9 @@ Run host commands from your regular Linux account. Host commands that accept a p
 | `phub images` | Lists locally available Podman image references. |
 | `phub help COMMAND` | Displays the options and positional arguments for the current binary. |
 
-Use `--template NAME`, `--image REF`, or `--os PROFILE` to select the base. Repeat `--package` to request catalog packages. When registering a directory that already has YAML, edit that file to change the image, template, or provisioning.
+Use `--template NAME`, `--image REF`, or `--os PROFILE` to select the base. Repeat `--package` to request catalog packages. When registering a directory that already has YAML, edit that file to change the image, template, or provisioning. The first start can wait for image pulls, package downloads, and setup commands. ProjectHub builds a reusable local image for selected packages on stock catalog bases. A later project using the same local base image and package recipe reuses that image. A different base image ID or package recipe triggers a new build. `clean` and `delete` keep these shared images. To reclaim their space or refresh a recipe on the same base, inspect `podman images --filter label=projecthub.catalog.key` and remove the unused cache image by ID. User-supplied Raspberry Pi OS images install packages in their project runtime.
+
+A plain shell launch starts no APT index refresh solely for future manual installs. On Debian or Ubuntu, run `phub sudo apt-get update` before installing packages manually if the guest lacks current indexes.
 
 ```sh
 phub create robot --os ubuntu-24.04 --package ros-jazzy-desktop --package git --no-start
@@ -27,7 +42,7 @@ phub init --path ./existing --name existing --image docker.io/library/ubuntu:24.
 | Command | Behavior |
 | --- | --- |
 | `phub list [--json]` | Shows registered projects, runtime states, and available isolated home usage. |
-| `phub status NAME` | Shows the workspace, image, container, host connections, and configuration drift. |
+| `phub status NAME` | Shows the workspace, image, container, host connections, and configuration or build-context drift. |
 | `phub shell NAME` | Opens a guest shell in the current terminal. |
 | `phub shell NAME --workspace` | Opens the project in a managed shell workspace, using the project's saved terminal preference. |
 | `phub run NAME -- COMMAND [ARGS...]` | Runs a guest program and forwards streams and exit status. From within a registered workspace, use `phub run -- COMMAND`. |
@@ -60,11 +75,36 @@ The password prompt hides input and asks for confirmation. Clear the policy with
 | `i` | Open registration or edit local settings for the selected project. |
 | `Enter` | Open or focus the selected project's shell. |
 | `F2` | Return from a managed guest shell to the project list and keep the shell open. |
+| `t` / `F3` | Open another terminal. Use `t` in the project list or `F3` in a guest tab. |
+| `F4` / `F8` | In a guest tab, switch to the next project tab or close the current tab. |
+| `a` | List and launch the selected project's exported applications. |
+| `q` | Detach from the dashboard. Live tabs remain open when tmux is installed. |
 | `s`, `c`, `d` | Stop, clean, or permanently remove the selected project. |
 | `r` | Refresh the project list. |
 | `:` | Open the host command menu. |
 | `Esc` | Close the current form or leave the dashboard. |
 
+With tmux installed, integrated tabs and application launches are stored in a separate tmux server for the current ProjectHub registry. You can exit the dashboard, then open it in another terminal to resume the same tabs. Stopping a project closes its tabs and applications and stops the Podman runtime and sidecars. The project list shows the state of each configured service. Without tmux, integrated tabs work within the current dashboard process.
+
+Register an application with `phub export-app NAME --bin PROGRAM`. Press `a` in the dashboard and select an app to launch it, or use `phub app launch NAME APP`. Check the status of ProjectHub-managed launches with `phub app list NAME`. GUI programs run in the current graphical login session.
+
 The command menu accepts the same arguments as the host CLI. For example, type `status robot`, `devices scan`, or `snapshot robot --tag before` and press Enter. Use `Tab` to complete a command, `Insert` to enter the selected project name, and `F1` for command help. Output and confirmation prompts run in a terminal inside the dashboard. After the command exits, press Enter or F2 to return. The menu passes quoted arguments directly to `phub`; shell expansion, pipes, and redirection require a shell.
 
-Inside a managed guest shell, `phub tui` or `phub list` returns to the dashboard. `phub switch NAME` focuses an open shell or selects the project for opening. `phub close` closes the current shell and `phub stop` requests a confirmed runtime stop. Bash and Fish complete guest commands and project names captured at shell launch. Use `Shift+PageUp` and `Shift+PageDown` for integrated terminal scrollback.
+Inside a managed guest shell, `phub tui` or `phub list` returns to the dashboard. `phub switch NAME` focuses an open shell or opens one for the project. `phub close` closes the current shell and `phub stop` requests a confirmed runtime stop. Bash and Fish complete guest commands and project names captured at shell launch. Use `Shift+PageUp` and `Shift+PageDown` for integrated terminal scrollback.
+
+## Local MCP integration
+
+`phub mcp` serves ProjectHub tools over standard input and output. Configure the MCP client to launch it using the same user and ProjectHub data directory you use for the CLI. For Codex, replace the executable path and run:
+
+```sh
+codex mcp add projecthub -- /absolute/path/to/phub mcp
+```
+
+| Tool | Purpose |
+| --- | --- |
+| `list_projects` | Discover registered projects and their runtime and sidecar states. |
+| `project_status` | Read a project's workspace path, container state, connections, and configuration drift. |
+| `doctor` | Get host checks for rootless Podman, permissions, graphics, and audio. |
+| `run_command` | Run a literal argument array in an explicit project as the regular guest user. Returns stdout, stderr, exit status, and truncation flags. |
+
+For example, call `run_command` with `{"project":"robot","argv":["python3","-m","unittest"],"timeout_seconds":120}`. Use a trusted project and client. The tool can start a stopped project and therefore may run its configured setup on first use. Command output retains at most 64 KiB per stream. The timeout defaults to 180 seconds and can be set from 1 to 600. Guest images need `timeout` and `setsid`, available on the standard supported Linux bases. The host deadline includes environment preparation. Allow extra time for image pulls and setup on a cold start.

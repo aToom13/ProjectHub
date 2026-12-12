@@ -1,4 +1,17 @@
-# Faz 3: Tauri v2 Masaüstü Uygulaması ve Dağıtım
+# Faz 3: Terminal Çalışma Alanı ve MCP
+
+- Aynı Podman projesinde birden fazla terminal sekmesi aç. Projeler arasında geçerken sekmeleri ve çalışan uygulamaları koru.
+- TUI kapandıktan sonra canlı terminallere yeniden bağlan. Proje ekranında uygulamaları ve Podman yan servislerinin durumunu göster.
+- TUI’den ayrılmayı, tek bir terminali kapatmayı ve projeyi durdurmayı ayrı işlemler olarak sun.
+- Gerçek Podman ve PTY testlerinden sonra MCP üzerinden proje keşfi, durum, host tanılama ve konuk komutu çalıştırma araçlarını aç.
+
+Canlı terminal ve uygulama oturumları için host üzerinde tmux kullanılır. MCP istemcisi `phub mcp` komutunu stdio üzerinden başlatır. [Kullanım kılavuzu](docs/usage.md)
+
+---
+
+# Arşiv: Önceki Tauri v2 taslağı
+
+Bu bölüm eski tasarım kararlarının kaydıdır. Güncel Faz 3 kapsamı üstteki çalışma alanı ve MCP planıdır.
 
 **Hedef:** Faz 1 ve Faz 2'de olgunlaşan `projecthub-core` motorunun üzerine, projeleri tek ekrandan yönetmeyi sağlayan hafif, yerel (native) bir **Tauri v2** masaüstü uygulaması inşa etmek; gömülü terminal, tek tıkla GUI uygulama başlatma, canlı disk/kaynak izleme ve iki aşamalı güvenli silme deneyimi sunmak.
 

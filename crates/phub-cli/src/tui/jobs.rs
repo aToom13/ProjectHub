@@ -1,23 +1,26 @@
 //! Keep project mutations off the terminal event loop.
 
 use std::{
+    collections::BTreeMap,
     sync::mpsc::{Receiver, SyncSender, TryRecvError, TrySendError, sync_channel},
     thread,
 };
 
 use anyhow::{Context, Result, anyhow};
-use projecthub_core::{lifecycle::Hub, registry::ProjectEntry};
+use projecthub_core::{desktop_export::ExportedApp, lifecycle::Hub, registry::ProjectEntry};
 
 use super::{Action, form::Form};
 
 pub(super) enum Job {
     Runtime(Action, ProjectEntry),
     Register(Box<Form>),
+    Apps(ProjectEntry),
 }
 
 pub(super) enum Finished {
     Runtime(Action, ProjectEntry, Result<()>),
     Register(Box<Form>, Result<ProjectEntry>),
+    Apps(ProjectEntry, Result<BTreeMap<String, ExportedApp>>),
 }
 
 impl Job {
@@ -29,11 +32,18 @@ impl Job {
                     match action {
                         Action::Stop => hub.stop(&entry),
                         Action::Clean => hub.clean(&entry),
-                        Action::Remove => hub.delete(&entry),
+                        Action::Remove => {
+                            crate::workspace::close_project(&hub, &entry)?;
+                            return Ok(hub.delete(&entry)?);
+                        }
                     }?;
-                    Ok(())
+                    crate::workspace::close_project(&hub, &entry)
                 });
                 Finished::Runtime(action, entry, result)
+            }
+            Self::Apps(entry) => {
+                let result = hub.and_then(|hub| Ok(hub.exported_apps(&entry)?));
+                Finished::Apps(entry, result)
             }
             Self::Register(mut form) => {
                 let result = hub.and_then(|hub| form.save(&hub));
