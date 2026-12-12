@@ -11,6 +11,8 @@ Canlı terminal ve uygulama oturumları için host üzerinde tmux kullanılır. 
 
 # Arşiv: Önceki Tauri v2 taslağı
 
+Bu bölüm eski tasarım kararlarının kaydıdır. Güncel Faz 3 kapsamı üstteki çalışma alanı ve MCP planıdır.
+
 **Hedef:** Faz 1 ve Faz 2'de olgunlaşan `projecthub-core` motorunun üzerine, projeleri tek ekrandan yönetmeyi sağlayan hafif, yerel (native) bir **Tauri v2** masaüstü uygulaması inşa etmek; gömülü terminal, tek tıkla GUI uygulama başlatma, canlı disk/kaynak izleme ve iki aşamalı güvenli silme deneyimi sunmak.
 
 **Ön Koşul:** Faz 1 ve Faz 2 özellikleri `projecthub-core` içinde tamamlanmış ve CLI üzerinden doğrulanmış olmalıdır.

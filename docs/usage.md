@@ -7,7 +7,7 @@
 The installer supports Arch Linux and CachyOS on x86-64. On other Linux distributions, use the source build after setting up rootless Podman with crun and the documented host dependencies.
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/aToom13/ProjectHub/main/setup.sh | bash
+curl -fsSL https://raw.githubusercontent.com/aToom13/ProjectHub/v0.2.0/setup.sh | bash
 phub
 phub --update
 phub --remove
@@ -78,7 +78,7 @@ The password prompt hides input and asks for confirmation. Clear the policy with
 | `t` / `F3` | Open another terminal. Use `t` in the project list or `F3` in a guest tab. |
 | `F4` / `F8` | In a guest tab, switch to the next project tab or close the current tab. |
 | `a` | List and launch the selected project's exported applications. |
-| `q` | Detach from the dashboard and leave managed work running. |
+| `q` | Detach from the dashboard. Live tabs remain open when tmux is installed. |
 | `s`, `c`, `d` | Stop, clean, or permanently remove the selected project. |
 | `r` | Refresh the project list. |
 | `:` | Open the host command menu. |
@@ -107,4 +107,4 @@ codex mcp add projecthub -- /absolute/path/to/phub mcp
 | `doctor` | Get host checks for rootless Podman, permissions, graphics, and audio. |
 | `run_command` | Run a literal argument array in an explicit project as the regular guest user. Returns stdout, stderr, exit status, and truncation flags. |
 
-For example, call `run_command` with `{"project":"robot","argv":["python3","-m","unittest"],"timeout_seconds":120}`. Use a trusted project and client. The tool can start a stopped project and therefore may run its configured setup on first use. Command output retains at most 64 KiB per stream. The timeout defaults to 180 seconds and can be set from 1 to 600. Guest images need `timeout` and `setsid`, available on the standard supported Linux bases. Allow time for image preparation on a cold start.
+For example, call `run_command` with `{"project":"robot","argv":["python3","-m","unittest"],"timeout_seconds":120}`. Use a trusted project and client. The tool can start a stopped project and therefore may run its configured setup on first use. Command output retains at most 64 KiB per stream. The timeout defaults to 180 seconds and can be set from 1 to 600. Guest images need `timeout` and `setsid`, available on the standard supported Linux bases. The host deadline includes environment preparation. Allow extra time for image pulls and setup on a cold start.
