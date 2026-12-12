@@ -604,7 +604,8 @@ impl<R: CommandRunner> Hub<R> {
             drift: false,
         };
         if let Some(container) = container {
-            status.drift = is_drifted(meta.as_ref(), &config, entry, false)?;
+            let resuming_setup = meta.as_ref().is_some_and(|meta| !meta.setup_completed);
+            status.drift = is_drifted(meta.as_ref(), &config, entry, resuming_setup)?;
             status.state = container.state.status;
             status.container_id = Some(container.id);
             for mount in container.mounts {

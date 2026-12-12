@@ -21,7 +21,7 @@ On Arch Linux or CachyOS x86-64, open the interactive setup menu:
 curl -fsSL https://raw.githubusercontent.com/aToom13/ProjectHub/main/setup.sh | bash
 ```
 
-Run setup as your regular user. It downloads the latest GitHub release, verifies its SHA-256 checksum, and installs a stable `~/.local/bin/phub` command. It uses `sudo pacman` only when system packages are missing. For unattended setup, pass `bash -s -- --install --yes` on the right of the pipe.
+Run setup as your regular user. It downloads the latest GitHub release, checks download integrity against the release SHA-256 checksum, and installs a stable `~/.local/bin/phub` command. It uses `sudo pacman` only when system packages are missing. For unattended setup, pass `bash -s -- --install --yes` on the right of the pipe.
 
 Open a terminal and run `phub` for the dashboard or `phub doctor` to inspect the host. Use `phub --update` to update a setup-managed installation and `phub --remove` to uninstall it. Removal keeps registered projects, isolated homes, Podman objects, and system packages. On Fish, setup adds the command to new sessions when the user bin directory is missing from PATH. Setup prints the binary location and PATH guidance for other shells.
 
@@ -63,6 +63,8 @@ You can also register an existing directory with `phub init --path ./my-project`
 | [Development and testing](docs/development.md) | Build checks, smoke tests, and module ownership |
 
 ## Build from the working tree
+
+On other Linux distributions, install the host requirements, run `cargo install --locked --path crates/phub-cli`, and add `~/.cargo/bin` to PATH.
 
 ```sh
 cargo run --locked -p phub-cli -- tui

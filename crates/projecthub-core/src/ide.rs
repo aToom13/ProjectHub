@@ -122,7 +122,7 @@ impl<R: CommandRunner> Hub<R> {
             .map_err(|err| io_error("Inspect rootless Podman socket", &socket, err))?;
         if !meta.file_type().is_socket() || meta.uid() != rustix::process::getuid().as_raw() {
             return Err(invalid(
-                "The Podman socket must be owned by the current user",
+                "The Podman endpoint must be a socket owned by the current user",
             ));
         }
         UnixStream::connect(&socket)
@@ -133,7 +133,9 @@ impl<R: CommandRunner> Hub<R> {
             self.ensure_started(entry, &config, &mut self.host()?, &notify)?;
             attached_container_uri(
                 &entry.container_name,
-                mount_path(&socket)?,
+                socket
+                    .to_str()
+                    .ok_or_else(|| invalid("The Podman socket path must be UTF-8"))?,
                 mount_path(&config.workspace.container_path)?,
             )
         };

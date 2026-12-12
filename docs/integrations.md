@@ -39,6 +39,8 @@ phub lsp-shim robot --bin clangd
 
 The editor runs on the host against the host workspace. Available editor values are `code`, `cursor`, `zed`, and `nvim`. Code and Cursor support the optional workspace terminal profile. ProjectHub merges the profile into `.vscode/settings.json`, preserves the existing default profile, and backs up settings before a change.
 
+The LSP shim is an executable host wrapper for a program already available in the guest. Use the emitted path as the editor's language server command. Match the server and client's workspace paths if the editor uses absolute file URIs. The wrapper forwards arguments and streams and is removed when the isolated environment is cleaned.
+
 ### Attach VS Code to the project container
 
 Install Microsoft Visual Studio Code and the Dev Containers extension. The extension uses the Docker CLI by default. If you configure a different compatible CLI in the extension, it must be able to access rootless Podman. Then run:
@@ -50,8 +52,6 @@ phub code robot --attach-podman
 ProjectHub starts the project, opens its configured guest workspace path, and starts the rootless `podman.socket` user unit if needed. The connection uses the current user's local Podman socket. This gives Dev Containers access to that user's Podman resources. Use this mode with a trusted editor and extension. ProjectHub leaves the socket running so the editor can reconnect.
 
 The first attach can take time while VS Code downloads and installs its guest server. VS Code uses the container's development tools and extensions in this mode. Install tools such as `clangd` in the project image or setup and install the relevant VS Code extensions in the attached container. The Dev Containers server has its own guest OS requirements. The host-editor profile remains available for images that cannot run the server.
-
-The LSP shim is an executable host wrapper for a program already available in the guest. Use the emitted path as the editor's language server command. Match the server and client's workspace paths if the editor uses absolute file URIs. The wrapper forwards arguments and streams and is removed when the isolated environment is cleaned.
 
 ## Desktop application launchers
 

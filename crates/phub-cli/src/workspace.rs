@@ -3,6 +3,7 @@
 use std::{
     env,
     ffi::OsString,
+    fs::OpenOptions,
     io,
     path::Path,
     process::{Command, Stdio},
@@ -109,7 +110,13 @@ impl Workspace {
         Ok(name)
     }
 
-    pub(crate) fn open_app(&self, entry: &ProjectEntry, data: &Path, app: &str) -> Result<()> {
+    pub(crate) fn open_app(&self, entry: &ProjectEntry, data: &Path, app: &str) -> Result<bool> {
+        let lock = OpenOptions::new()
+            .append(true)
+            .create(true)
+            .open(data.join("app-launch.lock"))
+            .context("Open application launch lock")?;
+        lock.lock().context("Lock application launch")?;
         let name = format!(
             "a-{}-{}",
             entry.id,
@@ -119,7 +126,7 @@ impl Workspace {
         );
         if let Some(item) = self.list()?.into_iter().find(|item| item.name == name) {
             if !item.failed {
-                return Ok(());
+                return Ok(false);
             }
             self.close(&name)?;
         }
@@ -129,7 +136,8 @@ impl Workspace {
             &entry.workspace_path,
             &[DASHBOARD_APP, &entry.name, &entry.id, app],
             (100, 28),
-        )
+        )?;
+        Ok(true)
     }
 
     fn start(

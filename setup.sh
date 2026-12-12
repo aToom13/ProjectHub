@@ -175,8 +175,10 @@ mkdir -p -- "$bin_dir"
 if [[ -e "$launcher" || -L "$launcher" ]]; then
     owned_link || fail "Another executable or symlink is already at $launcher."
 fi
-[[ ! -L "$binary" && ( ! -e "$binary" || -f "$binary" ) ]] ||
-    fail "Unexpected file at $binary."
+if [[ -e "$binary" || -L "$binary" ]]; then
+    [[ -f "$binary" && ! -L "$binary" ]] && owned_link ||
+        fail "Another executable or file is already at $binary."
+fi
 
 stage=$(mktemp -d "$install_dir/staging.XXXXXXXX")
 trap 'rm -rf -- "$stage"' EXIT
@@ -196,13 +198,13 @@ chmod 755 -- "$stage/$asset"
 version=$("$stage/$asset" --version) || fail 'This release binary cannot run on this host.'
 [[ "$version" == 'phub '* ]] || fail 'The release did not identify itself as phub.'
 
+owned_link || ln -s -- "$binary" "$launcher"
 if [[ -f "$binary" ]] && cmp -s "$stage/$asset" "$binary"; then
     printf '%s is already current.\n' "$version"
 else
     mv -fT -- "$stage/$asset" "$binary"
     printf 'Installed %s.\n' "$version"
 fi
-owned_link || ln -s -- "$binary" "$launcher"
 
 case ":${PATH:-}:" in
     *":$bin_dir:"*) printf 'Run phub to open ProjectHub.\n' ;;

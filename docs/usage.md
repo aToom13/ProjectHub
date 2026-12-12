@@ -75,8 +75,8 @@ The password prompt hides input and asks for confirmation. Clear the policy with
 | `i` | Open registration or edit local settings for the selected project. |
 | `Enter` | Open or focus the selected project's shell. |
 | `F2` | Return from a managed guest shell to the project list and keep the shell open. |
-| `t` / `F3` | Open another terminal for the selected project. |
-| `F4` / `F8` | Switch to the next project tab or close the current tab. |
+| `t` / `F3` | Open another terminal. Use `t` in the project list or `F3` in a guest tab. |
+| `F4` / `F8` | In a guest tab, switch to the next project tab or close the current tab. |
 | `a` | List and launch the selected project's exported applications. |
 | `q` | Detach from the dashboard and leave managed work running. |
 | `s`, `c`, `d` | Stop, clean, or permanently remove the selected project. |

@@ -23,4 +23,4 @@ time.workspace = true
 uuid.workspace = true
 yaml-edit.workspace = true
 zstd.workspace = true
-globset = "0.4.22"
+globset.workspace = true

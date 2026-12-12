@@ -230,7 +230,9 @@ pub(crate) fn run(hub: &Hub, project: Option<&str>) -> Result<i32> {
             active = match request {
                 Request::Dashboard => None,
                 Request::Close => {
-                    close_tab(workspace.as_ref(), &mut sessions, index)?;
+                    if let Err(err) = close_tab(workspace.as_ref(), &mut sessions, index) {
+                        state.report(err);
+                    }
                     workspace_refresh = Instant::now();
                     if project.is_some() && sessions.is_empty() {
                         return Ok(0);
@@ -465,7 +467,7 @@ pub(crate) fn run(hub: &Hub, project: Option<&str>) -> Result<i32> {
                             .and_then(|workspace| {
                                 workspace.open_app(&apps.entry, hub.data_path(), name)
                             }) {
-                            Ok(()) => {
+                            Ok(_) => {
                                 workspace_refresh = Instant::now();
                                 state.message = None;
                             }

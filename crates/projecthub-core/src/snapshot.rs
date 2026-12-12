@@ -169,6 +169,8 @@ impl<R: CommandRunner> Hub<R> {
             )));
         }
         let previous = self.inspect(entry)?;
+        // Let older runtimes export a backup before applying the new fingerprint.
+        // Their archives still validate against the original build hash.
         if previous.is_some() && is_drifted(self.meta(entry)?.as_ref(), &config, entry, true)? {
             return Err(invalid(
                 "Run phub apply before exporting a changed configuration",

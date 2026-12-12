@@ -32,7 +32,10 @@ impl Job {
                     match action {
                         Action::Stop => hub.stop(&entry),
                         Action::Clean => hub.clean(&entry),
-                        Action::Remove => hub.delete(&entry),
+                        Action::Remove => {
+                            crate::workspace::close_project(&hub, &entry)?;
+                            return Ok(hub.delete(&entry)?);
+                        }
                     }?;
                     crate::workspace::close_project(&hub, &entry)
                 });

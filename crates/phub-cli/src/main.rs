@@ -576,8 +576,11 @@ fn run() -> Result<i32> {
                 }
                 let workspace = workspace::Workspace::open(hub.data_path())?
                     .context("Install tmux to launch background applications")?;
-                workspace.open_app(&entry, hub.data_path(), &app)?;
-                writeln!(out, "Started {app} for {project}")?;
+                if workspace.open_app(&entry, hub.data_path(), &app)? {
+                    writeln!(out, "Started {app} for {project}")?;
+                } else {
+                    writeln!(out, "{app} is already running for {project}")?;
+                }
             }
             AppCommand::List(target) => {
                 let entry = resolve(target.name.as_deref())?;
@@ -812,8 +815,8 @@ fn run() -> Result<i32> {
                 return Ok(1);
             }
             if delete {
-                hub.delete(&entry)?;
                 workspace::close_project(&hub, &entry)?;
+                hub.delete(&entry)?;
                 writeln!(out, "Deleted {}", entry.name)?;
             } else {
                 hub.clean_with_image(&entry, prune_image)?;

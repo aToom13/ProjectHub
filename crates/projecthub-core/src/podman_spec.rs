@@ -101,13 +101,8 @@ pub(crate) fn create_args(
     }
     for device in &config.devices {
         let path = mount_path(device)?;
-        let mapping = if device.is_symlink() {
-            // Podman otherwise uses the resolved device node as the guest path.
-            format!("{path}:{path}")
-        } else {
-            path.to_owned()
-        };
-        args.extend(["--device".into(), mapping]);
+        // Podman otherwise uses the resolved device node as the guest path.
+        args.extend(["--device".into(), format!("{path}:{path}")]);
     }
     if config.capabilities.usb_bus {
         bind(&mut args, Path::new("/dev/bus/usb"), "/dev/bus/usb", false)?;
@@ -367,7 +362,7 @@ mod tests {
                 "--device",
                 "/dev/dri",
                 "--device",
-                "/dev/ttyUSB0",
+                "/dev/ttyUSB0:/dev/ttyUSB0",
                 "--device",
                 &format!("{}:{}", serial_alias.display(), serial_alias.display()),
                 "-e",
