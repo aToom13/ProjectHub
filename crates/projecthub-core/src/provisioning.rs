@@ -10,8 +10,7 @@ use crate::{
     templates::configure_project,
 };
 
-const APT: &str =
-    "apt-get -o Acquire::Retries=1 -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15";
+const APT: &str = "apt-get -o Acquire::Retries=1 -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15 -o Acquire::Languages=none";
 const CURL: &str = "timeout 180s curl -fLSs --retry 1 --connect-timeout 10 --speed-limit 1024 --speed-time 15 --proto '=https' --proto-redir '=https'";
 
 /// A supported Linux base for a new project.
@@ -586,7 +585,15 @@ impl ProvisionConfig {
             .find_map(|package| package.ros().map(|ros| ros.release))
     }
 
+    pub(crate) fn image_command(&self) -> Option<String> {
+        self.install_command(true)
+    }
+
     pub(crate) fn command(&self) -> Option<String> {
+        self.install_command(false)
+    }
+
+    fn install_command(&self, image: bool) -> Option<String> {
         if self.packages.is_empty() {
             return None;
         }
@@ -609,6 +616,9 @@ impl ProvisionConfig {
         }
         if node.is_some() {
             packages.insert("xz-utils");
+        }
+        if image {
+            packages.insert("sudo");
         }
         let packages = packages.into_iter().collect::<Vec<_>>().join(" ");
         if self.base == Base::Arch {

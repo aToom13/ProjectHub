@@ -26,6 +26,7 @@ use crossterm::{
     terminal::{self, EnterAlternateScreen, LeaveAlternateScreen},
 };
 use projecthub_core::{
+    desktop_export::ExportedApp,
     error::CoreError,
     lifecycle::{Hub, ProjectSummary},
     registry::ProjectEntry,
@@ -51,7 +52,10 @@ use commands::Palette;
 use form::Form;
 use jobs::{Finished, Job, Jobs};
 
-use crate::terminal_session::{Request, Session};
+use crate::{
+    terminal_session::{Request, Session},
+    workspace::{Item, Workspace, app_state},
+};
 
 const REFRESH_INTERVAL: Duration = Duration::from_secs(2);
 const FRAME_INTERVAL: Duration = Duration::from_millis(35);
@@ -65,12 +69,28 @@ pub(crate) fn run(hub: &Hub, project: Option<&str>) -> Result<i32> {
     let mut overview = Overview::start()?;
     overview.request();
     let mut jobs = Jobs::start()?;
+    let workspace = Workspace::open(hub.data_path())?;
+    let mut workspace_refresh = Instant::now();
+    state.persistent = workspace.is_some();
+    if workspace.is_none() {
+        state.message = Some((
+            false,
+            "Install tmux for reattachable tabs and background apps.".into(),
+        ));
+    }
     let mut sessions = Vec::<Session>::new();
     let mut command = None::<(Session<()>, Option<String>)>;
     let mut size = terminal::size()?;
     let mut active = if let Some(name) = project {
         state.pending_selection = Some(SelectionRequest::Focus(name.to_owned()));
-        Some(open_shell(hub, &mut sessions, name, size)?)
+        Some(open_entry(
+            hub,
+            workspace.as_ref(),
+            &mut sessions,
+            hub.resolve(Some(name), Path::new(""))?,
+            size,
+            false,
+        )?)
     } else {
         None
     };
@@ -79,6 +99,22 @@ pub(crate) fn run(hub: &Hub, project: Option<&str>) -> Result<i32> {
     let mut displayed_shell = false;
 
     loop {
+        if let Some(workspace) = &workspace
+            && workspace_refresh <= Instant::now()
+        {
+            workspace_refresh = Instant::now() + REFRESH_INTERVAL;
+            match workspace.list() {
+                Ok(items) if items != state.workspace_items => {
+                    state.workspace_items = items;
+                    redraw = true;
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    state.report(err);
+                    redraw = true;
+                }
+            }
+        }
         redraw |= overview.update(&mut state);
         if jobs.busy {
             match jobs.poll() {
@@ -97,6 +133,20 @@ pub(crate) fn run(hub: &Hub, project: Option<&str>) -> Result<i32> {
                     state.runtime_finished(action, &entry, result);
                     state.refreshed = Some(Instant::now());
                     overview.request();
+                    redraw = true;
+                }
+                Ok(Some(Finished::Apps(entry, result))) => {
+                    state.message = None;
+                    match result {
+                        Ok(apps) => {
+                            state.apps = Some(Apps {
+                                entry,
+                                items: apps.into_iter().collect(),
+                                selection: ListState::default().with_selected(Some(0)),
+                            })
+                        }
+                        Err(err) => state.report(err),
+                    }
                     redraw = true;
                 }
                 Ok(Some(Finished::Register(mut form, result))) => {
@@ -180,7 +230,8 @@ pub(crate) fn run(hub: &Hub, project: Option<&str>) -> Result<i32> {
             active = match request {
                 Request::Dashboard => None,
                 Request::Close => {
-                    sessions.remove(index);
+                    close_tab(workspace.as_ref(), &mut sessions, index)?;
+                    workspace_refresh = Instant::now();
                     if project.is_some() && sessions.is_empty() {
                         return Ok(0);
                     }
@@ -197,22 +248,21 @@ pub(crate) fn run(hub: &Hub, project: Option<&str>) -> Result<i32> {
                     None
                 }
                 Request::Switch(name) => {
-                    let index = sessions.iter().position(|shell| shell.entry.name == name);
-                    if index.is_none() {
-                        state.message = Some(if hub.resolve(Some(&name), Path::new("")).is_ok() {
-                            if state.select(&name) {
-                                (false, format!("Press Enter to open a shell for {name}."))
-                            } else {
-                                state.pending_selection = Some(SelectionRequest::Switch(name));
-                                state.refreshed = Some(Instant::now());
-                                overview.request();
-                                (false, "Refreshing projects…".into())
-                            }
-                        } else {
-                            (true, format!("No project named {name}."))
-                        });
+                    match hub
+                        .resolve(Some(&name), Path::new(""))
+                        .map_err(anyhow::Error::from)
+                        .and_then(|entry| {
+                            open_entry(hub, workspace.as_ref(), &mut sessions, entry, size, false)
+                        }) {
+                        Ok(next) => {
+                            state.select(&name);
+                            Some(next)
+                        }
+                        Err(err) => {
+                            state.report(err);
+                            None
+                        }
                     }
-                    index
                 }
             };
             redraw = true;
@@ -236,9 +286,22 @@ pub(crate) fn run(hub: &Hub, project: Option<&str>) -> Result<i32> {
             displayed_shell = true;
             redraw = false;
         } else if let Some(index) = active {
+            let project = &sessions[index].entry;
+            let tabs: Vec<_> = sessions
+                .iter()
+                .enumerate()
+                .filter(|(_, session)| session.entry.id == project.id)
+                .map(|(position, _)| position)
+                .collect();
+            let selected = tabs
+                .iter()
+                .position(|&position| position == index)
+                .unwrap_or_default();
             let footer = format!(
-                " {}  ·  F2 Projects  ·  phub --help",
-                sessions[index].entry.name
+                " {}  [{}/{}]  F2 Projects  F3 New  F4 Next  F8 Close",
+                project.name,
+                selected + 1,
+                tabs.len()
             );
             sessions[index].draw(size, redraw, &footer)?;
             displayed_shell = true;
@@ -309,6 +372,33 @@ pub(crate) fn run(hub: &Hub, project: Option<&str>) -> Result<i32> {
                         state.select(&sessions[index].entry.name);
                         active = None;
                         redraw = true;
+                    } else if key.code == KeyCode::F(3) {
+                        let entry = sessions[index].entry.clone();
+                        match open_entry(hub, workspace.as_ref(), &mut sessions, entry, size, true)
+                        {
+                            Ok(next) => active = Some(next),
+                            Err(err) => {
+                                state.report(err);
+                                active = None;
+                            }
+                        }
+                        redraw = true;
+                    } else if key.code == KeyCode::F(4) {
+                        active = Some(
+                            (1..sessions.len())
+                                .map(|offset| (index + offset) % sessions.len())
+                                .find(|&next| sessions[next].entry.id == sessions[index].entry.id)
+                                .unwrap_or(index),
+                        );
+                        redraw = true;
+                    } else if key.code == KeyCode::F(8) {
+                        state.select(&sessions[index].entry.name);
+                        match close_tab(workspace.as_ref(), &mut sessions, index) {
+                            Ok(()) => workspace_refresh = Instant::now(),
+                            Err(err) => state.report(err),
+                        }
+                        active = None;
+                        redraw = true;
                     } else if let Err(err) = sessions[index].key(key) {
                         state.report(err);
                         sessions.remove(index);
@@ -358,6 +448,35 @@ pub(crate) fn run(hub: &Hub, project: Option<&str>) -> Result<i32> {
             return Ok(0);
         }
         redraw = true;
+        if let Some(apps) = &mut state.apps {
+            match key.code {
+                KeyCode::Esc => state.apps = None,
+                KeyCode::Up | KeyCode::Char('k') => apps.selection.select_previous(),
+                KeyCode::Down | KeyCode::Char('j') => apps.selection.select_next(),
+                KeyCode::Enter if size.0 >= 24 && size.1 >= 8 => {
+                    if let Some((name, _)) = apps
+                        .selection
+                        .selected()
+                        .and_then(|index| apps.items.get(index))
+                    {
+                        match workspace
+                            .as_ref()
+                            .context("Install tmux to launch background applications")
+                            .and_then(|workspace| {
+                                workspace.open_app(&apps.entry, hub.data_path(), name)
+                            }) {
+                            Ok(()) => {
+                                workspace_refresh = Instant::now();
+                                state.message = None;
+                            }
+                            Err(err) => state.report(err),
+                        }
+                    }
+                }
+                _ => {}
+            }
+            continue;
+        }
         if state.palette.is_some() {
             if key.code == KeyCode::Esc {
                 state.palette = None;
@@ -475,6 +594,18 @@ pub(crate) fn run(hub: &Hub, project: Option<&str>) -> Result<i32> {
                     }
                 }
             }
+            KeyCode::Char('a') if state.selected().is_some() => match state.resolve_selected(hub) {
+                Ok(entry) => state.submit(&mut jobs, Job::Apps(entry)),
+                Err(err) => state.report(err),
+            },
+            KeyCode::Char('t') if state.selected().is_some() => {
+                match state.resolve_selected(hub).and_then(|entry| {
+                    open_entry(hub, workspace.as_ref(), &mut sessions, entry, size, true)
+                }) {
+                    Ok(next) => active = Some(next),
+                    Err(err) => state.report(err),
+                }
+            }
             KeyCode::Enter => {
                 if let Some(name) = state.selected().map(|project| project.name.clone()) {
                     let result = (|| {
@@ -486,7 +617,8 @@ pub(crate) fn run(hub: &Hub, project: Option<&str>) -> Result<i32> {
                             }
                             return Ok(None);
                         }
-                        open_entry(&mut sessions, entry, size).map(Some)
+                        open_entry(hub, workspace.as_ref(), &mut sessions, entry, size, false)
+                            .map(Some)
                     })();
                     match result {
                         Ok(None) => {
@@ -516,22 +648,59 @@ fn submit_runtime(
     state.submit(jobs, Job::Runtime(action, entry));
 }
 
-fn open_shell(
+fn open_entry(
     hub: &Hub,
+    workspace: Option<&Workspace>,
     sessions: &mut Vec<Session>,
-    name: &str,
+    entry: ProjectEntry,
     size: (u16, u16),
+    new_tab: bool,
 ) -> Result<usize> {
-    open_entry(sessions, hub.resolve(Some(name), Path::new(""))?, size)
+    if let Some(workspace) = workspace {
+        let items = workspace.list()?;
+        for item in items
+            .into_iter()
+            .filter(|item| item.project == entry.id && item.app.is_none())
+        {
+            if !sessions
+                .iter()
+                .any(|session| session.workspace_name.as_deref() == Some(&item.name))
+            {
+                sessions.push(Session::attach(entry.clone(), workspace, item.name, size)?);
+            }
+        }
+        if !new_tab
+            && let Some(index) = sessions
+                .iter()
+                .position(|session| session.entry.id == entry.id)
+        {
+            return Ok(index);
+        }
+        let name = workspace.open_shell(&entry, hub.data_path(), size)?;
+        sessions.push(Session::attach(entry, workspace, name, size)?);
+    } else {
+        if !new_tab
+            && let Some(index) = sessions
+                .iter()
+                .position(|session| session.entry.id == entry.id)
+        {
+            return Ok(index);
+        }
+        sessions.push(Session::open(entry, size)?);
+    }
+    Ok(sessions.len() - 1)
 }
 
-fn open_entry(sessions: &mut Vec<Session>, entry: ProjectEntry, size: (u16, u16)) -> Result<usize> {
-    if let Some(index) = sessions.iter().position(|shell| shell.entry.id == entry.id) {
-        return Ok(index);
+fn close_tab(
+    workspace: Option<&Workspace>,
+    sessions: &mut Vec<Session>,
+    index: usize,
+) -> Result<()> {
+    if let (Some(workspace), Some(name)) = (workspace, &sessions[index].workspace_name) {
+        workspace.close(name)?;
     }
-    let index = sessions.len();
-    sessions.push(Session::open(entry, size)?);
-    Ok(index)
+    sessions.remove(index);
+    Ok(())
 }
 
 struct Window {
@@ -758,6 +927,9 @@ impl Confirmation {
 
 #[derive(Default)]
 struct Dashboard {
+    persistent: bool,
+    apps: Option<Apps>,
+    workspace_items: Vec<Item>,
     palette: Option<Palette>,
     projects: Vec<ProjectSummary>,
     selection: ListState,
@@ -769,16 +941,21 @@ struct Dashboard {
     pending_selection: Option<SelectionRequest>,
 }
 
+struct Apps {
+    entry: ProjectEntry,
+    items: Vec<(String, ExportedApp)>,
+    selection: ListState,
+}
+
 enum SelectionRequest {
     Focus(String),
     Registered(String),
-    Switch(String),
 }
 
 impl SelectionRequest {
     fn name(&self) -> &str {
         match self {
-            Self::Focus(name) | Self::Registered(name) | Self::Switch(name) => name,
+            Self::Focus(name) | Self::Registered(name) => name,
         }
     }
 }
@@ -848,10 +1025,7 @@ impl Dashboard {
                     Some(SelectionRequest::Registered(name)) if index.is_some() => {
                         Some((false, format!("{name} ready. Press Enter to open a shell.")))
                     }
-                    Some(SelectionRequest::Switch(name)) if index.is_some() => {
-                        Some((false, format!("Press Enter to open a shell for {name}.")))
-                    }
-                    Some(SelectionRequest::Registered(name) | SelectionRequest::Switch(name)) => {
+                    Some(SelectionRequest::Registered(name)) => {
                         Some((true, format!("{name} is no longer registered.")))
                     }
                     _ => self.message.take(),
@@ -891,6 +1065,7 @@ impl Dashboard {
                 format!("{operation} {}…", entry.name)
             }
             Job::Register(_) => "Saving project registration…".into(),
+            Job::Apps(_) => "Loading applications…".into(),
         };
         match jobs.submit(job) {
             None => self.message = Some((false, message)),
@@ -898,7 +1073,9 @@ impl Dashboard {
                 form.report(anyhow::anyhow!("Project operations are unavailable"));
                 self.form = Some(*form);
             }
-            Some(Job::Runtime(_, _)) => self.report("Project operations are unavailable"),
+            Some(Job::Runtime(_, _) | Job::Apps(_)) => {
+                self.report("Project operations are unavailable")
+            }
         }
     }
 
@@ -925,7 +1102,11 @@ fn confirm(frame: &mut Frame<'_>, action: Action, name: &str, base: Style, notic
             "Remove isolated HOME and runtime?",
             "Clean",
         ),
-        Action::Stop => ("Stop project", "Stop runtime and close its shells?", "Stop"),
+        Action::Stop => (
+            "Stop project",
+            "Stop the project, its terminals, apps and services?",
+            "Stop",
+        ),
         Action::Remove => return,
     };
     let mut lines = vec![Line::styled(title, notice.add_modifier(Modifier::BOLD))];
@@ -975,8 +1156,62 @@ fn render(frame: &mut Frame<'_>, state: &mut Dashboard, sessions: &[Session]) {
         palette.render(frame, area);
         return;
     }
+    if let Some(apps) = &mut state.apps {
+        let [title, list, footer] = Layout::vertical([
+            Constraint::Length(2),
+            Constraint::Min(1),
+            Constraint::Length(2),
+        ])
+        .areas(area);
+        frame.render_widget(
+            Paragraph::new(format!(" {} / Apps", apps.entry.name))
+                .style(Style::default().fg(TEXT).bg(SURFACE))
+                .wrap(Wrap { trim: false }),
+            title,
+        );
+        if apps.items.is_empty() {
+            frame.render_widget(
+                Paragraph::new("No apps. Add one with phub export-app.")
+                    .style(secondary)
+                    .wrap(Wrap { trim: true }),
+                list,
+            );
+        } else {
+            let items = apps.items.iter().map(|(name, app)| {
+                ListItem::new(format!(
+                    "{}  [{}]",
+                    app.label,
+                    app_state(&state.workspace_items, &apps.entry.id, name)
+                ))
+            });
+            frame.render_stateful_widget(
+                List::new(items)
+                    .highlight_symbol("› ")
+                    .highlight_style(Style::default().fg(BACKGROUND).bg(SELECTION)),
+                list,
+                &mut apps.selection,
+            );
+        }
+        let hint = state
+            .message
+            .as_ref()
+            .map_or("[Enter] Start   [Esc] Back", |(_, message)| {
+                message.as_str()
+            });
+        frame.render_widget(
+            Paragraph::new(hint)
+                .style(if state.message.is_some() {
+                    notice
+                } else {
+                    secondary
+                })
+                .wrap(Wrap { trim: true }),
+            footer,
+        );
+        return;
+    }
     let wide = area.width >= 76;
-    let mut bottom = action_rows(area, state.selected().is_some());
+    let mut bottom = action_rows(area, state.selected().is_some(), state.persistent);
     let action_rows = u16::try_from(bottom.len()).unwrap_or(u16::MAX);
     let message = state
         .message
@@ -1069,9 +1304,21 @@ fn render(frame: &mut Frame<'_>, state: &mut Dashboard, sessions: &[Session]) {
     }
 
     if let Some(project) = state.selected() {
-        let open = sessions
+        let open = state
+            .workspace_items
             .iter()
-            .filter(|session| session.entry.name == project.name)
+            .filter(|item| item.project == project.id && item.app.is_none())
+            .count()
+            + sessions
+                .iter()
+                .filter(|session| {
+                    session.entry.id == project.id && session.workspace_name.is_none()
+                })
+                .count();
+        let apps = state
+            .workspace_items
+            .iter()
+            .filter(|item| item.project == project.id && item.app.is_some() && !item.failed)
             .count();
         let mut lines = vec![
             Line::styled(project.name.as_str(), base.add_modifier(Modifier::BOLD)),
@@ -1080,6 +1327,18 @@ fn render(frame: &mut Frame<'_>, state: &mut Dashboard, sessions: &[Session]) {
                 Span::raw(&project.state),
             ]),
         ];
+        if open > 0 {
+            lines.push(Line::from(vec![
+                Span::styled("Shells   ", secondary),
+                Span::raw(format!("{open} open")),
+            ]));
+        }
+        if apps > 0 {
+            lines.push(Line::from(format!("Apps     {apps} running")));
+        }
+        for (name, service) in &project.services {
+            lines.push(Line::from(format!("Service  {name} [{service}]")));
+        }
         if let Some(image) = &project.image {
             lines.push(Line::from(vec![
                 Span::styled("Image    ", secondary),
@@ -1090,12 +1349,6 @@ fn render(frame: &mut Frame<'_>, state: &mut Dashboard, sessions: &[Session]) {
             lines.push(Line::from(vec![
                 Span::styled("Template ", secondary),
                 Span::raw(template),
-            ]));
-        }
-        if open > 0 {
-            lines.push(Line::from(vec![
-                Span::styled("Shells   ", secondary),
-                Span::raw(format!("{open} open")),
             ]));
         }
         if let Some(error) = &project.config_error {
@@ -1120,7 +1373,7 @@ fn render(frame: &mut Frame<'_>, state: &mut Dashboard, sessions: &[Session]) {
     frame.render_widget(Paragraph::new(bottom).wrap(Wrap { trim: true }), footer);
 }
 
-fn action_rows(area: Rect, has_project: bool) -> Vec<Line<'static>> {
+fn action_rows(area: Rect, has_project: bool, persistent: bool) -> Vec<Line<'static>> {
     let key = Style::default().fg(SELECTION).add_modifier(Modifier::BOLD);
     let label = Style::default().fg(SECONDARY);
     let remove = Style::default().fg(WARNING);
@@ -1130,12 +1383,14 @@ fn action_rows(area: Rect, has_project: bool) -> Vec<Line<'static>> {
         ("n", "New", false),
         ("i", "Register", false),
         ("Enter", "Shell", true),
-        ("s", "Stop", true),
+        ("t", "New tab", true),
+        ("a", "Apps", true),
+        ("s", "Stop project", true),
         ("c", "Clean", true),
         ("d", "Remove", true),
         ("r", "Refresh", false),
         (":", "Commands", false),
-        ("Esc", "Quit", false),
+        ("q", if persistent { "Detach" } else { "Quit" }, false),
     ];
     for (shortcut, name, needs_project) in actions {
         if needs_project && !has_project {
@@ -1200,6 +1455,7 @@ mod tests {
                     image: Some("ubuntu".into()),
                     config_error: None,
                     state: "running".into(),
+                    services: Default::default(),
                     home_bytes: None,
                 }],
                 ..Default::default()
@@ -1265,11 +1521,12 @@ mod tests {
                 image: None,
                 config_error: None,
                 state: "running".into(),
+                services: Default::default(),
                 home_bytes: None,
             }],
             message: Some((false, "Refreshing projects…".into())),
             refresh_error: Some("Podman is unavailable".into()),
-            pending_selection: Some(SelectionRequest::Switch("beta".into())),
+            pending_selection: Some(SelectionRequest::Focus("beta".into())),
             ..Default::default()
         };
         assert!(state.update(

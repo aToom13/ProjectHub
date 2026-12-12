@@ -28,9 +28,16 @@ if [ "${PHUB_SHELL_MODE:-}" != dashboard ]; then
     printf '%s\n' 'Project shell controls are available in phub tui. Run host commands from a host terminal.' >&2
     exit 2
 fi
+emit_control() {
+    if [ "${PHUB_TMUX:-}" = 1 ]; then
+        printf '\033Ptmux;\033\033]777;projecthub;%s\007\033\\' "$1"
+    else
+        printf '\033]777;projecthub;%s\007' "$1"
+    fi
+}
 case "$#:${1:-}" in
     1:tui|1:close|1:stop|1:list)
-        printf '\033]777;projecthub;%s\007' "$1"
+        emit_control "$1"
         ;;
     2:shell|2:switch)
         case "$2" in
@@ -45,7 +52,7 @@ case "$#:${1:-}" in
             printf '%s\n' 'Project names must be at most 48 characters.' >&2
             exit 2
         fi
-        printf '\033]777;projecthub;switch;%s\007' "$2"
+        emit_control "switch;$2"
         ;;
     *) printf '%s\n' 'Run phub --help for shell controls.' >&2; exit 2 ;;
 esac

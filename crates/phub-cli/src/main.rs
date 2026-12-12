@@ -1,9 +1,11 @@
 //! Command-line interface for ProjectHub.
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
+mod mcp;
 mod project_options;
 mod terminal_session;
 mod tui;
+mod workspace;
 
 use std::{
     env,
@@ -11,7 +13,7 @@ use std::{
     io::{self, IsTerminal, Write},
     os::unix::process::ExitStatusExt,
     path::{Path, PathBuf},
-    process::ExitCode,
+    process::{self, ExitCode},
 };
 
 use anyhow::{Context, Result, bail};
@@ -31,9 +33,11 @@ use projecthub_core::{
 use project_options::{LocalOptions, ShellOptions, base_parser, package_parser, value_name};
 
 const DASHBOARD_SHELL: &str = "dashboard-shell";
+const DASHBOARD_APP: &str = "dashboard-app";
 
 #[derive(Parser)]
 #[command(
+    name = "phub",
     version,
     about = "Manage isolated Linux project environments with rootless Podman"
 )]
@@ -104,7 +108,7 @@ enum Command {
     Stop(Target),
     /// Recreate the container from the current configuration, preserving the isolated home
     Apply(Removal),
-    /// Open the project in a host editor
+    /// Open the project in a host editor or attach VS Code to its container
     Code {
         #[command(flatten)]
         target: Target,
@@ -114,6 +118,9 @@ enum Command {
         /// Merge a ProjectHub terminal profile into .vscode/settings.json
         #[arg(long)]
         terminal_profile: bool,
+        /// Attach VS Code Dev Containers to the running rootless Podman container
+        #[arg(long, conflicts_with = "terminal_profile")]
+        attach_podman: bool,
     },
     /// Create an executable wrapper for a language server inside the project
     LspShim {
@@ -213,8 +220,25 @@ enum Command {
         #[command(flatten)]
         settings: LocalOptions,
     },
+    /// Launch or list the project's desktop applications
+    App {
+        #[command(subcommand)]
+        command: AppCommand,
+    },
     /// Check Podman, permissions, graphics and desktop connections
     Doctor,
+    /// Update an installation made with ProjectHub setup
+    #[command(long_flag = "update")]
+    Update,
+    /// Uninstall ProjectHub while keeping user projects and data
+    #[command(long_flag = "remove")]
+    Remove {
+        /// Confirm removal without prompting
+        #[arg(long, short)]
+        yes: bool,
+    },
+    /// Serve ProjectHub tools to a local MCP client over standard input and output
+    Mcp,
     /// Manage projects in the interactive dashboard
     Tui {
         /// Open a project shell immediately in this terminal
@@ -223,6 +247,20 @@ enum Command {
     },
     #[command(name = DASHBOARD_SHELL, hide = true)]
     DashboardShell { name: String, id: String },
+    #[command(name = DASHBOARD_APP, hide = true)]
+    DashboardApp {
+        name: String,
+        id: String,
+        app: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum AppCommand {
+    /// Start a registered application in the background
+    Launch { project: String, app: String },
+    /// List registered applications and their runtime status
+    List(Target),
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -328,7 +366,11 @@ fn main() -> ExitCode {
                 .nth(1)
                 .is_some_and(|arg| arg == DASHBOARD_SHELL)
             {
-                eprint!("\x1b]777;projecthub;launcher-error\x07");
+                if env::var_os("PROJECTHUB_TMUX").as_deref() == Some(std::ffi::OsStr::new("1")) {
+                    eprint!("\x1bPtmux;\x1b\x1b]777;projecthub;launcher-error\x07\x1b\\");
+                } else {
+                    eprint!("\x1b]777;projecthub;launcher-error\x07");
+                }
             }
             // Downstream consumers can close a pipeline early (for example, head).
             if err
@@ -348,13 +390,29 @@ fn main() -> ExitCode {
 }
 
 fn run() -> Result<i32> {
-    let argv: Vec<OsString> = env::args_os().collect();
+    let mut argv: Vec<OsString> = env::args_os().collect();
+    if argv.len() == 1 {
+        argv.push(if io::stdin().is_terminal() && io::stdout().is_terminal() {
+            "tui".into()
+        } else {
+            "--help".into()
+        });
+    }
     let direct_run = argv
         .iter()
         .skip(2)
         .find(|arg| *arg != "--root")
         .is_some_and(|arg| arg == "--");
     let cli = Cli::parse_from(argv);
+    match cli.command {
+        Command::Update => return maintenance("--update", false),
+        Command::Remove { yes } => return maintenance("--remove", yes),
+        _ => {}
+    }
+    if matches!(cli.command, Command::Mcp) {
+        mcp::run()?;
+        return Ok(0);
+    }
     let stdout = io::stdout();
     let mut out = stdout.lock();
     if matches!(cli.command, Command::Doctor) {
@@ -503,6 +561,36 @@ fn run() -> Result<i32> {
             }
             return Ok(hub.dashboard_shell(&entry, false, output)?);
         }
+        Command::DashboardApp { name, id, app } => {
+            let entry = resolve(Some(&name))?;
+            if entry.id != id {
+                bail!("Project {name} was replaced. Refresh the dashboard.");
+            }
+            return Ok(hub.run_exported_app(&entry, &app, output)?);
+        }
+        Command::App { command } => match command {
+            AppCommand::Launch { project, app } => {
+                let entry = resolve(Some(&project))?;
+                if !hub.exported_apps(&entry)?.contains_key(&app) {
+                    bail!("No exported application named {app}");
+                }
+                let workspace = workspace::Workspace::open(hub.data_path())?
+                    .context("Install tmux to launch background applications")?;
+                workspace.open_app(&entry, hub.data_path(), &app)?;
+                writeln!(out, "Started {app} for {project}")?;
+            }
+            AppCommand::List(target) => {
+                let entry = resolve(target.name.as_deref())?;
+                let running = workspace::Workspace::open(hub.data_path())?
+                    .map(|workspace| workspace.list())
+                    .transpose()?
+                    .unwrap_or_default();
+                for (name, app) in hub.exported_apps(&entry)? {
+                    let state = workspace::app_state(&running, &entry.id, &name);
+                    writeln!(out, "{name}  {state}  {}", app.label)?;
+                }
+            }
+        },
         Command::Run { root, words } => {
             let (name, root, args) =
                 run_target(direct_run, root, &words, |name| Ok(hub.has_project(name)?))?;
@@ -561,7 +649,7 @@ fn run() -> Result<i32> {
                 writeln!(out, "{label:11}  {value}")?;
             }
             let drift = if status.drift {
-                "Configuration changed; run phub apply"
+                "Configuration or build context changed; run phub apply"
             } else {
                 "No"
             };
@@ -570,6 +658,7 @@ fn run() -> Result<i32> {
         Command::Stop(args) => {
             let entry = resolve(args.name.as_deref())?;
             hub.stop(&entry)?;
+            workspace::close_project(&hub, &entry)?;
             writeln!(out, "Stopped {}", entry.name)?;
         }
         Command::Apply(args) => {
@@ -582,14 +671,19 @@ fn run() -> Result<i32> {
                 return Ok(1);
             }
             hub.apply(&entry, output)?;
+            workspace::close_project(&hub, &entry)?;
             writeln!(out, "Applied configuration for {}", entry.name)?;
         }
         Command::Code {
             target,
             editor,
             terminal_profile,
+            attach_podman,
         } => {
             let entry = resolve(target.name.as_deref())?;
+            if attach_podman {
+                return Ok(hub.attach_podman(&entry, editor.into(), output)?);
+            }
             return Ok(hub.code(&entry, editor.into(), terminal_profile, output)?);
         }
         Command::LspShim { target, program } => {
@@ -719,9 +813,11 @@ fn run() -> Result<i32> {
             }
             if delete {
                 hub.delete(&entry)?;
+                workspace::close_project(&hub, &entry)?;
                 writeln!(out, "Deleted {}", entry.name)?;
             } else {
                 hub.clean_with_image(&entry, prune_image)?;
+                workspace::close_project(&hub, &entry)?;
                 writeln!(
                     out,
                     "Cleaned {}. Project files kept at {}",
@@ -775,9 +871,30 @@ fn run() -> Result<i32> {
                 if protected { "Enabled" } else { "Disabled" }
             )?;
         }
-        Command::Doctor | Command::Tui { .. } => {}
+        Command::Doctor
+        | Command::Tui { .. }
+        | Command::Mcp
+        | Command::Update
+        | Command::Remove { .. } => {}
     }
     Ok(0)
+}
+
+fn maintenance(action: &str, yes: bool) -> Result<i32> {
+    let mut command = process::Command::new("bash");
+    command.args([
+        "-c",
+        include_str!("../../../setup.sh"),
+        "phub setup",
+        action,
+    ]);
+    if yes {
+        command.arg("--yes");
+    }
+    let status = command.status().context("Run ProjectHub setup with Bash")?;
+    Ok(status
+        .code()
+        .unwrap_or_else(|| 128 + status.signal().unwrap_or(1)))
 }
 
 fn cwd() -> Result<PathBuf> {
@@ -959,6 +1076,7 @@ mod tests {
             image: Some("ubuntu".into()),
             config_error: None,
             state: "running".into(),
+            services: Default::default(),
             home_bytes: Some(u64::MAX),
         };
         let mut wide = Vec::new();

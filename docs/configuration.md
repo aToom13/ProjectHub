@@ -73,7 +73,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends git \
     && rm -rf /var/lib/apt/lists/*
 ```
 
-Specify workspace-relative build paths. The builder validates the context and Containerfile, fingerprints build inputs, respects ignore rules, and excludes ProjectHub recovery files. `phub apply` prepares the selected image before removing the current runtime. Ordinary shell commands can report drift while still using the existing runtime. Keep build credentials out of YAML and build arguments.
+Specify workspace-relative build paths. ProjectHub checks the Containerfile, build arguments, and local context when reporting drift. The scan covers included paths, file contents, permissions, and symbolic link targets. It uses `.containerignore` when present and falls back to `.dockerignore`, including ordered `!` rules. ProjectHub adds its recovery-file exclusions to the rules passed to Podman. Use a dedicated build context to keep generated files out of the scan and image.
+
+Run `phub apply NAME` to rebuild and record the current fingerprint. It prepares the image before removing the current runtime and keeps the isolated home and configured service volumes. Existing builds with the previous fingerprint will report drift once until reapplied. Archives created with the previous fingerprint can still be restored. Ordinary shell commands can report drift while using the existing runtime. Keep build credentials out of YAML and build arguments.
 
 ## Services
 

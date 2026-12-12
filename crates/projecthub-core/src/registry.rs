@@ -19,7 +19,7 @@ use crate::{
 };
 
 /// A registered workspace and its stable environment identity.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProjectEntry {
     /// Eight-character local project ID.

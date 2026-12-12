@@ -90,6 +90,7 @@ impl vt100::Callbacks for ShellCallbacks {
 
 pub(crate) struct Session<T = ProjectEntry> {
     pub(crate) entry: T,
+    pub(crate) workspace_name: Option<String>,
     master: Box<dyn MasterPty + Send>,
     child: Box<dyn Child + Send + Sync>,
     input: SyncSender<Zeroizing<Vec<u8>>>,
@@ -105,6 +106,17 @@ impl Session {
         let mut cmd = CommandBuilder::new(env::current_exe().context("Find phub executable")?);
         cmd.args([DASHBOARD_SHELL, &entry.name, &entry.id]);
         Self::spawn(entry, cmd, size)
+    }
+
+    pub(crate) fn attach(
+        entry: ProjectEntry,
+        workspace: &crate::workspace::Workspace,
+        name: String,
+        size: (u16, u16),
+    ) -> Result<Self> {
+        let mut session = Self::spawn(entry, workspace.attach(&name), size)?;
+        session.workspace_name = Some(name);
+        Ok(session)
     }
 }
 
@@ -163,6 +175,7 @@ impl<T> Session<T> {
             .context("Start project shell")?;
         Ok(Self {
             entry,
+            workspace_name: None,
             child,
             input,
             master: pair.master,

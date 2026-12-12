@@ -134,6 +134,35 @@ impl<R: CommandRunner> Hub<R> {
         self.read_exports(entry)
     }
 
+    /// Run a registered desktop application's command in the current project.
+    ///
+    /// # Errors
+    /// Returns locator, invalid launcher, or runtime errors.
+    pub fn run_exported_app(
+        &self,
+        entry: &ProjectEntry,
+        name: &str,
+        notify: impl Fn(&str),
+    ) -> Result<i32, CoreError> {
+        let command = {
+            let _lock = self.lock_project(entry)?;
+            let apps = self.read_exports(entry)?;
+            let app = apps
+                .get(name)
+                .ok_or_else(|| invalid(format!("No exported application named {name}")))?;
+            if !launcher_metadata(&app.desktop)?.is_some_and(|metadata| metadata.is_file()) {
+                return Err(invalid(
+                    "Application launcher is missing or is not a regular file",
+                ));
+            }
+            verify_launcher(&app.desktop, entry)?;
+            let text = fs::read_to_string(&app.desktop)
+                .map_err(|err| io_error("Read application launcher", &app.desktop, err))?;
+            launcher_args(&text, entry, name)?
+        };
+        self.execute(entry, false, false, &command, notify)
+    }
+
     /// Delete one launcher and its managed icon.
     ///
     /// # Errors
@@ -388,6 +417,30 @@ fn desktop_entry(
     Ok(text)
 }
 
+fn launcher_args(text: &str, entry: &ProjectEntry, name: &str) -> Result<Vec<String>, CoreError> {
+    let error = || invalid("Application launcher has changed. Run phub export-app again.");
+    let exec = text
+        .lines()
+        .find_map(|line| line.strip_prefix("Exec="))
+        .ok_or_else(error)?;
+    // Reverse the desktop string escaping and the literal percent encoding used by exec_word.
+    let exec = exec.replace("\\\\", "\\");
+    let words = shell_words::split(&exec).map_err(|_| error())?;
+    if let [env, data, _, run, project, separator, program, args @ ..] = words.as_slice()
+        && env == "/usr/bin/env"
+        && data.starts_with("PROJECTHUB_DATA_DIR=")
+        && run == "run"
+        && project == &entry.name
+        && separator == "--"
+        && app_name(program)? == name
+    {
+        let mut command = vec![program.replace("%%", "%")];
+        command.extend(args.iter().map(|arg| arg.replace("%%", "%")));
+        return Ok(command);
+    }
+    Err(error())
+}
+
 fn exec_word(word: &str) -> Result<String, CoreError> {
     if word.chars().any(char::is_control) {
         return Err(invalid(
@@ -436,6 +489,39 @@ mod tests {
         fn run_streaming(&self, _program: &str, _args: &[String]) -> Result<i32, CoreError> {
             Err(invalid("Unexpected streaming command in cleanup"))
         }
+    }
+
+    #[test]
+    fn registered_command_preserves_literal_arguments() {
+        let root = tempfile::tempdir().unwrap();
+        let hub = Hub::with_runner(AbsentRuntime, root.path(), &root.path().join("data")).unwrap();
+        let entry = hub
+            .create(
+                "robot",
+                &root.path().join("work"),
+                &Default::default(),
+                |_| {},
+            )
+            .unwrap();
+        let args = strings([r#"a b \ "$HOME" `echo` %f"#, ""]);
+        let text = desktop_entry(
+            &entry,
+            &AppOptions {
+                program: "/workspace/viewer",
+                args: &args,
+                label: None,
+                icon: None,
+            },
+            "/usr/bin/phub",
+            hub.data_path(),
+            "Viewer",
+            None,
+        )
+        .unwrap();
+        let mut expected = vec!["/workspace/viewer".to_owned()];
+        expected.extend(args);
+        assert_eq!(launcher_args(&text, &entry, "viewer").unwrap(), expected);
+        assert!(launcher_args(&text, &entry, "other").is_err());
     }
 
     #[test]

@@ -2,7 +2,10 @@
 
 use std::{
     env, fs, io,
-    os::unix::fs::PermissionsExt,
+    os::unix::{
+        fs::{FileTypeExt, MetadataExt, PermissionsExt},
+        net::UnixStream,
+    },
     path::{Path, PathBuf},
 };
 
@@ -77,6 +80,67 @@ impl<R: CommandRunner> Hub<R> {
             .run_streaming(editor.executable(), &strings([path]))
     }
 
+    /// Open the project in VS Code using its Dev Containers extension and rootless Podman.
+    ///
+    /// # Errors
+    /// Returns extension discovery, socket, startup or launch errors.
+    pub fn attach_podman(
+        &self,
+        entry: &ProjectEntry,
+        editor: Editor,
+        notify: impl Fn(&str),
+    ) -> Result<i32, CoreError> {
+        if !matches!(editor, Editor::Code) {
+            return Err(invalid("--attach-podman requires Visual Studio Code"));
+        }
+        let extensions = self
+            .runner
+            .run_capture("code", &strings(["--list-extensions"]))?
+            .checked("List VS Code extensions")?;
+        if !extensions.stdout.lines().any(|line| {
+            line.trim()
+                .eq_ignore_ascii_case("ms-vscode-remote.remote-containers")
+        }) {
+            return Err(invalid(
+                "Install the Microsoft Dev Containers extension in Visual Studio Code first",
+            ));
+        }
+        let runtime = env::var_os("XDG_RUNTIME_DIR")
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+            .ok_or_else(|| {
+                invalid("XDG_RUNTIME_DIR must name the rootless Podman runtime directory")
+            })?;
+        let socket = runtime.join("podman/podman.sock");
+        if !socket.exists() {
+            notify("Starting the rootless Podman user socket");
+            self.runner
+                .run_capture("systemctl", &strings(["--user", "start", "podman.socket"]))?
+                .checked("Start rootless Podman socket")?;
+        }
+        let meta = fs::symlink_metadata(&socket)
+            .map_err(|err| io_error("Inspect rootless Podman socket", &socket, err))?;
+        if !meta.file_type().is_socket() || meta.uid() != rustix::process::getuid().as_raw() {
+            return Err(invalid(
+                "The Podman socket must be owned by the current user",
+            ));
+        }
+        UnixStream::connect(&socket)
+            .map_err(|err| io_error("Connect to rootless Podman socket", &socket, err))?;
+        let uri = {
+            let _lock = self.lock_project(entry)?;
+            let config = self.load_config(entry)?;
+            self.ensure_started(entry, &config, &mut self.host()?, &notify)?;
+            attached_container_uri(
+                &entry.container_name,
+                mount_path(&socket)?,
+                mount_path(&config.workspace.container_path)?,
+            )
+        };
+        self.runner
+            .run_streaming("code", &strings(["--new-window", "--folder-uri", &uri]))
+    }
+
     /// Install a language server wrapper in the project's isolated environment.
     ///
     /// # Errors
@@ -132,6 +196,26 @@ impl<R: CommandRunner> Hub<R> {
         result.checked("Find container executable")?;
         Ok(())
     }
+}
+
+fn attached_container_uri(container: &str, socket: &str, workspace: &str) -> String {
+    let authority = serde_json::json!({
+        "containerName": container,
+        "settings": { "host": format!("unix://{socket}") }
+    })
+    .to_string();
+    let mut uri = String::from("vscode-remote://attached-container+");
+    for byte in authority.bytes() {
+        uri.push_str(&format!("{byte:02x}"));
+    }
+    for byte in workspace.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~' | b'/') {
+            uri.push(char::from(byte));
+        } else {
+            uri.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    uri
 }
 
 pub(super) fn app_name(program: &str) -> Result<&str, CoreError> {
@@ -253,6 +337,30 @@ fn merge_profile(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn attached_container_uri_keeps_custom_workspace_path_and_rootless_endpoint() {
+        let uri = attached_container_uri(
+            "phub-example",
+            "/run/user/1000/podman/podman.sock",
+            "/src/my project",
+        );
+        let authority = uri
+            .strip_prefix("vscode-remote://attached-container+")
+            .unwrap()
+            .strip_suffix("/src/my%20project")
+            .unwrap();
+        let decoded: Vec<u8> = (0..authority.len())
+            .step_by(2)
+            .map(|offset| u8::from_str_radix(&authority[offset..offset + 2], 16).unwrap())
+            .collect();
+        let data: serde_json::Value = serde_json::from_slice(&decoded).unwrap();
+        assert_eq!(data["containerName"], "phub-example");
+        assert_eq!(
+            data["settings"]["host"],
+            "unix:///run/user/1000/podman/podman.sock"
+        );
+    }
 
     #[test]
     fn profile_retains_jsonc_comments_external_settings_and_existing_default() {
