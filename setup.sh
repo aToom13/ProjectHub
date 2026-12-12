@@ -167,6 +167,10 @@ done
 
 umask 077
 lock_installation
+if [[ "$mode" == update ]]; then
+    owned_link && [[ -x "$binary" && ! -L "$binary" ]] ||
+        fail 'ProjectHub was removed during setup. Run setup to install it.'
+fi
 mkdir -p -- "$bin_dir"
 if [[ -e "$launcher" || -L "$launcher" ]]; then
     owned_link || fail "Another executable or symlink is already at $launcher."
