@@ -1,99 +1,67 @@
-# ProjectHub (`phub`)
+# ProjectHub
 
-**Linux üzerinde donanım, GPU, GUI ve ağ portlarına kayıpsız erişen; sıfır kalıntıyla silinebilen izole proje çalışma ortamları yöneticisi.**
+ProjectHub (`phub`) runs Linux development environments in rootless Podman. Each project keeps its source files in a normal host directory and gets a separate container home for tools, caches, and configuration. Use the command line for automation or the terminal dashboard to manage several projects and their interactive shells.
 
----
+ProjectHub supports local OCI images, Containerfile builds, application provisioning, service containers, desktop and device integration, and portable project archives.
 
-## 1. Problem Tanımı ve Temel Fikir
+## Requirements
 
-Geliştirme yaparken (özellikle **ROS 2**, **Gazebo**, **CUDA/OpenGL/Vulkan 3D render**, **Python sistem bağımlılıkları**, **veritabanları** veya farklı Linux dağıtımlarının paketlerini gerektiren projelerde) klasik araçlar iki uçta sıkışır:
+- Linux and a regular user account with working rootless Podman.
+- The `crun` OCI runtime for supplementary host group access.
+- Rust 1.100 or later to build from source.
+- Foot or Kitty for their respective terminal options. The integrated terminal uses the current terminal.
+- `curl` and `tar` on the host for automatic Fastfetch installation on supported glibc images.
 
-1. **Ana işletim sistemine doğrudan kurmak:** Sistem kısa sürede `apt`/`pacman`/`pip`/`npm` paketleri, `~/.cache`, `~/.ros`, `~/.local` artıkları ve kütüphane çakışmalarıyla kirlenir. Projeyi bitirip sildiğinde bile bu bağımlılıklar bilgisayarda kalır.
-2. **Sanal Makine (VM) kullanmak:** İzolasyon tamdır ama GPU 3D render, USB/seri port erişimi, düşük gecikmeli ses/ekran paylaşımı ve host portları ağır sanallaştırma katmanı yüzünden verimsiz veya kurulumu zahmetlidir.
-
-**ProjectHub** bu ikisi arasındaki boşluğu doldurur:
-- Arka planda sanal makine değil **rootless Podman (OCI konteyner)** çalıştırır; çekirdek (Linux kernel) doğrudan paylaşılır.
-- GPU (`/dev/dri`, NVIDIA CDI), X11/Wayland GUI pencereleri, PipeWire/PulseAudio ses, USB/seri portlar ve `localhost` portları doğrudan proje ortamına bağlanır.
-- Her projenin yalnızca **kendi proje klasörü** içeri bağlanır; `$HOME` dizini ana kullanıcı ev dizininden tamamen yalıtılır.
-- Projeyi sıfırladığında veya sildiğinde ana işletim sisteminde **tek bir dosya veya paket kalmaz**.
-
----
-
-## 2. Değişmez Tasarım İlkeleri (Core Invariants)
-
-Proje büyüdükçe kodun dağılmaması ve "hızlı yazılmış ama kırılgan" bir yapıya dönüşmemesi için aşağıdaki kurallar tüm fazlarda bağlayıcıdır:
-
-1. **Çekirdek Mantık Tek Yerde Yaşar (`projecthub-core`):** CLI (`phub-cli`), ilerideki TUI ve Faz 3'teki Tauri masaüstü uygulaması asla doğrudan `podman` komutu çağırmaz veya `projecthub.yaml` parse etmez. Tüm iş mantığı `projecthub-core` crate'i içindedir.
-2. **Sıfır Ana Sistem Sızıntısı (No Host Home Pollution):** Ana kullanıcının `/home/<user>` dizini konteynere **asla** bütün olarak bağlanmaz. Konteyner içi `$HOME`, `~/.local/share/projecthub/envs/<id>/home` dizinine yönlendirilir.
-3. **İki Aşamalı Güvenli Yaşam Döngüsü:**
-   - `clean` (ortam sıfırlama): Konteyner + izole `$HOME` silinir, **kullanıcının proje kodları ve `projecthub.yaml` dosyası korunur**.
-   - `delete` (tam silme): Açık onay sonrası hem ortam hem proje klasörü tamamen silinir.
-4. **Deklaratif Tekrar Üretilebilirlik:** Ortamın neye dayandığı (`image`, `capabilities`, `devices`, `env`, `setup`) proje kökündeki `projecthub.yaml` dosyasında yaşar. Ortam tamamen silinse bile `phub shell` ile aynı konfigürasyondan yeniden ayağa kalkar.
-5. **Yan Etkisiz Test Edilebilirlik:** Podman ve dosya sistemi algılaması trait soyutlamaları (`CommandRunner`, `HostEnvironment`) arkasındadır. Sistemde Podman çalıştırmadan tüm argüman üretimi ve yaşam döngüsü senaryoları birim testleriyle doğrulanır.
-
----
-
-## 3. Faz Yol Haritası ve Doküman Dizini
-
-| Doküman | Kapsam | Odak |
-| :--- | :--- | :--- |
-| [ARCHITECTURE.md](file:///home/atom13/Projeler/ProjectHub/ARCHITECTURE.md) | Mimari Karar Kayıtları (ADR) & Linux/Podman Teknik Referansı | UID/GID, subuid temizliği, X11/Wayland, GPU DRI/CDI, ROS 2 DDS/SHM |
-| [Faz1.md](file:///home/atom13/Projeler/ProjectHub/Faz1.md) | **Faz 1:** Çekirdek Motor (`projecthub-core`) & `phub` CLI MVP | Workspace, YAML şeması, bootstrap, CLI komutları, mock + canlı testler |
-| [Faz2.md](file:///home/atom13/Projeler/ProjectHub/Faz2.md) | **Faz 2:** Geliştirici Deneyimi, Donanım & Tekrar Üretilebilirlik | `phub code`, `.desktop` kısayolları, USB cihaz sihirbazı, snapshot/lockfile, TUI |
-| [Faz3.md](file:///home/atom13/Projeler/ProjectHub/Faz3.md) | **Faz 3:** Tauri v2 Masaüstü GUI & Paketleme | IPC kontratı, gömülü PTY terminal, canlı telemetri, system tray, dağıtım |
-
----
-
-## 4. Hedef Klasör Yapısı (Faz 1 Sonunda)
-
-```text
-ProjectHub/
-├── Cargo.toml                  # Cargo workspace kök tanımı
-├── README.md                   # Proje özeti ve yol haritası
-├── ARCHITECTURE.md             # ADR'ler ve düşük seviye Linux/Podman detayları
-├── Faz1.md                     # Faz 1 ayrıntılı mühendislik şartnamesi
-├── Faz2.md                     # Faz 2 ayrıntılı mühendislik şartnamesi
-├── Faz3.md                     # Faz 3 ayrıntılı mühendislik şartnamesi
-└── crates/
-    ├── projecthub-core/        # Çekirdek kütüphane (Faz 1, 2, 3 ortak motor)
-    │   ├── Cargo.toml
-    │   └── src/
-    │       ├── lib.rs
-    │       ├── error.rs
-    │       ├── config.rs
-    │       ├── templates.rs
-    │       ├── registry.rs
-    │       ├── probe.rs
-    │       ├── podman_spec.rs
-    │       ├── runner.rs
-    │       └── lifecycle.rs
-    └── phub-cli/               # Komut satırı arayüzü (`phub`)
-        ├── Cargo.toml
-        └── src/
-            └── main.rs
-```
-
-## 5. Çalıştırma
-
-Linux, rootless Podman, `crun` ve Rust 1.100 gerekir. Podman, host cihazlarına
-erişim için ek kullanıcı gruplarını `crun` ile korur.
+## Install and start
 
 ```sh
-cargo install --path crates/phub-cli --locked
+git clone https://github.com/aToom13/ProjectHub.git
+cd ProjectHub
+cargo install --locked --path crates/phub-cli
 phub doctor
-phub create drone-sim --template ros2-jazzy
-phub shell drone-sim
-phub run drone-sim -- ros2 pkg list
-phub list
 ```
 
-`--image` ile şablonun taban imajı değiştirilirse şablona özgü kurulum
-komutları atlanır.
+Ensure Cargo's binary directory is on your `PATH`, typically `~/.cargo/bin`.
 
-Mevcut bir proje dizinini kaydetmek için o dizinde `phub init` çalıştırın.
-`phub clean` konteyneri ve izole ev dizinini siler, proje dosyalarını korur.
-`phub delete` proje klasörünü de kaldırır. Podman imaj önbelleği
-projeler arasında paylaşılır.
+```sh
+phub catalog --os ubuntu-24.04
+phub create demo --os ubuntu-24.04 --package python-3.12 --package git --no-start
+phub shell demo
+```
 
-Varsayılan kayıt dizini `~/.local/share/projecthub` yoludur. Ayrı bir
-kayıt dizini için `PROJECTHUB_DATA_DIR` değişkenine mutlak bir yol verin.
+The first shell starts the container and installs the selected software. It reports progress while preparing the image, account, and tools. Run `exit` to close the shell. Use `phub stop demo` to stop the container.
+
+You can also register an existing directory with `phub init --path ./my-project` or open the dashboard with `phub tui`. In the dashboard, press `n` to create a project, `Enter` to open its shell, or `:` to open the command menu.
+
+## Common workflows
+
+| Task | Command |
+| --- | --- |
+| Inspect a project | `phub status demo` |
+| List projects for a script | `phub list --json` |
+| Run a project command | `phub run demo -- python3 --version` |
+| Choose a shell and terminal | `phub settings demo --shell fish --terminal foot` |
+| Open managed sessions from the CLI | `phub shell demo --workspace` |
+| Apply changes to the project configuration | `phub apply demo` |
+| Save an installed environment | `phub snapshot demo --tag baseline` |
+| Create a portable archive | `phub export demo --snapshot baseline --output demo.phub.tar.zst` |
+
+`phub clean demo` removes the runtime and isolated environment while keeping the workspace and registration. `phub delete demo` also deletes the workspace and removes the registration. Review the path in the confirmation prompt before deleting.
+
+## Documentation
+
+| Guide | Contents |
+| --- | --- |
+| [CLI and dashboard](docs/usage.md) | Command reference, registration, shell controls, and automation |
+| [Project configuration](docs/configuration.md) | YAML schema, templates, packages, Containerfiles, and services |
+| [Host integration](docs/integrations.md) | GPU, display, audio, USB, editors, LSP, and application launchers |
+| [Snapshots and transfer](docs/backup-and-transfer.md) | Snapshot semantics, export, import, and recovery |
+| [Architecture](ARCHITECTURE.md) | Module map, runtime flows, concurrency, and trust boundaries |
+| [Development and testing](docs/development.md) | Build checks, smoke tests, and module ownership |
+
+## Build from the working tree
+
+```sh
+cargo run --locked -p phub-cli -- tui
+cargo test --locked --workspace --all-targets
+```

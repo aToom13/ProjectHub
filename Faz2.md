@@ -171,7 +171,7 @@ services:
 ## 7. Kullanıcı Şablonları ve Terminal Arayüzü (TUI)
 
 - **Özel Şablonlar:** `~/.config/projecthub/templates/<ad>.yaml` dosyaları `phub templates` çıktısında otomatik görünür ve `phub create --template <ad>` ile kullanılır.
-- **Hafif TUI (`phub tui` — Opsiyonel alt komut):** SSH üzerinden veya terminalde projeleri hızlıca görüp tek tuşla `shell` / `stop` / `clean` yapmak için `ratatui` tabanlı hafif TUI (`projecthub-core` servislerini kullanır).
+- **Hafif TUI (`phub tui`):** SSH üzerinden veya terminalde projeleri hızlıca görüp tek tuşla `shell` / `stop` / `clean` yapmak için `ratatui` tabanlı hafif TUI (`projecthub-core` servislerini kullanır).
 
 ---
 

@@ -10,7 +10,10 @@ use std::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::error::{CoreError, invalid, io_error};
+use crate::{
+    error::{CoreError, invalid, io_error},
+    provisioning::ProvisionConfig,
+};
 
 /// Name of the workspace configuration file.
 pub const CONFIG_FILE: &str = "projecthub.yaml";
@@ -26,7 +29,11 @@ pub struct ProjectConfig {
     /// Template identifier used at registration.
     pub template: Option<String>,
     /// OCI image reference.
-    pub image: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub image: Option<String>,
+    /// Local image build recipe.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub build: Option<Build>,
     /// Workspace mount settings.
     #[serde(default)]
     pub workspace: Workspace,
@@ -42,6 +49,42 @@ pub struct ProjectConfig {
     /// Commands run in order on first startup.
     #[serde(default)]
     pub setup: Vec<String>,
+    /// Distribution packages installed before user setup.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provision: Option<ProvisionConfig>,
+    /// Sidecars sharing the project's network namespace.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub services: BTreeMap<String, Service>,
+}
+
+/// A Containerfile build rooted in the project workspace.
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Build {
+    /// Build context relative to the project directory.
+    pub context: PathBuf,
+    /// Containerfile relative to the build context.
+    pub containerfile: PathBuf,
+    /// Build arguments passed verbatim to Podman.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub args: BTreeMap<String, String>,
+}
+
+/// Configuration for one Podman sidecar.
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Service {
+    /// OCI image reference.
+    pub image: String,
+    /// Environment passed to the service.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
+    /// Persist the service's data under the isolated environment directory.
+    #[serde(default)]
+    pub data_volume: bool,
+    /// Mount target override for images with a nonstandard data directory.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub data_path: Option<PathBuf>,
 }
 
 /// Workspace mount options.
@@ -70,6 +113,9 @@ pub struct Capabilities {
     pub gui: bool,
     /// Connect PipeWire and PulseAudio.
     pub audio: bool,
+    /// Bind the raw USB bus so libusb can see newly connected devices.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub usb_bus: bool,
     /// Select the container network namespace.
     pub network: NetworkMode,
     /// Select the container IPC namespace.
@@ -104,6 +150,7 @@ impl Default for Capabilities {
             gpu: true,
             gui: true,
             audio: true,
+            usb_bus: false,
             network: NetworkMode::Host,
             ipc: IpcMode::Host,
         }
@@ -143,6 +190,9 @@ impl ProjectConfig {
     }
 
     /// Check the schema version, names, paths and reserved environment keys.
+    ///
+    /// # Errors
+    /// Returns an invalid-configuration error when a value falls outside the supported schema.
     pub fn validate(&self) -> Result<(), CoreError> {
         if self.version != 1 {
             return Err(invalid(format!(
@@ -151,16 +201,27 @@ impl ProjectConfig {
             )));
         }
         validate_name(&self.name)?;
-        if self.image.is_empty()
-            || self.image.starts_with('-')
-            || self
-                .image
-                .chars()
-                .any(|c| c.is_whitespace() || c.is_control())
-        {
-            return Err(invalid(
-                "image must be a nonempty OCI image reference without whitespace",
-            ));
+        if let Some(provision) = &self.provision {
+            provision.validate(self.image.as_deref())?;
+        }
+        match (&self.image, &self.build) {
+            (Some(image), None) => validate_image(image)?,
+            (None, Some(build)) => {
+                validate_build_path(&build.context)?;
+                validate_build_path(&build.containerfile)?;
+                validate_variables(&build.args)?;
+            }
+            _ => return Err(invalid("Specify exactly one of image or build")),
+        }
+        for (name, service) in &self.services {
+            validate_name(name)?;
+            validate_image(&service.image)?;
+            validate_variables(&service.env)?;
+            if let Some(path) = &service.data_path
+                && (!service.data_volume || !valid_data_path(path))
+            {
+                return Err(invalid(format!("Invalid services.{name}.data_path")));
+            }
         }
         let target = &self.workspace.container_path;
         let Some(value) = target.to_str() else {
@@ -173,6 +234,8 @@ impl ProjectConfig {
                 .any(|part| matches!(part, "" | "." | ".."))
             || [
                 "/home",
+                "/root",
+                "/opt/ros",
                 "/etc",
                 "/dev",
                 "/proc",
@@ -183,14 +246,17 @@ impl ProjectConfig {
                 "/usr",
                 "/lib",
                 "/lib64",
+                "/var/lib",
+                "/var/cache",
+                "/var/run",
                 "/tmp/.X11-unix",
             ]
             .iter()
             .any(|reserved| target.starts_with(reserved) || Path::new(reserved).starts_with(target))
         {
-            return Err(invalid(
-                "workspace.container_path must be an absolute, normalized path outside system mounts",
-            ));
+            return Err(invalid(format!(
+                "workspace.container_path {value:?} must be absolute, normalized and outside system mounts. Set it to /workspace to use the default mount."
+            )));
         }
         for device in &self.devices {
             if !device.is_absolute() || device.to_str().is_none_or(|p| p.contains([':', '\0'])) {
@@ -218,20 +284,87 @@ impl ProjectConfig {
     }
 
     pub(crate) fn digest(&self) -> Result<String, CoreError> {
-        let bytes = serde_json::to_vec(&(
+        let phase_one_fields = (
             &self.capabilities,
             &self.devices,
             &self.image,
             &self.workspace,
             &self.env,
             &self.setup,
-        ))
+        );
+        // Retain the original hash for existing environments with the original schema.
+        let bytes = if let Some(provision) = &self.provision {
+            serde_json::to_vec(&(phase_one_fields, &self.build, &self.services, provision))
+        } else if self.build.is_none() && self.services.is_empty() {
+            serde_json::to_vec(&phase_one_fields)
+        } else {
+            serde_json::to_vec(&(phase_one_fields, &self.build, &self.services))
+        }
         .map_err(|source| CoreError::Json {
             path: CONFIG_FILE.into(),
             source,
         })?;
         Ok(format!("{:x}", Sha256::digest(bytes)))
     }
+}
+
+pub(crate) fn validate_image(image: &str) -> Result<(), CoreError> {
+    if image.is_empty()
+        || image.starts_with('-')
+        || image.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(invalid(
+            "image must be a nonempty OCI image reference without whitespace",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_variables(variables: &BTreeMap<String, String>) -> Result<(), CoreError> {
+    for (key, value) in variables {
+        let mut bytes = key.bytes();
+        if !bytes
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == b'_')
+            || !bytes.all(|c| c.is_ascii_alphanumeric() || c == b'_')
+            || value.contains('\0')
+        {
+            return Err(invalid(format!("Invalid variable {key:?}")));
+        }
+    }
+    Ok(())
+}
+
+fn validate_build_path(path: &Path) -> Result<(), CoreError> {
+    use std::path::Component;
+
+    if path.as_os_str().is_empty()
+        || path
+            .components()
+            .any(|part| !matches!(part, Component::Normal(_) | Component::CurDir))
+    {
+        return Err(invalid(format!(
+            "Build path must stay in the workspace: {}",
+            path.display()
+        )));
+    }
+    crate::podman_spec::mount_path(path)?;
+    Ok(())
+}
+
+pub(crate) fn valid_data_path(path: &Path) -> bool {
+    path.to_str().is_some_and(|path| {
+        path.strip_prefix('/').is_some_and(|relative| {
+            !path.contains([':', '\0'])
+                && !relative
+                    .split('/')
+                    .any(|part| matches!(part, "" | "." | ".."))
+                && !matches!(
+                    relative.split('/').next(),
+                    Some("proc" | "sys" | "dev" | "etc")
+                )
+        })
+    })
 }
 
 /// Check that a project name is usable in the registry and Podman.
@@ -273,7 +406,8 @@ mod tests {
 
     #[test]
     fn rejects_missing_and_unknown_fields() {
-        assert!(serde_yaml_ng::from_str::<ProjectConfig>("version: 1\nname: drone\n").is_err());
+        let missing: ProjectConfig = serde_yaml_ng::from_str("version: 1\nname: drone\n").unwrap();
+        assert!(missing.validate().is_err());
         assert!(
             serde_yaml_ng::from_str::<ProjectConfig>(
                 "version: 1\nname: drone\nimage: ubuntu\ncapabilities: {gup: true}\n"
@@ -291,15 +425,62 @@ mod tests {
                 && validate_name("Drone").is_err()
         );
         assert!(validate_name(&"a".repeat(49)).is_err());
-        for path in ["/", "/home", "/home/anyone", "/other/../home", "relative"] {
+        for path in [
+            "/",
+            "/home",
+            "/home/anyone",
+            "/root",
+            "/root/.config",
+            "/opt",
+            "/opt/ros",
+            "/opt/ros/jazzy",
+            "/var",
+            "/var/lib/dpkg",
+            "/var/cache/pacman",
+            "/var/run",
+            "/var/run/projecthub-state",
+            "/other/../home",
+            "relative",
+        ] {
             config.workspace.container_path = path.into();
             assert!(config.validate().is_err(), "{path}");
+        }
+        for path in [
+            "/rooted",
+            "/opt/projects",
+            "/opt/ros-project",
+            "/var/workspace",
+        ] {
+            config.workspace.container_path = path.into();
+            assert!(config.validate().is_ok(), "{path}");
         }
         config.workspace = Workspace::default();
         config.version = 2;
         assert!(config.validate().is_err());
         config.version = 1;
-        config.image = "ubuntu bad".into();
+        config.image = Some("ubuntu bad".into());
         assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn validates_build_source_and_service_storage() {
+        let schema = "version: 1\nname: test\nbuild: {context: ., containerfile: Containerfile}\nservices: {redis: {image: redis, data_volume: true, data_path: /data}}\n";
+        let config: ProjectConfig = serde_yaml_ng::from_str(schema).unwrap();
+        config.validate().unwrap();
+        for invalid_yaml in [
+            format!("{schema}image: ubuntu\n"),
+            schema.replace(
+                "containerfile: Containerfile",
+                "containerfile: ../Containerfile",
+            ),
+            schema.replace("data_path: /data", "data_path: /proc"),
+        ] {
+            assert!(
+                serde_yaml_ng::from_str::<ProjectConfig>(&invalid_yaml)
+                    .unwrap()
+                    .validate()
+                    .is_err()
+            );
+        }
     }
 }

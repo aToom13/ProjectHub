@@ -18,4 +18,5 @@ jobs:
       - run: cargo fmt --check
       - run: cargo check --workspace --locked
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - run: cargo test --workspace --locked
+      - name: Test core, CLI and terminal UI
+        run: cargo test --workspace --all-targets --locked

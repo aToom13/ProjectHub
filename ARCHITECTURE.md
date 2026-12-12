@@ -1,110 +1,62 @@
-# Mimari Karar Kayıtları (ADR) ve Teknik Referans
+# ProjectHub architecture
 
-Bu doküman ProjectHub'ın altında yatan kritik sistem kararlarını, alternatiflerin neden elendiğini ve Linux/Podman üzerinde donanım + GUI + izolasyon çalıştırırken karşılaşılan gerçek teknik tuzakları belgeler.
+[ProjectHub README](README.md) · [Development and testing](docs/development.md)
 
----
+ProjectHub is a Rust workspace with a host executable and a reusable core. The executable handles input, output, and terminal presentation. The core owns project state and invokes local rootless Podman. A project consists of a host workspace, a registry entry, a declarative configuration, and an optional runtime.
 
-## ADR-001: İzolasyon Motoru Olarak Rootless Podman
+## Crate and module map
 
-- **Durum:** Kabul edildi
-- **Karar:** Tek konteyner motoru olarak **rootless Podman** kullanılacak.
-- **Elenen Alternatifler:**
-  - *Sanal Makine (QEMU/KVM/libvirt):* GPU passthrough ve host port entegrasyonu ağır ve karmaşık; disk/RAM ayak izi yüksek.
-  - *Nix / Devbox:* Saf dil paketleri için harika ancak `apt install ros-jazzy-*`, Gazebo ve tam Linux kullanıcı alanı (userland) paketleriyle doğrudan uyumlu değil.
-  - *Docker Engine:* Arka planda root daemon gerektirir; rootless kurulumu ekstra adım ister ve host UID/GUI soketi eşlemesi Podman `--userns=keep-id` kadar doğal değildir.
-  - *Sıfırdan Linux namespaces (`clone`/`unshare`/`overlayfs`):* Ağ yığını, imaj çekme/layer yönetimi, OCI uyumu ve rootless subuid haritalamayı sıfırdan yazmak yüksek bakım ve güvenlik maliyeti doğurur.
-- **Sonuçlar:**
-  - Daemon yoktur; konteynerler doğrudan kullanıcının kendi session'ı altında yaşar.
-  - Standart OCI imajları (`ubuntu`, `archlinux`, `osrf/ros:jazzy-desktop-full`, `node`) doğrudan çalışır.
-  - `--userns=keep-id` ve `--group-add keep-groups` ile X11/Wayland/DRI/PipeWire izinleri doğal olarak korunur.
+### Host interfaces · `crates/phub-cli`
 
----
+| Module | Responsibility |
+| --- | --- |
+| [`main.rs`](crates/phub-cli/src/main.rs) | Clap command tree, argument validation, project resolution, human and JSON output, exit codes, and confirmations. |
+| [`project_options.rs`](crates/phub-cli/src/project_options.rs) | Typed catalog arguments, local terminal preferences, and hidden password entry. |
+| [`tui.rs`](crates/phub-cli/src/tui.rs) | Dashboard layout, project selection, refresh, confirmations, external terminal windows, and shell focus. |
+| [`tui/form.rs`](crates/phub-cli/src/tui/form.rs) | Registration wizard, source choices, and application catalog selection. |
+| [`tui/terminal_form.rs`](crates/phub-cli/src/tui/terminal_form.rs) | Emulator, guest shell, and password form with masked input. |
+| [`tui/jobs.rs`](crates/phub-cli/src/tui/jobs.rs) | Background registration and runtime operations so blocking work stays off the dashboard event loop. |
+| [`tui/commands.rs`](crates/phub-cli/src/tui/commands.rs) | Command menu using Clap metadata and the same host executable as the CLI. It forwards parsed arguments without a host shell. |
+| [`terminal_session.rs`](crates/phub-cli/src/terminal_session.rs) | PTY ownership, input queues, resize, VT screen state, scrollback, and managed guest control messages. |
 
-## ADR-002: Proje Alanı ve İzole `$HOME` Ayrımı
+### Runtime and project state · `crates/projecthub-core`
 
-- **Durum:** Kabul edildi
-- **Problem:** Konteyner içine ana kullanıcının `/home/<user>` dizini bağlanırsa `pip install --user`, `npm`, `cargo`, `~/.ros`, `~/.gazebo`, `~/.config` ve `~/.cache` dosyaları ana bilgisayara yazılır. Proje silinse bile ana sistemde artık kalır.
-- **Karar:**
-  - Sadece projenin kendi klasörü konteynere `/workspace` (veya `projecthub.yaml` içindeki `workspace.container_path`) olarak bağlanır.
-  - Konteyner içi `$HOME` dizini `~/.local/share/projecthub/envs/<project_id>/home` adresine bağlanır.
-- **Kritik Risk — Rootless `subuid` Dosya Sahipliği Tuzağı:**
-  - Konteyner içinde `--userns=keep-id` aktifken bile `sudo` / UID `0` ile ev dizinine dokunulursa veya bir araç subuid (`100000+`) sahipliğinde dosya oluşturursa, ana kullanıcı `std::fs::remove_dir_all` çağırdığında `EACCES (Permission denied)` hatası alır.
-- **Çözüm:**
-  - `phub clean` ve `phub delete` işlemleri izole ortam dizinini silerken `podman unshare rm -rf <env_dir>` komutunu çalıştırır. `podman unshare` kullanıcının user-namespace'ine girdiği için subuid'li tüm dosyaları sorunsuz siler.
-  - Test ortamları ve Podman dışı fallback için normal `remove_dir_all` yedek mekanizma olarak tutulur.
+| Module | Responsibility |
+| --- | --- |
+| [`config.rs`](crates/projecthub-core/src/config.rs) | YAML schema, defaults, validation, and configuration digest. |
+| [`registry.rs`](crates/projecthub-core/src/registry.rs) | Project identifiers, canonical workspace records, identity tracking, locks, and atomic state writes. |
+| [`lifecycle.rs`](crates/projecthub-core/src/lifecycle.rs) | `Hub` orchestration, project resolution, create/start/stop/apply/clean/delete, and Podman ownership checks. |
+| [`podman_spec.rs`](crates/projecthub-core/src/podman_spec.rs) | Deterministic Podman create and exec arguments, namespace settings, mounts, identity, and ROS environment wrapping. |
+| [`probe.rs`](crates/projecthub-core/src/probe.rs) | Host identity, devices, GPU, session sockets, and diagnostics. |
+| [`runner.rs`](crates/projecthub-core/src/runner.rs) | Injectable command execution. Supports captured results, live stderr progress, inherited streams, and private descriptor input. |
+| [`error.rs`](crates/projecthub-core/src/error.rs) | Structured failures with operation context and secondary recovery errors. |
+| [`templates.rs`](crates/projecthub-core/src/templates.rs) and [`provisioning.rs`](crates/projecthub-core/src/provisioning.rs) | Built-in and user templates, OS and package catalog, compatibility checks, and first-start package commands. |
+| [`build.rs`](crates/projecthub-core/src/build.rs) and [`services.rs`](crates/projecthub-core/src/services.rs) | Validated Containerfile build inputs and image reuse, plus Podman pods and persistent service data. |
+| [`snapshot.rs`](crates/projecthub-core/src/snapshot.rs) | Snapshot commits, portable archive staging and validation, ownership/ACL restoration, and imported image seeds. |
+| [`devices.rs`](crates/projecthub-core/src/devices.rs) | Device discovery and validated YAML edits. |
+| [`ide.rs`](crates/projecthub-core/src/ide.rs) and [`desktop_export.rs`](crates/projecthub-core/src/desktop_export.rs) | Editor profiles, LSP wrappers, application launchers, and icon lifecycle. |
+| [`terminal.rs`](crates/projecthub-core/src/terminal.rs), [`root_password.rs`](crates/projecthub-core/src/root_password.rs), and [`shell_tools.rs`](crates/projecthub-core/src/shell_tools.rs) | Local terminal preferences, container root policy, guest shell installation, and best-effort Fastfetch. |
 
----
+The guest-side scripts include [bootstrap](crates/projecthub-core/src/bootstrap.sh), [shell startup](crates/projecthub-core/src/shell.sh), [guest controls](crates/projecthub-core/src/shell-control.sh), and the [POSIX/Bash](crates/projecthub-core/src/shellrc.sh) and [Fish](crates/projecthub-core/src/shellrc.fish) startup hooks. They install the shell interface and choose the appropriate interactive invocation.
 
-## ADR-003: Kayıpsız GPU ve 3D Render Geçişi
+## Runtime flow
 
-- **Durum:** Kabul edildi
-- **Donanım Sınıflandırması:**
-  1. **Intel / AMD (Mesa DRI):**
-     - Host üzerindeki `/dev/dri` (`card*` ve `renderD*`) aygıtları `--device /dev/dri` ile konteynere geçirilir.
-     - `--group-add keep-groups` sayesinde kullanıcının host üzerindeki `video` ve `render` grup üyelikleri konteyner içine taşınır. ProjectHub bu bayrağın çalışması için Podman ile `crun` çalıştırır.
-     - Konteyner içinde ilgili OpenGL/Vulkan Mesa sürücüleri kurulu olduğunda render işlemi sanallaştırma olmadan doğrudan host GPU çekirdek sürücüsü (`i915`, `xe`, `amdgpu`) üzerinden çalışır.
-  2. **NVIDIA (CDI — Container Device Interface):**
-     - Podman, Docker'ın `--gpus all` bayrağı yerine standart **CDI** kullanır.
-     - `probe.rs` `/etc/cdi/nvidia.yaml` veya `/var/run/cdi/nvidia.yaml` dosyalarını arar; bulursa `--device nvidia.com/gpu=all` ve `--security-opt=label=disable` ekler.
-     - Sistemde `/dev/nvidia0` var ama CDI YAML yoksa, `phub doctor` kullanıcıya `sudo nvidia-ctk cdi generate --output=/etc/cdi/nvidia.yaml` çalıştırmasını önerir.
-- **Paylaşımlı Bellek (`--ipc=host`):**
-  - Gazebo/OGRE2, OpenGL/Vulkan shared memory, PyTorch `DataLoader`, Electron/Chromium ve ROS 2 CycloneDDS/FastDDS varsayılan 64 MB `/dev/shm` limitinde çöker.
-  - `ipc: host` varsayılan olarak açık tutulur (`--ipc=host`).
+1. Registration validates the selected source, records a canonical workspace and identity, and creates private environment state.
+2. A shell or command resolves the project, checks ownership and the configuration, then finds or creates the runtime. Creation prepares the main and service images before building the Podman specification.
+3. Bootstrap maps the invoking user's UID, GID, and username into the container. It prepares the guest home, shell controls, local hostname resolution, and sudo policy. The host's real home directory stays separate from the guest home.
+4. On a fresh runtime, catalog provisioning precedes ordered setup. Runtime metadata tracks configuration drift and successful setup steps. Interactive launches also prepare the selected shell and attempt Fastfetch installation.
+5. The command runs in the guest. Each managed interactive shell has a PTY. Shell navigation emits a project-scoped terminal control sequence that the dashboard consumes.
 
----
+Project locks serialize state-changing operations for a single entry. Registry locks protect short registration transactions. Dashboard background work keeps project refresh and PTY handling independent of long Podman operations. The runner supports test doubles for failure and ordering tests.
 
-## ADR-004: GUI (X11 / XWayland / Wayland) ve Ses Geçişi
+## Storage and ownership
 
-Modern Linux masaüstlerinin büyük bölümü (örneğin CachyOS/Arch üzerinde Wayland + XWayland) hem Wayland soketi (`wayland-1`) hem de XWayland soketi (`DISPLAY=:1`, `/tmp/.X11-unix/X1`) barındırır.
+The host workspace contains project source and `projecthub.yaml`. Local state defaults to `~/.local/share/projecthub`. An absolute `PROJECTHUB_DATA_DIR` overrides this location. Local state contains the registry, isolated homes in `envs/<id>/home`, runtime metadata, service volumes, and local policies. Podman owns runtime layers and image storage.
 
-- **Neden İkisi Birden Bağlanmalı?**
-  - Bazı modern uygulamalar (GTK4, Qt6, yeni Firefox/Electron) doğrudan Wayland ile keskin görüntü verir.
-  - Gazebo Classic / Harmonic'in bazı Qt bileşenleri, RViz2, legacy OpenGL (`glxgears`) ve Python Tkinter/OpenCV pencereleri X11 (`DISPLAY`) bekler.
-- **Bağlama Detayları:**
-  - **X11 / XWayland:**
-    - `/tmp/.X11-unix:/tmp/.X11-unix` bind mount
-    - `-e DISPLAY=$DISPLAY`
-    - `XAUTHORITY` veya varsayılan `~/.Xauthority` mevcutsa, etkin ekrana ait yerel kimlik bilgisi konteyner hostname’iyle eşleştirilir. İzole kopya `/run/user/<uid>/xauthority` yoluna salt okunur bağlanır ve `XAUTHORITY` bu yola ayarlanır.
-  - **Wayland:**
-    - `$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY` soketi konteynerdeki `/run/user/<uid>/$WAYLAND_DISPLAY` yoluna bağlanır.
-    - `-e XDG_RUNTIME_DIR=/run/user/<uid>` ve `-e WAYLAND_DISPLAY=$WAYLAND_DISPLAY` atanır.
-  - **Ses (PipeWire + PulseAudio uyumluluk katmanı):**
-    - `$XDG_RUNTIME_DIR/pipewire-0` -> `/run/user/<uid>/pipewire-0`
-    - `$XDG_RUNTIME_DIR/pulse/native` -> `/run/user/<uid>/pulse/native` + `-e PULSE_SERVER=unix:/run/user/<uid>/pulse/native`
-- **Bilinen Kenar Durumu (X11 Yetki Reddi):**
-  - Bazı compositor'ler `XAUTHORITY` olmadan `xhost` izni isteyebilir. `phub doctor` basit bir X11 erişim kontrolü yapar ve gerekirse `xhost +SI:localuser:$USER` bilgisini gösterir.
+The core checks managed-container labels and project IDs before acting on an existing runtime. Workspace deletion verifies the registered directory identity before removal. Namespace-aware cleanup handles files created by mapped guest users. Terminal preferences and root password policy are stored in private files. The root password hash is sent to bootstrap through standard input when needed and kept out of progress output.
 
----
+## Trust boundaries
 
-## ADR-005: Ağ ve Port Erişimi (`--network=host`)
+Rootless Podman maps container privileges into the current user's namespaces. Project files are writable from the guest when mounted. Host networking, host IPC, display sockets, audio sockets, and devices deliberately extend guest access. Use trusted images, setup commands, and archives, and enable the host integrations your project needs.
 
-- **Karar:** Varsayılan ağ modu `host` olarak seçilmiştir (`--network=host`).
-- **Gerekçe:**
-  - Geliştirici konteyner içinde `uvicorn :8000`, `vite :5173`, `postgres :5432` veya ROS 2 DDS multicast UDP keşfi çalıştırdığında ekstra `-p` port yönlendirmesi yapmadan ana makineden doğrudan erişebilmelidir.
-  - Gelişmiş izolasyon isteyen projeler `projecthub.yaml` içinde `capabilities.network: isolated` diyerek Podman'ın rootless ağ yığınına (`pasta` / `slirp4netns`) geçebilir.
-
----
-
-## ADR-006: Konteyner İçi Kullanıcı, UID Çakışması ve `sudo`
-
-- **Problem:**
-  - `ubuntu:24.04` ve `osrf/ros:jazzy-desktop-full` imajları UID `1000` olarak önceden tanımlanmış `ubuntu` kullanıcısı ile gelir.
-  - `archlinux:latest` veya bazı minimal imajlarda UID `1000` hiç yoktur.
-  - Ana kullanıcının adı (`atom13`) ve UID'si (`1000`) konteyner içinde `/etc/passwd` ile eşleşmezse `whoami`, `sudo`, Qt, ROS 2 ve bazı CLI araçları `I have no name!` hatası verir veya `/home/ubuntu` yerine `/home/atom13` bulamaz.
-- **Çözüm (Bootstrap Protokolü):**
-  - Konteyner oluşturulduktan sonraki ilk başlatmada `podman exec --user 0:0` ile idempotent bir POSIX `sh` bootstrap betiği çalışır:
-    1. GID `<host_gid>` için `/etc/group` kaydını kontrol eder; yoksa ekler.
-    2. UID `<host_uid>` için `/etc/passwd` içinde mevcut bir kullanıcı varsa adını/ev dizinini koruyacak şekilde hedef kullanıcı adı/home ile uyumlu hale getirir (veya yoksa `<host_user>` kullanıcısını UID `<host_uid>`, GID `<host_gid>`, home `/home/<host_user>` ile oluşturur).
-    3. `/home/<host_user>` ve `/run/user/<host_uid>` sahipliğini doğrular.
-    4. Eğer konteyner içinde `sudo` varsa `/etc/sudoers.d/99-projecthub` dosyasına `<host_user> ALL=(ALL) NOPASSWD:ALL` yazar (`chmod 0440`).
-    5. Tüm işlemler bittikten sonra `/etc/.projecthub-bootstrapped` işaretçisi bırakır; sonraki açılışlarda tekrar çalışmaz.
-- **Not:** İmajda `sudo` yoksa bootstrap otomatik olarak ağdan paket indirmeye çalışmaz (offline/hız güvenliği); kullanıcı isterse `phub shell --root` ile girip `sudo` kurabilir veya şablonun `setup:` listesi bunu kurar.
-
----
-
-## ADR-007: Rust Workspace ve Fazlar Arası Evrim Stratejisi
-
-- **Karar:** İlk günden `crates/projecthub-core` (kütüphane) ve `crates/phub-cli` (CLI ikili dosyası) ayrımı yapılır.
-- **Neden:**
-  - Faz 2'de eklenecek cihaz yönetimi, `.desktop` kısayolları ve snapshot özellikleri doğrudan `projecthub-core` modülleri olarak eklenir; CLI sadece ince bir alt komut katmanı ekler.
-  - Faz 3'te eklenecek **Tauri v2** masaüstü uygulaması `crates/phub-desktop/src-tauri` altında yaşar ve `projecthub-core`'u doğrudan Rust bağımlılığı olarak çağırır. CLI'ı subprocess olarak çağırma veya çıktısını regex ile parse etme kırılganlığı oluşmaz.
+The original phase planning notes are available in [Phase 1](Faz1.md), [Phase 2](Faz2.md), and [Phase 3](Faz3.md). Use this guide and the command's help for the implemented behavior.

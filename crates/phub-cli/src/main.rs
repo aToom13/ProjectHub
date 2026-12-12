@@ -1,23 +1,36 @@
 //! Command-line interface for ProjectHub.
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
+mod project_options;
+mod terminal_session;
+mod tui;
+
 use std::{
     env,
     ffi::OsString,
     io::{self, IsTerminal, Write},
+    os::unix::process::ExitStatusExt,
     path::{Path, PathBuf},
     process::ExitCode,
 };
 
 use anyhow::{Context, Result, bail};
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use projecthub_core::{
+    desktop_export::{AppIcon, AppOptions},
+    devices,
     error::CoreError,
+    ide::Editor,
     lifecycle::{Hub, ProjectSummary, RegisterOptions},
     probe::doctor,
+    provisioning::{Base, Package, Provisioning},
     runner::SystemRunner,
-    templates::TEMPLATES,
+    terminal::Emulator,
 };
+
+use project_options::{LocalOptions, ShellOptions, base_parser, package_parser, value_name};
+
+const DASHBOARD_SHELL: &str = "dashboard-shell";
 
 #[derive(Parser)]
 #[command(
@@ -43,6 +56,8 @@ enum Command {
         /// Register the project without starting its container
         #[arg(long)]
         no_start: bool,
+        #[command(flatten)]
+        settings: LocalOptions,
     },
     /// Register the current directory as a project
     Init {
@@ -54,10 +69,15 @@ enum Command {
         /// Start the container and run setup immediately
         #[arg(long)]
         start: bool,
+        /// Workspace directory (defaults to the current directory)
+        #[arg(long)]
+        path: Option<PathBuf>,
+        #[command(flatten)]
+        settings: LocalOptions,
     },
     /// Open an interactive shell
     #[command(visible_alias = "enter")]
-    Shell(TargetUser),
+    Shell(ShellOptions),
     /// Run a command and return its exit status
     #[command(
         after_help = "Use 'phub run -- COMMAND' in the current project or 'phub run NAME -- COMMAND' to select a project explicitly."
@@ -82,30 +102,180 @@ enum Command {
     Status(Target),
     /// Stop the container while keeping the environment
     Stop(Target),
+    /// Recreate the container from the current configuration, preserving the isolated home
+    Apply(Removal),
+    /// Open the project in a host editor
+    Code {
+        #[command(flatten)]
+        target: Target,
+        /// Host editor executable
+        #[arg(long, value_enum, default_value = "code")]
+        editor: HostEditor,
+        /// Merge a ProjectHub terminal profile into .vscode/settings.json
+        #[arg(long)]
+        terminal_profile: bool,
+    },
+    /// Create an executable wrapper for a language server inside the project
+    LspShim {
+        #[command(flatten)]
+        target: Target,
+        /// Container language server executable
+        #[arg(long = "bin")]
+        program: String,
+    },
+    /// Add a container application to the desktop menu
+    ExportApp {
+        #[command(flatten)]
+        target: Target,
+        /// Application executable inside the container
+        #[arg(long = "bin")]
+        program: String,
+        /// Menu display name
+        #[arg(long)]
+        label: Option<String>,
+        /// Icon file on the host
+        #[arg(long, conflicts_with = "container_icon")]
+        icon: Option<PathBuf>,
+        /// Absolute icon path inside the container
+        #[arg(long)]
+        container_icon: Option<PathBuf>,
+        /// Arguments to pass after --
+        #[arg(last = true, num_args = 0..)]
+        args: Vec<String>,
+    },
+    /// Remove a project application from the desktop menu
+    UnexportApp {
+        /// Application name, or project name if APP is supplied
+        #[arg(value_name = "PROJECT_OR_APP")]
+        first: String,
+        /// Application name when selecting a project explicitly
+        app: Option<String>,
+    },
+    /// List the project's desktop launchers
+    ExportedApps(Target),
+    /// Save the project's installed packages and writable container layer as an image
+    Snapshot {
+        #[command(flatten)]
+        target: Target,
+        /// Unique snapshot tag (generated when omitted)
+        #[arg(long)]
+        tag: Option<String>,
+    },
+    /// Save project files, images, isolated home and service data in a portable archive
+    Export {
+        #[command(flatten)]
+        target: Target,
+        /// Destination .phub.tar.zst file
+        #[arg(long)]
+        output: PathBuf,
+        /// Use this saved snapshot for the main image
+        #[arg(long)]
+        snapshot: Option<String>,
+    },
+    /// Restore an archive into a new workspace
+    Import {
+        /// Source .phub.tar.zst file
+        archive: PathBuf,
+        /// New workspace directory
+        #[arg(long)]
+        path: PathBuf,
+    },
+    /// Discover and configure Linux devices
+    Devices {
+        #[command(subcommand)]
+        command: DeviceCommand,
+    },
     /// Remove the container and isolated home, keeping the project files
-    Clean(Removal),
+    Clean {
+        #[command(flatten)]
+        args: Removal,
+        /// Remove the local Containerfile build image
+        #[arg(long)]
+        prune_image: bool,
+    },
     /// Permanently remove the environment and project files
     #[command(visible_alias = "rm")]
     Delete(Removal),
-    /// List built-in project templates
+    /// List built-in and user project templates
     Templates,
+    /// List OS profiles and installable packages in the project catalog
+    Catalog {
+        /// Show packages compatible with this OS profile
+        #[arg(long, value_parser = base_parser())]
+        os: Option<Base>,
+    },
+    /// List local OCI images available for project creation
+    Images,
+    /// Read or update the project's terminal, shell and root password settings
+    Settings {
+        #[command(flatten)]
+        target: Target,
+        #[command(flatten)]
+        settings: LocalOptions,
+    },
     /// Check Podman, permissions, graphics and desktop connections
     Doctor,
+    /// Manage projects in the interactive dashboard
+    Tui {
+        /// Open a project shell immediately in this terminal
+        #[arg(long, hide = true)]
+        project: Option<String>,
+    },
+    #[command(name = DASHBOARD_SHELL, hide = true)]
+    DashboardShell { name: String, id: String },
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum HostEditor {
+    Code,
+    Cursor,
+    Zed,
+    Nvim,
+}
+
+impl From<HostEditor> for Editor {
+    fn from(value: HostEditor) -> Self {
+        match value {
+            HostEditor::Code => Self::Code,
+            HostEditor::Cursor => Self::Cursor,
+            HostEditor::Zed => Self::Zed,
+            HostEditor::Nvim => Self::Nvim,
+        }
+    }
+}
+
+#[derive(Subcommand)]
+enum DeviceCommand {
+    /// List serial, video, joystick, HID and raw USB devices
+    Scan,
+    /// Add a device to projecthub.yaml without restarting the container
+    Attach(DeviceTarget),
+    /// Remove a configured device, including when disconnected
+    Detach(DeviceTarget),
+}
+
+#[derive(Args)]
+struct DeviceTarget {
+    /// Absolute device path, or the project name if PATH is supplied
+    #[arg(value_name = "PROJECT_OR_PATH")]
+    first: String,
+    /// Absolute device path when selecting a project explicitly
+    path: Option<PathBuf>,
+}
+
+impl DeviceTarget {
+    fn target(&self) -> (Option<&str>, &Path) {
+        match &self.path {
+            Some(path) => (Some(&self.first), path),
+            None => (None, Path::new(&self.first)),
+        }
+    }
 }
 
 #[derive(Args)]
 struct Target {
     /// Project name (defaults to the project containing the current directory)
     name: Option<String>,
-}
-
-#[derive(Args)]
-struct TargetUser {
-    #[command(flatten)]
-    target: Target,
-    /// Run as container root
-    #[arg(long)]
-    root: bool,
 }
 
 #[derive(Args)]
@@ -119,20 +289,33 @@ struct Removal {
 
 #[derive(Args)]
 struct Source {
-    /// Built-in template (defaults to ubuntu when no image is supplied)
+    /// Built-in or user template (defaults to ubuntu when no image is supplied)
     #[arg(long)]
     template: Option<String>,
     /// OCI image reference
     #[arg(long)]
     image: Option<String>,
+    /// OS profile from phub catalog
+    #[arg(long, conflicts_with = "template", value_parser = base_parser())]
+    os: Option<Base>,
+    /// Install a catalog package on first startup (repeatable)
+    #[arg(long = "package", value_parser = package_parser())]
+    packages: Vec<Package>,
 }
 
 impl Source {
-    fn options(&self, start: bool) -> RegisterOptions<'_> {
+    fn options(&self) -> RegisterOptions<'_> {
         RegisterOptions {
             template: self.template.as_deref(),
             image: self.image.as_deref(),
-            start,
+            start: false,
+        }
+    }
+
+    fn provisioning(&self) -> Provisioning<'_> {
+        Provisioning {
+            base: self.os,
+            packages: &self.packages,
         }
     }
 }
@@ -141,6 +324,12 @@ fn main() -> ExitCode {
     match run() {
         Ok(code) => ExitCode::from(u8::try_from(code).unwrap_or(1)),
         Err(err) => {
+            if env::args_os()
+                .nth(1)
+                .is_some_and(|arg| arg == DASHBOARD_SHELL)
+            {
+                eprint!("\x1b]777;projecthub;launcher-error\x07");
+            }
             // Downstream consumers can close a pipeline early (for example, head).
             if err
                 .downcast_ref::<io::Error>()
@@ -176,18 +365,43 @@ fn run() -> Result<i32> {
         }
         return Ok(0);
     }
-    if matches!(cli.command, Command::Templates) {
-        for template in TEMPLATES {
+    if matches!(
+        cli.command,
+        Command::Devices {
+            command: DeviceCommand::Scan
+        }
+    ) {
+        let devices = devices::scan()?;
+        if devices.is_empty() {
+            writeln!(out, "No supported devices found.")?;
+        }
+        for device in devices {
+            let status = if device.accessible {
+                "read/write"
+            } else {
+                "permission required"
+            };
             writeln!(
                 out,
-                "{:11}  {:43}  {}",
-                template.name, template.image, template.description
+                "{}  {}  [{status}]",
+                device.kind,
+                device.path.display()
             )?;
+            if device.path != device.target {
+                writeln!(out, "  Kernel node  {}", device.target.display())?;
+            }
+            if !device.description.is_empty() {
+                writeln!(out, "  {}", device.description)?;
+            }
         }
         return Ok(0);
     }
 
     let hub = Hub::open()?;
+    if let Command::Tui { project } = &cli.command {
+        drop(out);
+        return tui::run(&hub, project.as_deref());
+    }
     let output = |message: &str| eprintln!("{message}");
     let resolve = |name: Option<&str>| {
         let cwd = if name.is_some() {
@@ -203,9 +417,21 @@ fn run() -> Result<i32> {
             path,
             source,
             no_start,
+            settings,
         } => {
             let path = path.as_deref().unwrap_or_else(|| Path::new(&name));
-            let entry = hub.create(&name, path, &source.options(!no_start), output)?;
+            let password = settings.password()?;
+            let entry = hub.create_provisioned(
+                &name,
+                path,
+                &source.options(),
+                &source.provisioning(),
+                output,
+            )?;
+            settings.save(&hub, &entry, password.as_ref().map(|p| p.as_str()))?;
+            if !no_start {
+                hub.start(&entry, output)?;
+            }
             writeln!(
                 out,
                 "Created {} at {}",
@@ -217,8 +443,22 @@ fn run() -> Result<i32> {
             name,
             source,
             start,
+            path,
+            settings,
         } => {
-            let entry = hub.init(&cwd()?, name.as_deref(), &source.options(start), output)?;
+            let path = path.map_or_else(cwd, Ok)?;
+            let password = settings.password()?;
+            let entry = hub.init_provisioned(
+                &path,
+                name.as_deref(),
+                &source.options(),
+                &source.provisioning(),
+                output,
+            )?;
+            settings.save(&hub, &entry, password.as_ref().map(|p| p.as_str()))?;
+            if start {
+                hub.start(&entry, output)?;
+            }
             writeln!(
                 out,
                 "Registered {} at {}",
@@ -227,11 +467,41 @@ fn run() -> Result<i32> {
             )?;
         }
         Command::Shell(args) => {
+            let entry = resolve(args.target.name.as_deref())?;
+            let emulator = match args.terminal {
+                Some(emulator) => emulator,
+                None if args.workspace => hub.terminal_preferences(&entry)?.emulator,
+                None => Emulator::Integrated,
+            };
+            drop(out);
+            if emulator != Emulator::Integrated {
+                let mut command = vec!["shell", &entry.name, "--terminal", "integrated"];
+                if args.workspace {
+                    command.push("--workspace");
+                }
+                if args.root {
+                    command.push("--root");
+                }
+                let (mut child, _) = tui::spawn_terminal(&entry, emulator, &command)?;
+                let status = child.wait()?;
+                return Ok(status
+                    .code()
+                    .unwrap_or_else(|| 128 + status.signal().unwrap_or(1)));
+            }
+            if args.workspace {
+                return tui::run(&hub, Some(&entry.name));
+            }
             if !io::stdin().is_terminal() || !stdout.is_terminal() {
                 bail!("phub shell needs a terminal; use phub run for pipelines");
             }
-            let entry = resolve(args.target.name.as_deref())?;
             return Ok(hub.shell(&entry, args.root, output)?);
+        }
+        Command::DashboardShell { name, id } => {
+            let entry = resolve(Some(&name))?;
+            if entry.id != id {
+                bail!("Project {name} was replaced. Refresh the dashboard.");
+            }
+            return Ok(hub.dashboard_shell(&entry, false, output)?);
         }
         Command::Run { root, words } => {
             let (name, root, args) =
@@ -256,7 +526,12 @@ fn run() -> Result<i32> {
                 serde_json::to_writer_pretty(&mut out, &projects)?;
                 writeln!(out)?;
             } else {
-                print_list(&mut out, projects)?;
+                let columns = stdout
+                    .is_terminal()
+                    .then(|| crossterm::terminal::size().ok())
+                    .flatten()
+                    .map(|(width, _)| usize::from(width));
+                print_list(&mut out, projects, columns)?;
             }
         }
         Command::Status(args) => {
@@ -286,7 +561,7 @@ fn run() -> Result<i32> {
                 writeln!(out, "{label:11}  {value}")?;
             }
             let drift = if status.drift {
-                "projecthub.yaml changed; run phub clean to apply"
+                "Configuration changed; run phub apply"
             } else {
                 "No"
             };
@@ -297,8 +572,146 @@ fn run() -> Result<i32> {
             hub.stop(&entry)?;
             writeln!(out, "Stopped {}", entry.name)?;
         }
-        Command::Clean(ref args) | Command::Delete(ref args) => {
+        Command::Apply(args) => {
+            let entry = resolve(args.target.name.as_deref())?;
+            eprintln!(
+                "Applying recreates the container and keeps the isolated HOME. Packages installed manually in the container layer are reset. Put them in setup or Containerfile to keep them."
+            );
+            if !args.yes && !ask_yes("Apply configuration? [y/N] ")? {
+                eprintln!("Cancelled");
+                return Ok(1);
+            }
+            hub.apply(&entry, output)?;
+            writeln!(out, "Applied configuration for {}", entry.name)?;
+        }
+        Command::Code {
+            target,
+            editor,
+            terminal_profile,
+        } => {
+            let entry = resolve(target.name.as_deref())?;
+            return Ok(hub.code(&entry, editor.into(), terminal_profile, output)?);
+        }
+        Command::LspShim { target, program } => {
+            let entry = resolve(target.name.as_deref())?;
+            let path = hub.lsp_shim(&entry, &program, output)?;
+            writeln!(out, "{}", path.display())?;
+        }
+        Command::ExportApp {
+            target,
+            program,
+            label,
+            icon,
+            container_icon,
+            args,
+        } => {
+            let entry = resolve(target.name.as_deref())?;
+            let path = hub.export_app(
+                &entry,
+                &AppOptions {
+                    program: &program,
+                    args: &args,
+                    label: label.as_deref(),
+                    icon: icon
+                        .as_deref()
+                        .map(AppIcon::Host)
+                        .or_else(|| container_icon.as_deref().map(AppIcon::Container)),
+                },
+                output,
+            )?;
+            writeln!(out, "Exported launcher at {}", path.display())?;
+        }
+        Command::UnexportApp { first, app } => {
+            let (name, app) = app
+                .as_deref()
+                .map_or((None, first.as_str()), |app| (Some(first.as_str()), app));
+            let entry = resolve(name)?;
+            if hub.unexport_app(&entry, app)? {
+                writeln!(out, "Removed launcher {app}")?;
+            } else {
+                writeln!(out, "No launcher named {app}")?;
+            }
+        }
+        Command::ExportedApps(target) => {
+            let entry = resolve(target.name.as_deref())?;
+            let apps = hub.exported_apps(&entry)?;
+            if apps.is_empty() {
+                writeln!(out, "No exported apps for {}.", entry.name)?;
+            }
+            for (name, app) in apps {
+                writeln!(out, "{name}  {}\n  {}", app.label, app.desktop.display())?;
+            }
+        }
+        Command::Snapshot { target, tag } => {
+            let entry = resolve(target.name.as_deref())?;
+            let image = hub.snapshot(&entry, tag.as_deref(), output)?;
+            writeln!(out, "Saved snapshot {image}")?;
+        }
+        Command::Export {
+            target,
+            output: archive,
+            snapshot,
+        } => {
+            let entry = resolve(target.name.as_deref())?;
+            eprintln!(
+                "ProjectHub temporarily stops running containers to archive files and service data."
+            );
+            hub.export_project(&entry, &archive, snapshot.as_deref(), output)?;
+            writeln!(out, "Exported {} to {}", entry.name, archive.display())?;
+        }
+        Command::Import { archive, path } => {
+            let entry = hub.import_project(&archive, &path)?;
+            writeln!(
+                out,
+                "Imported {} at {}",
+                entry.name,
+                entry.workspace_path.display()
+            )?;
+        }
+        Command::Devices { command } => match command {
+            DeviceCommand::Attach(args) => {
+                let (name, path) = args.target();
+                let entry = resolve(name)?;
+                let path = hub.attach_device(&entry, path, output)?;
+                writeln!(
+                    out,
+                    "Configured {} for {}. Run 'phub apply {}'.",
+                    path.display(),
+                    entry.name,
+                    entry.name
+                )?;
+            }
+            DeviceCommand::Detach(args) => {
+                let (name, path) = args.target();
+                let entry = resolve(name)?;
+                if hub.detach_device(&entry, path, output)? {
+                    writeln!(
+                        out,
+                        "Removed {} from {}. Run 'phub apply {}'.",
+                        path.display(),
+                        entry.name,
+                        entry.name
+                    )?;
+                } else {
+                    writeln!(
+                        out,
+                        "{} is not configured for {}.",
+                        path.display(),
+                        entry.name
+                    )?;
+                }
+            }
+            DeviceCommand::Scan => {}
+        },
+        Command::Clean { ref args, .. } | Command::Delete(ref args) => {
             let delete = matches!(cli.command, Command::Delete(_));
+            let prune_image = matches!(
+                cli.command,
+                Command::Clean {
+                    prune_image: true,
+                    ..
+                }
+            );
             let entry = resolve(args.target.name.as_deref())?;
             if !args.yes && !confirm(&entry.name, &entry.workspace_path, delete)? {
                 eprintln!("Cancelled");
@@ -308,7 +721,7 @@ fn run() -> Result<i32> {
                 hub.delete(&entry)?;
                 writeln!(out, "Deleted {}", entry.name)?;
             } else {
-                hub.clean(&entry)?;
+                hub.clean_with_image(&entry, prune_image)?;
                 writeln!(
                     out,
                     "Cleaned {}. Project files kept at {}",
@@ -317,7 +730,52 @@ fn run() -> Result<i32> {
                 )?;
             }
         }
-        Command::Templates | Command::Doctor => {}
+        Command::Templates => {
+            for template in hub.templates()? {
+                writeln!(out, "{}  {}", template.name, template.source)?;
+                writeln!(out, "  {}", template.description)?;
+                if let Some(error) = template.error {
+                    eprintln!("{}: {error}", template.name);
+                }
+            }
+        }
+        Command::Catalog { os: Some(base) } => {
+            writeln!(out, "{}", base.label())?;
+            if let Some(reason) = base.unavailable_reason() {
+                writeln!(out, "{reason}")?;
+            }
+            for &package in Package::ALL {
+                if package.unavailable_reason(Some(base), &[]).is_none() {
+                    writeln!(out, "{}  {}", value_name(package)?, package.description())?;
+                }
+            }
+        }
+        Command::Catalog { os: None } => {
+            for &base in Base::ALL {
+                writeln!(out, "{}  {}", value_name(base)?, base.description())?;
+            }
+            writeln!(out, "Use phub catalog --os PROFILE to list its packages.")?;
+        }
+        Command::Images => {
+            for image in hub.local_images()? {
+                writeln!(out, "{image}")?;
+            }
+        }
+        Command::Settings { target, settings } => {
+            let entry = resolve(target.name.as_deref())?;
+            let password = settings.password()?;
+            settings.save(&hub, &entry, password.as_ref().map(|p| p.as_str()))?;
+            let preferences = hub.terminal_preferences(&entry)?;
+            let protected = hub.has_root_password(&entry)?;
+            writeln!(out, "Terminal       {}", value_name(preferences.emulator)?)?;
+            writeln!(out, "Shell          {}", value_name(preferences.shell)?)?;
+            writeln!(
+                out,
+                "Root password  {}",
+                if protected { "Enabled" } else { "Disabled" }
+            )?;
+        }
+        Command::Doctor | Command::Tui { .. } => {}
     }
     Ok(0)
 }
@@ -357,34 +815,42 @@ fn run_target(
 }
 
 fn confirm(name: &str, path: &Path, delete: bool) -> Result<bool> {
+    if delete {
+        return Ok(prompt(&format!(
+            "Permanently delete {} and its environment? Type {name} to confirm: ",
+            path.display()
+        ))?
+        .trim_end_matches(['\r', '\n'])
+            == name);
+    }
+    ask_yes(&format!(
+        "Remove the environment for {name}? Project files will be kept. [y/N] "
+    ))
+}
+
+fn ask_yes(message: &str) -> Result<bool> {
+    let input = prompt(message)?;
+    Ok(input.trim().eq_ignore_ascii_case("y") || input.trim().eq_ignore_ascii_case("yes"))
+}
+
+fn prompt(message: &str) -> Result<String> {
     if !io::stdin().is_terminal() {
         bail!("Confirmation requires a terminal or --yes");
     }
     let stderr = io::stderr();
     let mut prompt = stderr.lock();
-    if delete {
-        write!(
-            prompt,
-            "Permanently delete {} and its environment? Type {name} to confirm: ",
-            path.display()
-        )?;
-    } else {
-        write!(
-            prompt,
-            "Remove the container and isolated home for {name}? Project files will be kept. [y/N] "
-        )?;
-    }
+    write!(prompt, "{message}")?;
     prompt.flush()?;
     let mut input = String::new();
     io::stdin().read_line(&mut input)?;
-    Ok(if delete {
-        input.trim_end_matches(['\r', '\n']) == name
-    } else {
-        input.trim().eq_ignore_ascii_case("y") || input.trim().eq_ignore_ascii_case("yes")
-    })
+    Ok(input)
 }
 
-fn print_list(out: &mut impl Write, projects: Vec<ProjectSummary>) -> io::Result<()> {
+fn print_list(
+    out: &mut impl Write,
+    projects: Vec<ProjectSummary>,
+    columns: Option<usize>,
+) -> io::Result<()> {
     if projects.is_empty() {
         return writeln!(out, "No registered projects. Run phub create or phub init.");
     }
@@ -412,13 +878,38 @@ fn print_list(out: &mut impl Write, projects: Vec<ProjectSummary>) -> io::Result
         .max()
         .unwrap_or(0)
         .max(5);
+    let home: Vec<_> = projects
+        .iter()
+        .map(|project| project.home_bytes.map_or_else(|| "—".into(), human_bytes))
+        .collect();
+    let home_width = home
+        .iter()
+        .map(String::len)
+        .max()
+        .unwrap_or(0)
+        .max("HOME".len());
+    if columns.is_some_and(|columns| {
+        name_width + template_width + image_width + state_width + home_width + 2 * 4 > columns
+    }) {
+        for (project, usage) in projects.into_iter().zip(home) {
+            writeln!(out, "{}", project.name)?;
+            writeln!(out, "  State  {}", project.state)?;
+            if let Some(image) = &project.image {
+                writeln!(out, "  Image  {image}")?;
+            }
+            if let Some(template) = &project.template {
+                writeln!(out, "  Template  {template}")?;
+            }
+            writeln!(out, "  HOME  {usage}")?;
+        }
+        return Ok(());
+    }
     writeln!(
         out,
         "{:<name_width$}  {:<template_width$}  {:<image_width$}  {:<state_width$}  HOME",
         "NAME", "TEMPLATE", "IMAGE", "STATE"
     )?;
-    for project in projects {
-        let usage = project.home_bytes.map_or_else(|| "—".into(), human_bytes);
+    for (project, usage) in projects.into_iter().zip(home) {
         writeln!(
             out,
             "{:<name_width$}  {:<template_width$}  {:<image_width$}  {:<state_width$}  {usage}",
@@ -451,7 +942,71 @@ fn human_bytes(bytes: u64) -> String {
 
 #[cfg(test)]
 mod tests {
+    use clap::CommandFactory;
+
+    #[test]
+    fn clap_command_tree_has_no_conflicting_arguments() {
+        super::Cli::command().debug_assert();
+    }
     use super::*;
+
+    #[test]
+    fn list_switches_to_labels_when_the_home_column_would_overflow() {
+        let record = || ProjectSummary {
+            id: "11111111".into(),
+            name: "robot".into(),
+            template: None,
+            image: Some("ubuntu".into()),
+            config_error: None,
+            state: "running".into(),
+            home_bytes: Some(u64::MAX),
+        };
+        let mut wide = Vec::new();
+        print_list(&mut wide, vec![record()], None).unwrap();
+        let wide = String::from_utf8(wide).unwrap();
+        assert!(wide.starts_with("NAME") && wide.contains("STATE"));
+        let width = wide.lines().map(str::len).max().unwrap();
+        let mut narrow = Vec::new();
+        print_list(&mut narrow, vec![record()], Some(width - 1)).unwrap();
+        let narrow = String::from_utf8(narrow).unwrap();
+        assert!(narrow.starts_with("robot\n  State  running\n"));
+        assert!(narrow.contains("  Image  ubuntu\n"));
+    }
+
+    #[test]
+    fn parses_device_and_launcher_targets_with_or_without_project_names() {
+        for command in ["attach", "detach"] {
+            for project in [None, Some("robot")] {
+                let cli = Cli::try_parse_from(
+                    ["phub", "devices", command]
+                        .into_iter()
+                        .chain(project)
+                        .chain(["/dev/video0"]),
+                )
+                .unwrap();
+                let target = match cli.command {
+                    Command::Devices {
+                        command: DeviceCommand::Attach(target) | DeviceCommand::Detach(target),
+                    } => target,
+                    _ => panic!("expected device edit"),
+                };
+                assert_eq!(target.target(), (project, Path::new("/dev/video0")));
+            }
+        }
+        for (words, expected_first, expected_app) in [
+            (vec!["phub", "unexport-app", "demo"], "demo", None),
+            (
+                vec!["phub", "unexport-app", "robot", "demo"],
+                "robot",
+                Some("demo"),
+            ),
+        ] {
+            let command = Cli::try_parse_from(words).unwrap().command;
+            assert!(
+                matches!(command, Command::UnexportApp { first, app } if first == expected_first && app.as_deref() == expected_app)
+            );
+        }
+    }
 
     #[test]
     fn forwards_flags_and_preserves_explicit_project_selection() {

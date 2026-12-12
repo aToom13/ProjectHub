@@ -1,9 +1,12 @@
 //! Injectable subprocess execution for Podman and diagnostic probes.
 
 use std::{
+    ffi::{OsStr, OsString},
     fs::File,
+    io::{self, BufRead, BufReader},
     os::unix::process::ExitStatusExt,
     process::{Command, ExitStatus, Stdio},
+    thread,
 };
 
 use crate::error::CoreError;
@@ -24,16 +27,64 @@ pub trait CommandRunner: Send + Sync {
     /// Run without stdin and capture the output.
     fn run_capture(&self, program: &str, args: &[String]) -> Result<CommandOutput, CoreError>;
 
+    /// Capture output with operating-system arguments.
+    ///
+    /// # Errors
+    /// The default adapter rejects non-UTF-8 arguments. Implementations that support
+    /// additional native bytes must override it, as `SystemRunner` does.
+    fn run_capture_os(&self, program: &str, args: &[OsString]) -> Result<CommandOutput, CoreError> {
+        let args = args
+            .iter()
+            .map(|arg| {
+                arg.to_str().map(str::to_owned).ok_or_else(|| {
+                    crate::error::invalid(format!(
+                        "{program} runner cannot pass non-UTF-8 arguments"
+                    ))
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        self.run_capture(program, &args)
+    }
+
     /// Capture output while supplying an open directory as file descriptor zero.
     fn run_capture_with_directory(
         &self,
         program: &str,
+        args: &[String],
+        directory: &File,
+    ) -> Result<CommandOutput, CoreError> {
+        self.run_capture_with_file(program, args, directory)
+    }
+
+    /// Capture output with an open file as stdin.
+    fn run_capture_with_file(
+        &self,
+        program: &str,
         _args: &[String],
-        _directory: &File,
+        _input: &File,
     ) -> Result<CommandOutput, CoreError> {
         Err(crate::error::invalid(format!(
-            "{program} runner cannot pass a directory descriptor"
+            "{program} runner cannot pass a file descriptor"
         )))
+    }
+
+    /// Capture stdout and stderr and report stderr lines.
+    ///
+    /// The default adapter reports after capture finishes. `SystemRunner` reports
+    /// while the subprocess is running.
+    fn run_capture_reporting(
+        &self,
+        program: &str,
+        args: &[String],
+        input: Option<&File>,
+        report: &dyn Fn(&str),
+    ) -> Result<CommandOutput, CoreError> {
+        let output = match input {
+            Some(input) => self.run_capture_with_file(program, args, input),
+            None => self.run_capture(program, args),
+        }?;
+        output.stderr.lines().for_each(report);
+        Ok(output)
     }
 
     /// Run with the caller's stdin, stdout and stderr.
@@ -54,17 +105,64 @@ impl CommandRunner for SystemRunner {
         capture(program, args, Stdio::null())
     }
 
-    fn run_capture_with_directory(
+    fn run_capture_os(&self, program: &str, args: &[OsString]) -> Result<CommandOutput, CoreError> {
+        capture(program, args, Stdio::null())
+    }
+
+    fn run_capture_with_file(
         &self,
         program: &str,
         args: &[String],
-        directory: &File,
+        input: &File,
     ) -> Result<CommandOutput, CoreError> {
-        let stdin = directory.try_clone().map_err(|source| CoreError::Execute {
+        let stdin = input.try_clone().map_err(|source| CoreError::Execute {
             program: program.into(),
             source,
         })?;
         capture(program, args, Stdio::from(stdin))
+    }
+
+    fn run_capture_reporting(
+        &self,
+        program: &str,
+        args: &[String],
+        input: Option<&File>,
+        report: &dyn Fn(&str),
+    ) -> Result<CommandOutput, CoreError> {
+        let execute = |source| CoreError::Execute {
+            program: program.into(),
+            source,
+        };
+        let stdin = match input {
+            Some(input) => Stdio::from(input.try_clone().map_err(execute)?),
+            None => Stdio::null(),
+        };
+        let mut child = host_command(program, args)
+            .args(args)
+            .stdin(stdin)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(execute)?;
+        let stderr = child
+            .stderr
+            .take()
+            .ok_or_else(|| execute(io::Error::other("Missing command stderr pipe")))?;
+        let (output, stderr) = thread::scope(|scope| {
+            let wait = scope.spawn(move || child.wait_with_output());
+            let received = collect_progress(BufReader::new(stderr), report);
+            let output = wait
+                .join()
+                .map_err(|_| io::Error::other("Wait for command panicked"))
+                .and_then(|output| output);
+            (output, received)
+        });
+        let output = output.map_err(execute)?;
+        Ok(CommandOutput {
+            exit_code: exit_code(output.status),
+            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&stderr.map_err(execute)?).into_owned(),
+        })
     }
 
     fn run_streaming(&self, program: &str, args: &[String]) -> Result<i32, CoreError> {
@@ -100,7 +198,22 @@ impl CommandRunner for SystemRunner {
     }
 }
 
-fn capture(program: &str, args: &[String], stdin: Stdio) -> Result<CommandOutput, CoreError> {
+fn collect_progress(mut reader: impl BufRead, report: &dyn Fn(&str)) -> io::Result<Vec<u8>> {
+    let mut stderr = Vec::new();
+    loop {
+        let start = stderr.len();
+        if reader.read_until(b'\n', &mut stderr)? == 0 {
+            return Ok(stderr);
+        }
+        report(String::from_utf8_lossy(&stderr[start..]).trim_end_matches(['\r', '\n']));
+    }
+}
+
+fn capture(
+    program: &str,
+    args: &[impl AsRef<OsStr>],
+    stdin: Stdio,
+) -> Result<CommandOutput, CoreError> {
     let output = host_command(program, args)
         .args(args)
         .stdin(stdin)
@@ -145,14 +258,66 @@ impl CommandOutput {
     }
 }
 
-fn host_command(program: &str, args: &[String]) -> Command {
+fn host_command(program: &str, args: &[impl AsRef<OsStr>]) -> Command {
     let mut command = Command::new(program);
     if program == "podman" {
         command.arg("--remote=false");
         // runc ignores the annotation used by keep-groups.
-        if args.first().is_some_and(|arg| arg == "create") {
+        if args.first().is_some_and(|arg| arg.as_ref() == "create") {
             command.arg("--runtime=crun");
         }
     }
     command
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Seek, Write};
+
+    use super::*;
+
+    #[test]
+    fn capture_reads_a_file_from_stdin() {
+        let mut input = tempfile::tempfile().unwrap();
+        input.write_all(b"fixture payload\n").unwrap();
+        input.rewind().unwrap();
+        let output = SystemRunner
+            .run_capture_with_file("cat", &[], &input)
+            .unwrap();
+        assert_eq!(output.exit_code, 0);
+        assert_eq!(output.stdout, "fixture payload\n");
+        assert!(output.stderr.is_empty());
+    }
+
+    #[test]
+    fn reports_stderr_before_exit_and_keeps_stdout_private() {
+        let dir = tempfile::tempdir().unwrap();
+        let gate = dir.path().join("continue");
+        let mut input = tempfile::tempfile().unwrap();
+        input.write_all(b"fixture payload\n").unwrap();
+        input.rewind().unwrap();
+        let output = SystemRunner
+            .run_capture_reporting(
+                "sh",
+                &[
+                    "-c".into(),
+                    "cat; printf 'Preparing\n' >&2; for n in 1 2 3 4 5; do
+                         test ! -f \"$1\" || exit 0
+                         sleep 1
+                     done; exit 1"
+                        .into(),
+                    "sh".into(),
+                    gate.to_str().unwrap().into(),
+                ],
+                Some(&input),
+                &|line| {
+                    assert_eq!(line, "Preparing");
+                    File::create(&gate).unwrap();
+                },
+            )
+            .unwrap();
+        assert_eq!(output.exit_code, 0);
+        assert_eq!(output.stdout, "fixture payload\n");
+        assert_eq!(output.stderr, "Preparing\n");
+    }
 }

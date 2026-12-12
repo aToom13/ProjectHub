@@ -3,6 +3,7 @@
 use std::path::Path;
 
 use crate::{
+    build::image_for,
     config::{IpcMode, NetworkMode, ProjectConfig},
     error::{CoreError, invalid},
     probe::{HostEnvironment, validate_username, wayland_socket},
@@ -10,8 +11,19 @@ use crate::{
 };
 
 const KEEP_ALIVE: &str = "trap 'exit 0' TERM INT; while :; do sleep 3600 & wait $!; done";
-const ROS_EXEC: &str = "if [ -n \"${ROS_DISTRO:-}\" ] && [ -x /ros_entrypoint.sh ]; then exec /ros_entrypoint.sh \"$@\"; fi; exec \"$@\"";
-pub(crate) const SHELL: &str = "if [ -x /bin/bash ]; then exec /bin/bash --rcfile /etc/projecthub.bashrc -i; fi; PS1=\"[phub:$PHUB_PROJECT] ${PS1:-\\$ }\"; export PS1; exec /bin/sh -i";
+const ROS_EXEC: &str = r#"
+if [ -n "${ROS_DISTRO:-}" ] && [ -x /ros_entrypoint.sh ]; then
+    exec /ros_entrypoint.sh "$@"
+fi
+case "${ROS_DISTRO:-}" in
+    humble|jazzy|kilted)
+        setup="/opt/ros/$ROS_DISTRO/setup.sh"
+        if [ -r "$setup" ]; then . "$setup" || exit; fi
+        ;;
+esac
+exec "$@"
+"#;
+pub(crate) const SHELL: &str = include_str!("shell.sh");
 
 /// Build an isolated container's Podman create arguments.
 pub fn build_create_args(
@@ -19,6 +31,17 @@ pub fn build_create_args(
     entry: &ProjectEntry,
     host: &HostEnvironment,
     isolated_home: &Path,
+) -> Result<Vec<String>, CoreError> {
+    create_args(config, entry, host, isolated_home, None, None)
+}
+
+pub(crate) fn create_args(
+    config: &ProjectConfig,
+    entry: &ProjectEntry,
+    host: &HostEnvironment,
+    isolated_home: &Path,
+    pod: Option<&str>,
+    image_override: Option<&str>,
 ) -> Result<Vec<String>, CoreError> {
     config.validate()?;
     validate_username(&host.username)?;
@@ -36,7 +59,6 @@ pub fn build_create_args(
         &format!("projecthub.id={}", entry.id),
         "--label",
         &format!("projecthub.name={}", config.name),
-        "--userns=keep-id",
         "--group-add=keep-groups",
         "--security-opt",
         "label=disable",
@@ -46,14 +68,19 @@ pub fn build_create_args(
     ])
     .to_vec();
     // An explicit hostname maps to the container's identity even with host networking.
-    args.push(
-        if config.capabilities.network == NetworkMode::Host {
-            "--network=host"
-        } else {
-            "--network=private"
-        }
-        .into(),
-    );
+    if let Some(pod) = pod {
+        args.extend(strings(["--pod", pod]));
+    } else {
+        args.push("--userns=keep-id".into());
+        args.push(
+            if config.capabilities.network == NetworkMode::Host {
+                "--network=host"
+            } else {
+                "--network=private"
+            }
+            .into(),
+        );
+    }
     if config.capabilities.ipc == IpcMode::Host {
         args.push("--ipc=host".into());
     } else {
@@ -75,8 +102,19 @@ pub fn build_create_args(
     for device in &config.devices {
         args.extend(strings(["--device", mount_path(device)?]));
     }
+    if config.capabilities.usb_bus {
+        bind(&mut args, Path::new("/dev/bus/usb"), "/dev/bus/usb", false)?;
+    }
     for (key, value) in &config.env {
         env_arg(&mut args, key, value);
+    }
+    if !config.env.contains_key("ROS_DISTRO")
+        && let Some(release) = config
+            .provision
+            .as_ref()
+            .and_then(|provision| provision.ros_release())
+    {
+        env_arg(&mut args, "ROS_DISTRO", release);
     }
     env_arg(&mut args, "HOME", &home);
     env_arg(&mut args, "USER", &host.username);
@@ -127,7 +165,7 @@ pub fn build_create_args(
     args.extend(strings([
         "--entrypoint",
         "/bin/sh",
-        &config.image,
+        image_override.unwrap_or(&image_for(config, entry)),
         "-c",
         KEEP_ALIVE,
     ]));
@@ -192,10 +230,43 @@ pub(crate) fn with_ros(args: &mut Vec<String>) {
     args.extend(strings(["/bin/sh", "-c", ROS_EXEC, "phub"]));
 }
 
+pub(crate) fn root_setup_args(container: &str, command: &str) -> Vec<String> {
+    // Catalog commands run with a fixed environment and outside the workspace.
+    strings([
+        "exec",
+        "--user",
+        "0:0",
+        "--workdir",
+        "/",
+        "--env",
+        "LD_PRELOAD=",
+        "--env",
+        "LD_LIBRARY_PATH=",
+        "--env",
+        "LD_AUDIT=",
+        "--env",
+        "GLIBC_TUNABLES=",
+        "--env",
+        "LC_ALL=C",
+        container,
+        "/usr/bin/env",
+        "-i",
+        "HOME=/",
+        "PATH=/usr/sbin:/usr/bin:/sbin:/bin",
+        "/bin/sh",
+        "-c",
+        command,
+    ])
+    .to_vec()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::templates::configure;
+    use crate::{
+        provisioning::{Base, Package, ProvisionConfig},
+        templates::configure,
+    };
 
     fn host() -> HostEnvironment {
         HostEnvironment {
@@ -214,6 +285,34 @@ mod tests {
             pulse_socket: Some("/run/user/1000/pulse/native".into()),
             term: Some("xterm".into()),
             colorterm: None,
+        }
+    }
+
+    #[test]
+    fn provisions_ros_distro_unless_configuration_already_sets_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = configure("sample", None, None).unwrap();
+        config.provision = Some(ProvisionConfig {
+            base: Base::Ubuntu2404,
+            packages: vec![Package::RosJazzyBase],
+        });
+        let entry = ProjectEntry::new(&config, dir.path().into(), &[]).unwrap();
+        for (override_value, expected) in [
+            (None, "ROS_DISTRO=jazzy"),
+            (Some("custom"), "ROS_DISTRO=custom"),
+        ] {
+            if let Some(value) = override_value {
+                config.env.insert("ROS_DISTRO".into(), value.into());
+            }
+            let args =
+                build_create_args(&config, &entry, &host(), Path::new("/isolated/home")).unwrap();
+            assert_eq!(
+                args.windows(2)
+                    .filter(|pair| pair[0] == "-e" && pair[1].starts_with("ROS_DISTRO="))
+                    .map(|pair| pair[1].as_str())
+                    .collect::<Vec<_>>(),
+                [expected]
+            );
         }
     }
 
@@ -240,13 +339,13 @@ mod tests {
                 &format!("projecthub.id={}", entry.id),
                 "--label",
                 "projecthub.name=sample",
-                "--userns=keep-id",
                 "--group-add=keep-groups",
                 "--security-opt",
                 "label=disable",
                 "--image-volume=ignore",
                 "--pull=never",
                 "--stop-signal=TERM",
+                "--userns=keep-id",
                 "--network=host",
                 "--ipc=host",
                 "-v",
@@ -294,6 +393,35 @@ mod tests {
                 KEEP_ALIVE,
             ])
         );
+    }
+
+    #[test]
+    fn pod_inherits_namespaces_and_uses_archived_image_with_usb_bus() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = configure("sample", None, None).unwrap();
+        config.capabilities.usb_bus = true;
+        let entry = ProjectEntry::new(&config, dir.path().into(), &[]).unwrap();
+        let args = create_args(
+            &config,
+            &entry,
+            &host(),
+            Path::new("/isolated/home"),
+            Some("phub-pod-test"),
+            Some("localhost/archived:test"),
+        )
+        .unwrap();
+        assert!(
+            args.windows(2)
+                .any(|pair| pair == ["--pod", "phub-pod-test"])
+        );
+        assert!(
+            args.windows(2)
+                .any(|pair| pair == ["-v", "/dev/bus/usb:/dev/bus/usb"])
+        );
+        assert!(args.iter().any(|arg| arg == "localhost/archived:test"));
+        assert!(!args.iter().any(|arg| arg.starts_with("--userns")
+            || arg.starts_with("--network")
+            || arg == "docker.io/library/ubuntu:24.04"));
     }
 
     #[test]

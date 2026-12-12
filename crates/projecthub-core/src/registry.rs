@@ -5,7 +5,7 @@ use std::{
     env, fs,
     fs::File,
     io::{self, Write},
-    os::unix::fs::{DirBuilderExt, MetadataExt},
+    os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
 };
 
@@ -260,11 +260,89 @@ pub(crate) fn write_json(path: &Path, data: &impl Serialize) -> Result<(), CoreE
         path: path.to_owned(),
         source,
     })?;
+    write_bytes(path, &bytes, 0o600)
+}
+
+pub(crate) fn write_bytes(path: &Path, bytes: &[u8], mode: u32) -> Result<(), CoreError> {
+    stage_bytes(path, bytes, mode, "tmp")?
+        .persist(path)
+        .map_err(|err| io_error("Replace", path, err.error))?;
+    sync_parent(path)
+}
+
+pub(crate) fn write_bytes_if_unchanged(
+    path: &Path,
+    bytes: &[u8],
+    mode: u32,
+    original: Option<&str>,
+) -> Result<Option<PathBuf>, CoreError> {
+    let staged = stage_bytes(path, bytes, mode, "phub-previous")?;
+    let Some(original) = original else {
+        staged
+            .persist_noclobber(path)
+            .map_err(|err| io_error("Create", path, err.error))?;
+        sync_parent(path)?;
+        return Ok(None);
+    };
+
+    let generated = staged
+        .as_file()
+        .metadata()
+        .map_err(|err| io_error("Inspect pending edit for", path, err))?;
+    let mut exchanged = staged.into_temp_path();
+    exchange_files(&exchanged, path)?;
+    if file_matches(&exchanged, original.as_bytes(), mode).unwrap_or(false) {
+        // A process with the old inode open can still finish writing through that handle.
+        // Keep its inode reachable without overwriting the new configuration.
+        exchanged.disable_cleanup(true);
+        sync_parent(path)?;
+        return Ok(Some(exchanged.to_path_buf()));
+    }
+
+    // The exchange captures exactly what was present at replacement. Restore it if the
+    // generated version is still current. A second concurrent edit must also be retained.
+    let generated_at = |path: &Path| {
+        fs::symlink_metadata(path)
+            .is_ok_and(|meta| (meta.dev(), meta.ino()) == (generated.dev(), generated.ino()))
+            && file_matches(path, bytes, mode).unwrap_or(false)
+    };
+    if generated_at(path) && exchange_files(&exchanged, path).is_ok() && generated_at(&exchanged) {
+        sync_parent(path)?;
+        return Err(invalid(format!(
+            "Retained the competing save at {}. Retry the ProjectHub update.",
+            path.display()
+        )));
+    }
+    exchanged.disable_cleanup(true);
+    Err(invalid(format!(
+        "{} changed during the update. A competing version is saved at {}.",
+        path.display(),
+        exchanged.display()
+    )))
+}
+
+fn file_matches(path: &Path, bytes: &[u8], mode: u32) -> io::Result<bool> {
+    let metadata = fs::symlink_metadata(path)?;
+    Ok(metadata.is_file() && metadata.mode() & 0o777 == mode && fs::read(path)? == bytes)
+}
+
+fn exchange_files(left: &Path, right: &Path) -> Result<(), CoreError> {
+    use rustix::fs::{CWD, RenameFlags, renameat_with};
+    renameat_with(CWD, left, CWD, right, RenameFlags::EXCHANGE)
+        .map_err(|err| io_error("Exchange saved version at", right, err.into()))
+}
+
+fn stage_bytes(
+    path: &Path,
+    bytes: &[u8],
+    mode: u32,
+    label: &str,
+) -> Result<tempfile::NamedTempFile, CoreError> {
     let parent = path
         .parent()
         .ok_or_else(|| invalid("State file has no parent directory"))?;
     let prefix = format!(
-        "{}.tmp.{}.",
+        "{}.{label}.{}.",
         path.file_name()
             .and_then(|name| name.to_str())
             .unwrap_or("state"),
@@ -274,14 +352,26 @@ pub(crate) fn write_json(path: &Path, data: &impl Serialize) -> Result<(), CoreE
         .prefix(&prefix)
         .tempfile_in(parent)
         .map_err(|err| io_error("Create temporary state for", path, err))?;
-    tmp.write_all(&bytes)
+    tmp.write_all(bytes)
+        .and_then(|()| {
+            tmp.as_file()
+                .set_permissions(fs::Permissions::from_mode(mode))
+        })
         .and_then(|()| tmp.as_file().sync_all())
         .map_err(|err| io_error("Write temporary state for", path, err))?;
-    tmp.persist(path)
-        .map_err(|err| io_error("Replace", path, err.error))?;
+    Ok(tmp)
+}
+
+fn sync_parent(path: &Path) -> Result<(), CoreError> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| invalid("State file has no parent directory"))?;
     File::open(parent)
         .and_then(|dir| dir.sync_all())
-        .map_err(|err| io_error("Sync directory", parent, err))
+        .map_err(|source| CoreError::StateSync {
+            path: parent.to_owned(),
+            source,
+        })
 }
 
 pub(crate) fn find_workspace(directory: &Path) -> Result<Option<&Path>, CoreError> {
@@ -300,6 +390,46 @@ pub(crate) fn find_workspace(directory: &Path) -> Result<Option<&Path>, CoreErro
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn atomic_writes_install_the_requested_modes() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("launcher");
+        for mode in [0o700, 0o644] {
+            write_bytes(&file, b"data", mode).unwrap();
+            assert_eq!(fs::metadata(&file).unwrap().mode() & 0o777, mode);
+            assert_eq!(fs::read(&file).unwrap(), b"data");
+        }
+    }
+
+    #[test]
+    fn conditional_save_preserves_a_concurrent_creation_or_edit() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("settings.json");
+        write_bytes(&file, b"user save", 0o644).unwrap();
+        for previous in [None, Some("old version")] {
+            assert!(write_bytes_if_unchanged(&file, b"generated save", 0o644, previous).is_err());
+            assert_eq!(fs::read(&file).unwrap(), b"user save");
+        }
+        write_bytes_if_unchanged(&file, b"merged save", 0o644, Some("user save")).unwrap();
+        assert_eq!(fs::read(&file).unwrap(), b"merged save");
+    }
+
+    #[test]
+    fn replacing_settings_keeps_an_open_writers_original_inode_reachable() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        write_bytes(&path, b"original", 0o644).unwrap();
+        let mut writer = File::options().write(true).open(&path).unwrap();
+        let backup = write_bytes_if_unchanged(&path, b"merged", 0o644, Some("original"))
+            .unwrap()
+            .unwrap();
+        writer.set_len(0).unwrap();
+        writer.write_all(b"late save").unwrap();
+        writer.sync_all().unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"merged");
+        assert_eq!(fs::read(&backup).unwrap(), b"late save");
+    }
 
     #[test]
     fn registry_atomic_replace_add_and_remove() {
