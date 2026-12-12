@@ -130,7 +130,7 @@ fn read_password(label: &str) -> Result<Zeroizing<String>> {
     let mut out = io::stderr().lock();
     write!(out, "{label}")?;
     out.flush()?;
-    let mut password = Zeroizing::new(String::new());
+    let mut password = Zeroizing::new(String::with_capacity(255));
     loop {
         let Event::Key(key) = event::read()? else {
             continue;

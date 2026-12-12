@@ -199,6 +199,8 @@ impl<T> Session<T> {
         let status = self.child.try_wait().context("Read project shell status")?;
         if status.is_none() {
             self.flush_input().context("Write project terminal")?;
+        } else {
+            self.show_input_notice(None);
         }
         Ok(if drained { status } else { None })
     }
@@ -259,12 +261,11 @@ impl<T> Session<T> {
         // Render retained terminal cells and restore the guest cursor after drawing the status line.
         write!(out, "\x1b[0m\x1b[2J\x1b[H{}", screen.contents_formatted())?;
         if height > 1 {
-            let notice: String = self
-                .input_notice
-                .unwrap_or(footer)
-                .chars()
-                .take(usize::from(width))
-                .collect();
+            let notice = self.input_notice.map_or_else(
+                || footer.to_owned(),
+                |message| format!("{footer}  ·  {message}"),
+            );
+            let notice: String = notice.chars().take(usize::from(width)).collect();
             write!(out, "\x1b[{height};1H\x1b[0;7m\x1b[2K{notice}\x1b[0m")?;
         }
         write!(out, "{}", screen.cursor_state_formatted())?;

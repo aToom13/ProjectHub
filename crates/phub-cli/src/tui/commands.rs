@@ -34,7 +34,8 @@ impl Palette {
     }
 
     pub(super) fn paste(&mut self, text: &str) {
-        self.field.insert(text);
+        let text = text.replace(['\r', '\n', '\t'], " ");
+        self.field.insert(&text);
         self.selection.select_first();
         self.error = None;
     }
@@ -58,7 +59,21 @@ impl Palette {
             KeyCode::Down => self.selection.select_next(),
             KeyCode::Insert => {
                 if let Some(project) = project {
+                    if self.field.value[..self.field.cursor]
+                        .chars()
+                        .next_back()
+                        .is_some_and(|c| !c.is_whitespace())
+                    {
+                        self.field.insert(" ");
+                    }
                     self.field.insert(project);
+                    if self.field.value[self.field.cursor..]
+                        .chars()
+                        .next()
+                        .is_some_and(|c| !c.is_whitespace())
+                    {
+                        self.field.insert(" ");
+                    }
                 }
             }
             KeyCode::Enter | KeyCode::Tab | KeyCode::F(1) => {
@@ -70,7 +85,7 @@ impl Palette {
                     if key.code == KeyCode::F(1) {
                         return Ok(Some(vec![name, "--help".into()]));
                     }
-                    if !self.field.value.trim_start().contains(char::is_whitespace) {
+                    if !self.command_text().contains(char::is_whitespace) {
                         self.field = Field::default();
                         self.field.insert(&format!("{name} "));
                         self.selection.select_first();
@@ -85,10 +100,13 @@ impl Palette {
         Ok(None)
     }
 
-    fn matches(&self) -> impl Iterator<Item = &clap::Command> {
+    fn command_text(&self) -> &str {
         let field = self.field.value.trim_start();
-        let first = field.strip_prefix("phub ").unwrap_or(field);
-        let prefix = first.split_whitespace().next().unwrap_or("");
+        field.strip_prefix("phub ").unwrap_or(field).trim_start()
+    }
+
+    fn matches(&self) -> impl Iterator<Item = &clap::Command> {
+        let prefix = self.command_text().split_whitespace().next().unwrap_or("");
         self.commands
             .get_subcommands()
             .filter(move |cmd| !cmd.is_hide_set() && cmd.get_name().starts_with(prefix))
@@ -176,5 +194,20 @@ mod tests {
         palette.field = Field::default();
         palette.paste(r#"status "unclosed"#);
         assert!(palette.key(KeyCode::Enter.into(), None).is_err());
+    }
+
+    #[test]
+    fn command_palette_preserves_argument_boundaries_when_editing() {
+        let mut palette = Palette::new();
+        palette.paste("phub sta");
+        palette.key(KeyCode::Tab.into(), None).unwrap();
+        assert_eq!(palette.field.value, "status ");
+        palette.key(KeyCode::Backspace.into(), None).unwrap();
+        palette.key(KeyCode::Insert.into(), Some("demo")).unwrap();
+        assert_eq!(palette.field.value, "status demo");
+        palette.field = Field::default();
+        palette.paste("status\r\ndemo");
+        let args = palette.key(KeyCode::Enter.into(), None).unwrap().unwrap();
+        assert_eq!(args, ["status", "demo"]);
     }
 }

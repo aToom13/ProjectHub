@@ -68,7 +68,10 @@ pub trait CommandRunner: Send + Sync {
         )))
     }
 
-    /// Capture stdout and stderr, reporting stderr lines as they arrive.
+    /// Capture stdout and stderr and report stderr lines.
+    ///
+    /// The default adapter reports after capture finishes. `SystemRunner` reports
+    /// while the subprocess is running.
     fn run_capture_reporting(
         &self,
         program: &str,

@@ -21,6 +21,6 @@ ratatui.workspace = true
 rustix.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-shell-words = "1.1"
+shell-words.workspace = true
 vt100.workspace = true
 zeroize.workspace = true
