@@ -2,6 +2,7 @@
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
 mod gui;
+mod lsp;
 mod mcp;
 mod project_options;
 mod terminal_session;
@@ -20,6 +21,7 @@ use std::{
 use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use projecthub_core::{
+    config::Access,
     desktop_export::{AppIcon, AppOptions},
     devices,
     error::CoreError,
@@ -40,6 +42,13 @@ const DASHBOARD_APP: &str = "dashboard-app";
 #[command(
     name = "phub",
     version,
+    disable_version_flag = true,
+    arg(clap::Arg::new("version")
+        .short('v')
+        .visible_short_alias('V')
+        .long("version")
+        .action(clap::ArgAction::Version)
+        .help("Print version")),
     about = "Manage isolated Linux project environments with rootless Podman"
 )]
 struct Cli {
@@ -130,6 +139,15 @@ enum Command {
         /// Container language server executable
         #[arg(long = "bin")]
         program: String,
+        /// Translate LSP file URIs between host and guest workspace paths
+        #[arg(long)]
+        map_uris: bool,
+    },
+    #[command(hide = true)]
+    LspStdio {
+        project: String,
+        #[arg(last = true, required = true, num_args = 1..)]
+        argv: Vec<String>,
     },
     /// Add a container application to the desktop menu
     ExportApp {
@@ -138,6 +156,12 @@ enum Command {
         /// Application executable inside the container
         #[arg(long = "bin")]
         program: String,
+        /// Unique application ID (defaults to the executable's basename)
+        #[arg(long)]
+        id: Option<String>,
+        /// Replace the application registered with this ID
+        #[arg(long)]
+        replace: bool,
         /// Menu display name
         #[arg(long)]
         label: Option<String>,
@@ -221,7 +245,7 @@ enum Command {
         #[command(flatten)]
         settings: LocalOptions,
     },
-    /// Launch or list the project's desktop applications
+    /// Manage the project's background applications
     App {
         #[command(subcommand)]
         command: AppCommand,
@@ -235,7 +259,11 @@ enum Command {
     Doctor,
     /// Update an installation made with ProjectHub setup
     #[command(long_flag = "update")]
-    Update,
+    Update {
+        /// Install missing dependencies without confirmation
+        #[arg(long)]
+        yes: bool,
+    },
     /// Uninstall ProjectHub while keeping user projects and data
     #[command(long_flag = "remove")]
     Remove {
@@ -267,6 +295,10 @@ enum AppCommand {
     Launch { project: String, app: String },
     /// List registered applications and their runtime status
     List(Target),
+    /// Show recent output and the exit status of a background application
+    Logs { project: String, app: String },
+    /// Stop a single background application
+    Stop { project: String, app: String },
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -345,6 +377,16 @@ struct Source {
     /// Install a catalog package on first startup (repeatable)
     #[arg(long = "package", value_parser = package_parser())]
     packages: Vec<Package>,
+    /// Host network/desktop, isolated network, or a private GUI (for new YAML)
+    #[arg(long, value_enum)]
+    access: Option<ProjectAccess>,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum ProjectAccess {
+    Host,
+    Isolated,
+    PrivateGui,
 }
 
 impl Source {
@@ -353,6 +395,11 @@ impl Source {
             template: self.template.as_deref(),
             image: self.image.as_deref(),
             start: false,
+            access: self.access.map(|access| match access {
+                ProjectAccess::Host => Access::Host,
+                ProjectAccess::Isolated => Access::Isolated,
+                ProjectAccess::PrivateGui => Access::PrivateGui,
+            }),
         }
     }
 
@@ -411,7 +458,7 @@ fn run() -> Result<i32> {
         .is_some_and(|arg| arg == "--");
     let cli = Cli::parse_from(argv);
     match cli.command {
-        Command::Update => return maintenance("--update", false),
+        Command::Update { yes } => return maintenance("--update", yes),
         Command::Remove { yes } => return maintenance("--remove", yes),
         _ => {}
     }
@@ -583,7 +630,10 @@ fn run() -> Result<i32> {
                 let workspace = workspace::Workspace::open(hub.data_path())?
                     .context("Install tmux to launch background applications")?;
                 if workspace.open_app(&entry, hub.data_path(), &app)? {
-                    writeln!(out, "Started {app} for {project}")?;
+                    writeln!(
+                        out,
+                        "Launch requested for {app} in {project}. Check `phub app list {project}` for status."
+                    )?;
                 } else {
                     writeln!(out, "{app} is already running for {project}")?;
                 }
@@ -597,6 +647,31 @@ fn run() -> Result<i32> {
                 for (name, app) in hub.exported_apps(&entry)? {
                     let state = workspace::app_state(&running, &entry.id, &name);
                     writeln!(out, "{name}  {state}  {}", app.label)?;
+                }
+            }
+            ref action @ (AppCommand::Logs {
+                ref project,
+                ref app,
+            }
+            | AppCommand::Stop {
+                ref project,
+                ref app,
+            }) => {
+                let entry = resolve(Some(project))?;
+                if !hub.exported_apps(&entry)?.contains_key(app) {
+                    bail!("No exported application named {app}");
+                }
+                let workspace = workspace::Workspace::open(hub.data_path())?
+                    .context("Install tmux to manage background applications")?;
+                let listings = workspace.list()?;
+                if workspace::app_state(&listings, &entry.id, app) == "Ready" {
+                    bail!("No background session for {app}; run phub app launch first");
+                }
+                if matches!(action, AppCommand::Logs { .. }) {
+                    write!(out, "{}", workspace.app_logs(&entry.id, app)?)?;
+                } else {
+                    workspace.stop_app(&entry.id, app)?;
+                    writeln!(out, "Stopped {app} for {project}")?;
                 }
             }
         },
@@ -638,13 +713,20 @@ fn run() -> Result<i32> {
             writeln!(out, "Project      {}", entry.name)?;
             writeln!(out, "Workspace    {}", entry.workspace_path.display())?;
             writeln!(out, "Image        {}", status.image)?;
-            writeln!(out, "Container    {}", entry.container_name)?;
+            writeln!(out, "Container    {}", status.container_name)?;
             writeln!(
                 out,
                 "ID           {}",
                 status.container_id.as_deref().unwrap_or("—")
             )?;
             writeln!(out, "State        {}", status.state)?;
+            if status.setup_pending {
+                writeln!(
+                    out,
+                    "Setup        Incomplete. Fix any setup errors, then run phub shell {}.",
+                    entry.name
+                )?;
+            }
             for (label, values) in [
                 ("GPU", status.gpu),
                 ("GUI", status.gui),
@@ -696,14 +778,24 @@ fn run() -> Result<i32> {
             }
             return Ok(hub.code(&entry, editor.into(), terminal_profile, output)?);
         }
-        Command::LspShim { target, program } => {
+        Command::LspShim {
+            target,
+            program,
+            map_uris,
+        } => {
             let entry = resolve(target.name.as_deref())?;
-            let path = hub.lsp_shim(&entry, &program, output)?;
+            let path = hub.lsp_shim(&entry, &program, map_uris, output)?;
             writeln!(out, "{}", path.display())?;
+        }
+        Command::LspStdio { project, argv } => {
+            drop(out);
+            return lsp::run(&resolve(Some(&project))?, &argv);
         }
         Command::ExportApp {
             target,
             program,
+            id,
+            replace,
             label,
             icon,
             container_icon,
@@ -714,6 +806,8 @@ fn run() -> Result<i32> {
                 &entry,
                 &AppOptions {
                     program: &program,
+                    id: id.as_deref(),
+                    replace,
                     args: &args,
                     label: label.as_deref(),
                     icon: icon
@@ -884,20 +978,34 @@ fn run() -> Result<i32> {
         Command::Doctor
         | Command::Tui { .. }
         | Command::Mcp
-        | Command::Update
+        | Command::Update { .. }
         | Command::Remove { .. } => {}
     }
     Ok(0)
 }
 
 fn maintenance(action: &str, yes: bool) -> Result<i32> {
+    const SETUP: &str = include_str!("../../../setup.sh");
     let mut command = process::Command::new("bash");
-    command.args([
-        "-c",
-        include_str!("../../../setup.sh"),
-        "phub setup",
-        action,
-    ]);
+    if action == "--update" {
+        command.args(["-c", r#"
+set -eu
+installer=$(mktemp)
+trap 'rm -f -- "$installer"' EXIT
+embedded=$1
+shift
+status=$(curl --silent --show-error --location --proto '=https' --proto-redir '=https' \
+    --connect-timeout 10 --max-time 30 --max-filesize 65536 --output "$installer" --write-out '%{http_code}' \
+    'https://github.com/aToom13/ProjectHub/releases/latest/download/setup.sh')
+case "$status" in
+    200) bash "$installer" "$@" ;;
+    404) bash -c "$embedded" 'phub setup' "$@" ;;
+    *) printf 'Cannot download the ProjectHub updater (HTTP %s).\n' "$status" >&2; exit 1 ;;
+esac
+"#, "phub update", SETUP, action]);
+    } else {
+        command.args(["-c", SETUP, "phub setup", action]);
+    }
     if yes {
         command.arg("--yes");
     }
@@ -1085,6 +1193,7 @@ mod tests {
             template: None,
             image: Some("ubuntu".into()),
             config_error: None,
+            setup_pending: false,
             state: "running".into(),
             services: Default::default(),
             home_bytes: Some(u64::MAX),

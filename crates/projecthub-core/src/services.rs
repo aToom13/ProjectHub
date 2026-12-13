@@ -39,27 +39,29 @@ impl<R: CommandRunner> Hub<R> {
         if config.services.is_empty() {
             return Ok(None);
         }
-        let name = pod_name(entry);
+        let alternate = self.meta(entry)?.is_some_and(|meta| meta.alternate);
+        let name = pod_name(entry, alternate);
         let owner = format!("projecthub.id={}", entry.id);
         let network = match config.capabilities.network {
             NetworkMode::Host => "--network=host",
             NetworkMode::Isolated => "--network=bridge",
         };
-        let output = self
-            .capture(&strings([
-                "pod",
-                "create",
-                "--name",
-                &name,
-                "--share=net",
-                "--userns=keep-id",
-                network,
-                "--label",
-                "managed-by=projecthub",
-                "--label",
-                &owner,
-            ]))?
-            .checked("Create project pod")?;
+        let mut args = strings([
+            "pod",
+            "create",
+            "--name",
+            &name,
+            "--share=net",
+            "--userns=keep-id",
+            network,
+            "--label",
+            "managed-by=projecthub",
+            "--label",
+            &owner,
+        ])
+        .to_vec();
+        args.extend(crate::podman_spec::published_ports(config));
+        let output = self.capture(&args)?.checked("Create project pod")?;
         let pod = output.stdout.trim();
         if pod.is_empty() {
             return Err(invalid("Podman did not return a project pod ID"));
@@ -69,6 +71,7 @@ impl<R: CommandRunner> Hub<R> {
                 .service_args(
                     entry,
                     pod,
+                    &format!("{}{service_name}", service_prefix(entry, alternate)),
                     service_name,
                     service,
                     service_image(service_name, service, seed),
@@ -86,6 +89,7 @@ impl<R: CommandRunner> Hub<R> {
         &self,
         entry: &ProjectEntry,
         pod: &str,
+        container_name: &str,
         name: &str,
         service: &Service,
         image: &str,
@@ -95,7 +99,7 @@ impl<R: CommandRunner> Hub<R> {
             "--pod",
             pod,
             "--name",
-            &format!("phub-svc-{}-{name}", entry.id),
+            container_name,
             "--label",
             "managed-by=projecthub",
             "--label",
@@ -195,7 +199,16 @@ impl<R: CommandRunner> Hub<R> {
     }
 
     fn inspect_pod(&self, entry: &ProjectEntry) -> Result<Option<Pod>, CoreError> {
-        let name = pod_name(entry);
+        let alternate = self.meta(entry)?.is_some_and(|meta| meta.alternate);
+        self.inspect_pod_slot(entry, alternate)
+    }
+
+    fn inspect_pod_slot(
+        &self,
+        entry: &ProjectEntry,
+        alternate: bool,
+    ) -> Result<Option<Pod>, CoreError> {
+        let name = pod_name(entry, alternate);
         let output = self.capture(&strings(["pod", "exists", &name]))?;
         if output.exit_code == 1 {
             return Ok(None);
@@ -226,7 +239,16 @@ impl<R: CommandRunner> Hub<R> {
     }
 
     pub(super) fn remove_pod(&self, entry: &ProjectEntry) -> Result<(), CoreError> {
-        if let Some(pod) = self.inspect_pod(entry)? {
+        let alternate = self.meta(entry)?.is_some_and(|meta| meta.alternate);
+        self.remove_pod_slot(entry, alternate)
+    }
+
+    pub(super) fn remove_pod_slot(
+        &self,
+        entry: &ProjectEntry,
+        alternate: bool,
+    ) -> Result<(), CoreError> {
+        if let Some(pod) = self.inspect_pod_slot(entry, alternate)? {
             self.capture(&strings(["pod", "rm", "--force", "--ignore", &pod.id]))?
                 .checked("Remove project pod and sidecars")?;
         }
@@ -239,8 +261,14 @@ fn service_image<'a>(name: &str, service: &'a Service, seed: Option<&'a Seed>) -
         .map_or(&service.image, String::as_str)
 }
 
-fn pod_name(entry: &ProjectEntry) -> String {
-    format!("phub-pod-{}", entry.id)
+fn pod_name(entry: &ProjectEntry, alternate: bool) -> String {
+    let suffix = if alternate { ".alt" } else { "" };
+    format!("phub-pod-{}{suffix}", entry.id)
+}
+
+pub(super) fn service_prefix(entry: &ProjectEntry, alternate: bool) -> String {
+    let suffix = if alternate { ".alt" } else { "" };
+    format!("phub-svc-{}{suffix}-", entry.id)
 }
 
 #[derive(Deserialize)]

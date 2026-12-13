@@ -13,6 +13,12 @@ use crate::{
 const APT: &str = "apt-get -o Acquire::Retries=1 -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15 -o Acquire::Languages=none";
 const CURL: &str = "timeout 180s curl -fLSs --retry 1 --connect-timeout 10 --speed-limit 1024 --speed-time 15 --proto '=https' --proto-redir '=https'";
 
+pub(crate) fn python_setup() -> String {
+    format!(
+        "export DEBIAN_FRONTEND=noninteractive; {APT} update && {APT} install -y --no-install-recommends python3 python3-pip python3-venv python3-tk libgl1 libegl1"
+    )
+}
+
 /// A supported Linux base for a new project.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case")]

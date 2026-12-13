@@ -47,7 +47,7 @@ async fn discovers_projecthub_tools_over_stdio() {
         let response: Value =
             serde_json::from_str(&output.next_line().await.unwrap().unwrap()).unwrap();
         let tools = response["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 10);
+        assert_eq!(tools.len(), 19);
         for name in [
             "list_projects",
             "project_status",
@@ -59,6 +59,15 @@ async fn discovers_projecthub_tools_over_stdio() {
             "gui_screenshot",
             "gui_click",
             "gui_type",
+            "create_project",
+            "register_project",
+            "start_project",
+            "stop_project",
+            "apply_project",
+            "snapshot_project",
+            "export_project",
+            "import_project",
+            "delete_project",
         ] {
             assert!(tools.iter().any(|tool| tool["name"] == name), "{name}");
         }

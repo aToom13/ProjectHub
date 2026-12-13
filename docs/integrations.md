@@ -22,7 +22,7 @@ For an NVIDIA hardware check, confirm the host driver with `nvidia-smi` and list
 
 Enable a private screen when an agent needs to operate a project's GUI while you work on your own desktop. ProjectHub starts Sway and XWayland inside the Linux project container. The host display sockets and Xauthority stay outside that container. The agent sends input directly to the project's Wayland compositor. The optional GTK preview works on host Wayland and X11 and receives the screen over a project-owned Unix socket.
 
-In `projecthub.yaml`, add these settings to your existing `capabilities` block:
+For a new project, choose **Private GUI and isolated network** in the dashboard or pass `phub create NAME --access private-gui`. For an existing project, run `phub gui enable NAME` from the CLI or the dashboard command menu. It saves the following settings and preserves other YAML fields.
 
 ```yaml
 capabilities:
@@ -59,12 +59,12 @@ The scanner reports supported devices and current host read/write access. The Po
 
 ```sh
 phub code robot --editor code --terminal-profile
-phub lsp-shim robot --bin clangd
+phub lsp-shim robot --bin clangd --map-uris
 ```
 
 The editor runs on the host against the host workspace. Available editor values are `code`, `cursor`, `zed`, and `nvim`. Code and Cursor support the optional workspace terminal profile. ProjectHub merges the profile into `.vscode/settings.json`, preserves the existing default profile, and backs up settings before a change.
 
-The LSP shim is an executable host wrapper for a program already available in the guest. Use the emitted path as the editor's language server command. Match the server and client's workspace paths if the editor uses absolute file URIs. The wrapper forwards arguments and streams and is removed when the isolated environment is cleaned.
+The LSP shim is an executable host wrapper for a program already available in the guest. Use the emitted path as the editor's language server command. Use `--map-uris` for a stdio LSP server when the editor and guest use different workspace paths. ProjectHub maps standard file URIs under the workspace in both directions. Files outside the workspace use their original URIs. The wrapper forwards arguments and streams and is removed when the isolated environment is cleaned.
 
 ### Attach VS Code to the project container
 

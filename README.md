@@ -18,14 +18,14 @@ ProjectHub supports local OCI images, Containerfile builds, application provisio
 On Arch Linux or CachyOS x86-64, open the interactive setup menu:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/aToom13/ProjectHub/v0.3.0/setup.sh | bash
+curl -fsSL https://raw.githubusercontent.com/aToom13/ProjectHub/main/setup.sh | bash
 ```
 
 Run setup as your regular user. It downloads the latest GitHub release, checks download integrity against the release SHA-256 checksum, and installs a stable `~/.local/bin/phub` command. It uses `sudo pacman` only when system packages are missing. If pacman reports outdated package lists or failed mirror downloads, complete your usual system upgrade before retrying setup. For unattended setup, pass `bash -s -- --install --yes` on the right of the pipe.
 
 Setup installs the GTK live preview dependencies and registers the bundled `phub mcp` server when Codex is available. Start a new Codex session to load the tools. Existing Codex registrations are preserved.
 
-Open a terminal and run `phub` for the dashboard or `phub doctor` to inspect the host. Use `phub --update` to update a setup-managed installation and `phub --remove` to uninstall it. Removal keeps registered projects, isolated homes, Podman objects, and system packages. On Fish, setup adds the command to new sessions when the user bin directory is missing from PATH. Setup prints the binary location and PATH guidance for other shells.
+Open a terminal and run `phub` for the dashboard, `phub -v` for the version, or `phub doctor` to inspect the host. Use `phub --update` to update a setup-managed installation and `phub --remove` to uninstall it. Removal keeps registered projects, isolated homes, Podman objects, and system packages. On Bash and Fish, setup adds the command to new sessions when the user bin directory is missing from PATH. Setup prints the binary location and PATH guidance for other shells.
 
 ```sh
 phub catalog --os ubuntu-24.04

@@ -132,7 +132,7 @@ impl<R: CommandRunner> Hub<R> {
             let config = self.load_config(entry)?;
             self.ensure_started(entry, &config, &mut self.host()?, &notify)?;
             attached_container_uri(
-                &entry.container_name,
+                &super::runtime_name(entry, self.meta(entry)?.is_some_and(|meta| meta.alternate)),
                 socket
                     .to_str()
                     .ok_or_else(|| invalid("The Podman socket path must be UTF-8"))?,
@@ -151,6 +151,7 @@ impl<R: CommandRunner> Hub<R> {
         &self,
         entry: &ProjectEntry,
         program: &str,
+        map_uris: bool,
         notify: impl Fn(&str),
     ) -> Result<PathBuf, CoreError> {
         let name = app_name(program)?;
@@ -163,8 +164,9 @@ impl<R: CommandRunner> Hub<R> {
         private_dir(&bin)?;
         let path = bin.join(name);
         let phub = executable()?;
+        let command = if map_uris { "lsp-stdio" } else { "run" };
         let script = format!(
-            "#!/bin/sh\nexport PROJECTHUB_DATA_DIR={}\nexec {} run {} -- {} \"$@\"\n",
+            "#!/bin/sh\nexport PROJECTHUB_DATA_DIR={}\nexec {} {command} {} -- {} \"$@\"\n",
             shell_quote(mount_path(&self.data)?),
             shell_quote(&phub),
             shell_quote(&entry.name),

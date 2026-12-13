@@ -28,7 +28,7 @@ pub struct ProjectEntry {
     pub name: String,
     /// Absolute workspace path.
     pub workspace_path: PathBuf,
-    /// Stable Podman container name.
+    /// Base Podman name shared by the project's runtime slots.
     pub container_name: String,
     /// Registered template identifier.
     pub template: Option<String>,

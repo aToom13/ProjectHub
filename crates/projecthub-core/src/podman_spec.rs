@@ -86,6 +86,7 @@ pub(crate) fn create_args(
             }
             .into(),
         );
+        args.extend(published_ports(config));
     }
     if config.capabilities.ipc == IpcMode::Host {
         args.push("--ipc=host".into());
@@ -220,6 +221,14 @@ fn bind(
 
 pub(crate) fn strings<const N: usize>(words: [&str; N]) -> [String; N] {
     words.map(str::to_owned)
+}
+
+pub(super) fn published_ports(config: &ProjectConfig) -> impl Iterator<Item = String> + '_ {
+    config
+        .capabilities
+        .ports
+        .iter()
+        .map(|(host, guest)| format!("--publish=127.0.0.1:{host}:{guest}/tcp"))
 }
 
 fn env_arg(args: &mut Vec<String>, key: &str, value: &str) {

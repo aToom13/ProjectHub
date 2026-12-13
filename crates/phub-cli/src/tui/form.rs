@@ -5,7 +5,7 @@ use std::{fs, path::Path};
 use anyhow::{Context, Result, bail};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use projecthub_core::{
-    config::{CONFIG_FILE, validate_name},
+    config::{Access, CONFIG_FILE, validate_name},
     lifecycle::{Hub, RegisterOptions},
     provisioning::{Base, Package, Provisioning},
     registry::ProjectEntry,
@@ -37,6 +37,7 @@ pub(super) struct Form {
     image: Field,
     sources: Vec<Source>,
     source: usize,
+    access: usize,
     focus: Row,
     page: Page,
     software: Vec<Package>,
@@ -106,6 +107,7 @@ enum Row {
     Folder,
     Source,
     Image,
+    Access,
     Next,
 }
 
@@ -200,6 +202,7 @@ impl Form {
             image: Field::default(),
             sources,
             source: 0,
+            access: 0,
             focus: if register { Row::Folder } else { Row::Name },
             page: Page::Source,
             software: Vec::new(),
@@ -298,6 +301,20 @@ impl Form {
     }
 
     fn source_rows(&self) -> &[Row] {
+        if !self.register {
+            return if self.source().asks_for_image() {
+                &[
+                    Row::Name,
+                    Row::Folder,
+                    Row::Source,
+                    Row::Image,
+                    Row::Access,
+                    Row::Next,
+                ]
+            } else {
+                &[Row::Name, Row::Folder, Row::Source, Row::Access, Row::Next]
+            };
+        }
         if self.source().asks_for_image() {
             &[Row::Name, Row::Folder, Row::Source, Row::Image, Row::Next]
         } else {
@@ -310,7 +327,7 @@ impl Form {
             Row::Name => Some(&mut self.name),
             Row::Folder => Some(&mut self.path),
             Row::Image => Some(&mut self.image),
-            Row::Source | Row::Next => None,
+            Row::Source | Row::Access | Row::Next => None,
         }
     }
 
@@ -340,6 +357,8 @@ impl Form {
                     self.error = None;
                 }
             }
+            KeyCode::Left if self.focus == Row::Access => self.access = (self.access + 2) % 3,
+            KeyCode::Right if self.focus == Row::Access => self.access = (self.access + 1) % 3,
             _ => {
                 if let Some(field) = self.field_mut() {
                     field.key(key);
@@ -446,7 +465,10 @@ impl Form {
     fn save_project(&self, hub: &Hub) -> Result<ProjectEntry> {
         self.validate_source()?;
         let name = self.name.value.trim();
-        let mut options = RegisterOptions::default();
+        let mut options = RegisterOptions {
+            access: [None, Some(Access::Isolated), Some(Access::PrivateGui)][self.access],
+            ..RegisterOptions::default()
+        };
         match self.source() {
             Source::Default => {}
             Source::Template { name, .. } => options.template = Some(name),
@@ -601,10 +623,22 @@ impl Form {
                     },
                 ),
                 Row::Image => ("Image  ", &self.image, "Registry/name:tag"),
-                Row::Source => {
+                Row::Source | Row::Access => {
+                    let (label, value) = if row == Row::Source {
+                        ("OS     ", self.source().display())
+                    } else {
+                        (
+                            "Access ",
+                            [
+                                "Default (usually host network and desktop)",
+                                "Isolated network",
+                                "Private GUI and isolated network",
+                            ][self.access],
+                        )
+                    };
                     let line = Line::from(vec![
-                        Span::styled("OS     ", label_style),
-                        Span::raw(format!("‹ {} ›", self.source().display())),
+                        Span::styled(label, label_style),
+                        Span::raw(format!("‹ {value} ›")),
                     ]);
                     frame.render_widget(Paragraph::new(line).style(style), rect);
                     continue;

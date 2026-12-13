@@ -47,6 +47,8 @@ wayvnc -C /dev/null -u -d -r /run/phub-gui/vnc >preview.log 2>&1
 
 #[derive(Subcommand)]
 pub(crate) enum GuiCommand {
+    /// Enable a private GUI and isolated networking in projecthub.yaml
+    Enable { project: String },
     /// Start the project's private graphical session
     Start { project: String },
     /// Close the graphical session and its windows
@@ -66,7 +68,8 @@ pub(crate) enum GuiCommand {
 impl GuiCommand {
     pub(crate) fn run(self, hub: &Hub, out: &mut impl Write) -> Result<()> {
         let project = match &self {
-            Self::Start { project }
+            Self::Enable { project }
+            | Self::Start { project }
             | Self::Stop { project }
             | Self::View { project }
             | Self::Windows { project }
@@ -75,6 +78,14 @@ impl GuiCommand {
             | Self::Type { project, .. } => project,
         };
         let entry = hub.resolve(Some(project), Path::new(""))?;
+        if matches!(self, Self::Enable { .. }) {
+            hub.enable_private_gui(&entry, |message| eprintln!("{message}"))?;
+            writeln!(
+                out,
+                "Private GUI enabled. Run phub apply {project}, then phub gui start {project}."
+            )?;
+            return Ok(());
+        }
         if matches!(self, Self::Start { .. }) {
             start(hub, &entry)?;
             writeln!(out, "GUI ready. Run phub gui view {project} to watch.")?;
@@ -91,7 +102,9 @@ impl GuiCommand {
             }
             Self::Click { x, y, .. } => session.click(x, y)?,
             Self::Type { text, .. } => session.type_text(&text)?,
-            Self::Start { .. } => unreachable!("handled before opening the session"),
+            Self::Enable { .. } | Self::Start { .. } => {
+                unreachable!("handled before opening the session")
+            }
         }
         Ok(())
     }
