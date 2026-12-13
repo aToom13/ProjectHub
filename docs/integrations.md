@@ -18,6 +18,31 @@ Host networking makes container listeners reachable through the host network sta
 
 For an NVIDIA hardware check, confirm the host driver with `nvidia-smi` and list CDI devices with `nvidia-ctk cdi list`. Run `phub doctor`, apply the project, then run `phub run NAME -- nvidia-smi` in a compatible CUDA image. Run the project's CUDA workload to verify compute access as well as enumeration.
 
+### Private graphical sessions
+
+Enable a private screen when an agent needs to operate a project's GUI while you work on your own desktop. ProjectHub starts Sway and XWayland inside the Linux project container. The host display sockets and Xauthority stay outside that container. The agent sends input directly to the project's Wayland compositor. The optional GTK preview works on host Wayland and X11 and receives the screen over a project-owned Unix socket.
+
+In `projecthub.yaml`, add these settings to your existing `capabilities` block:
+
+```yaml
+capabilities:
+  virtual_gui: true
+  network: isolated
+```
+
+On first GUI start, ProjectHub installs the missing desktop tools inside the opted-in project on Debian, Ubuntu, Arch, and Alpine guests with the required repositories enabled. The installer checks for the commands before using the guest package manager. For custom images, you can supply `sway`, `swaymsg`, `Xwayland`, `wayvnc`, `grim`, `wtype`, and `flock` in the image. A first start can take longer while the guest downloads packages. For an agent's first session, start with the CLI if your MCP client has a short tool timeout.
+
+Apply the configuration, start the session, then launch a previously exported application:
+
+```sh
+phub apply robot
+phub gui start robot
+phub app launch robot rviz2
+phub gui view robot
+```
+
+ProjectHub setup installs PyGObject and GTK-VNC on the host for the read-only preview. Source-build users can install them separately. WayVNC starts when the preview opens. If it disconnects while the project screen is running, the preview retries once. Applications and MCP control keep running during the reconnect. From another terminal, use `phub gui windows robot` or `phub gui screenshot robot screen.png`. `phub gui stop robot` closes the private screen and its windows. `phub stop robot` also stops the project container and its services. Start the private screen before launching exported applications or running GUI programs via `phub run`.
+
 ## Serial, camera, HID, and USB devices
 
 ```sh

@@ -47,8 +47,19 @@ async fn discovers_projecthub_tools_over_stdio() {
         let response: Value =
             serde_json::from_str(&output.next_line().await.unwrap().unwrap()).unwrap();
         let tools = response["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 4);
-        for name in ["list_projects", "project_status", "doctor", "run_command"] {
+        assert_eq!(tools.len(), 10);
+        for name in [
+            "list_projects",
+            "project_status",
+            "doctor",
+            "run_command",
+            "gui_start",
+            "gui_stop",
+            "gui_list_windows",
+            "gui_screenshot",
+            "gui_click",
+            "gui_type",
+        ] {
             assert!(tools.iter().any(|tool| tool["name"] == name), "{name}");
         }
 

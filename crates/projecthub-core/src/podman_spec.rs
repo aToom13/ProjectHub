@@ -11,7 +11,13 @@ use crate::{
 };
 
 const KEEP_ALIVE: &str = "trap 'exit 0' TERM INT; while :; do sleep 3600 & wait $!; done";
+pub(crate) const VIRTUAL_GUI_DIR: &str = "/run/phub-gui";
 const ROS_EXEC: &str = r#"
+if [ "${WAYLAND_DISPLAY:-}" = /run/phub-gui/wayland-1 ]; then
+    if read -r display 2>/dev/null </run/phub-gui/display; then
+        case "$display" in :[0-9]*) export DISPLAY="$display" ;; esac
+    fi
+fi
 if [ -n "${ROS_DISTRO:-}" ] && [ -x /ros_entrypoint.sh ]; then
     exec /ros_entrypoint.sh "$@"
 fi
@@ -123,7 +129,14 @@ pub(crate) fn create_args(
     env_arg(&mut args, "LOGNAME", &host.username);
     env_arg(&mut args, "PHUB_PROJECT", &config.name);
 
-    if config.capabilities.gui {
+    if config.capabilities.virtual_gui {
+        let state = isolated_home.with_file_name("gui");
+        bind(&mut args, &state, VIRTUAL_GUI_DIR, false)?;
+        env_arg(&mut args, "DISPLAY", "");
+        env_arg(&mut args, "XAUTHORITY", "");
+        env_arg(&mut args, "WAYLAND_DISPLAY", "/run/phub-gui/wayland-1");
+        env_arg(&mut args, "XDG_RUNTIME_DIR", VIRTUAL_GUI_DIR);
+    } else if config.capabilities.gui {
         if host.x11_socket_dir_exists
             && let Some(display) = &host.display
         {
@@ -152,6 +165,13 @@ pub(crate) fn create_args(
     if config.capabilities.audio {
         if let Some(pipewire) = &host.pipewire_socket {
             bind(&mut args, pipewire, &format!("{runtime}/pipewire-0"), false)?;
+            if config.capabilities.virtual_gui {
+                env_arg(
+                    &mut args,
+                    "PIPEWIRE_REMOTE",
+                    &format!("{runtime}/pipewire-0"),
+                );
+            }
         }
         if let Some(pulse) = &host.pulse_socket {
             let target = format!("{runtime}/pulse/native");
@@ -159,6 +179,7 @@ pub(crate) fn create_args(
             env_arg(&mut args, "PULSE_SERVER", &format!("unix:{target}"));
         }
         if host.pipewire_socket.is_some()
+            && !config.capabilities.virtual_gui
             && (!config.capabilities.gui || host.wayland_display.is_none())
         {
             env_arg(&mut args, "XDG_RUNTIME_DIR", &runtime);
@@ -316,6 +337,24 @@ mod tests {
                 [expected]
             );
         }
+    }
+
+    #[test]
+    fn virtual_gui_uses_only_the_project_display_with_an_isolated_network() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = configure("sample", None, None).unwrap();
+        config.capabilities.virtual_gui = true;
+        assert!(config.validate().is_err());
+        config.capabilities.network = NetworkMode::Isolated;
+        let entry = ProjectEntry::new(&config, dir.path().into(), &[]).unwrap();
+        let args =
+            build_create_args(&config, &entry, &host(), Path::new("/isolated/home")).unwrap();
+        assert!(args.contains(&"--network=private".into()));
+        assert!(args.contains(&"/isolated/gui:/run/phub-gui".into()));
+        assert!(args.contains(&"WAYLAND_DISPLAY=/run/phub-gui/wayland-1".into()));
+        assert!(!args.iter().any(|arg| arg.contains(".X11-unix")
+            || arg.contains("wayland-1:/")
+            || arg.starts_with("DISPLAY=:")));
     }
 
     #[test]

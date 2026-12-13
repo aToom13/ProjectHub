@@ -1,6 +1,7 @@
 //! Command-line interface for ProjectHub.
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
+mod gui;
 mod mcp;
 mod project_options;
 mod terminal_session;
@@ -224,6 +225,11 @@ enum Command {
     App {
         #[command(subcommand)]
         command: AppCommand,
+    },
+    /// Control a project's private graphical session
+    Gui {
+        #[command(subcommand)]
+        command: gui::GuiCommand,
     },
     /// Check Podman, permissions, graphics and desktop connections
     Doctor,
@@ -594,6 +600,7 @@ fn run() -> Result<i32> {
                 }
             }
         },
+        Command::Gui { command } => command.run(&hub, &mut out)?,
         Command::Run { root, words } => {
             let (name, root, args) =
                 run_target(direct_run, root, &words, |name| Ok(hub.has_project(name)?))?;

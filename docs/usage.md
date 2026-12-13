@@ -7,13 +7,13 @@
 The installer supports Arch Linux and CachyOS on x86-64. On other Linux distributions, use the source build after setting up rootless Podman with crun and the documented host dependencies.
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/aToom13/ProjectHub/v0.2.0/setup.sh | bash
+curl -fsSL https://raw.githubusercontent.com/aToom13/ProjectHub/v0.3.0/setup.sh | bash
 phub
 phub --update
 phub --remove
 ```
 
-The installer owns the launcher at `~/.local/bin/phub` and its stable target at `~/.local/lib/projecthub/phub`. Update downloads and verifies the current release before swapping the executable. A failed download or checksum leaves the installed program available. Remove prompts for confirmation and keeps the ProjectHub registry, workspace files, Podman state, and installed system packages. Use `phub --remove --yes` to confirm from automation. Existing desktop launchers and editor shims share the stable installed target.
+The installer owns the launcher at `~/.local/bin/phub` and its stable target at `~/.local/lib/projecthub/phub`. Update downloads and verifies the current release before swapping the executable. A failed download or checksum leaves the installed program available. Remove prompts for confirmation and keeps the ProjectHub registry, workspace files, Podman state, and installed system packages. It removes the Codex MCP entry created by setup if that entry still matches the installer record. Use `phub --remove --yes` to confirm from automation. Existing desktop launchers and editor shims share the stable installed target.
 
 ## Registration and provisioning
 
@@ -94,7 +94,7 @@ Inside a managed guest shell, `phub tui` or `phub list` returns to the dashboard
 
 ## Local MCP integration
 
-`phub mcp` serves ProjectHub tools over standard input and output. Configure the MCP client to launch it using the same user and ProjectHub data directory you use for the CLI. For Codex, replace the executable path and run:
+`phub mcp` serves ProjectHub tools over standard input and output. Setup registers it when Codex is on `PATH` and the name `projecthub` is available. Open a new Codex session to load it. For a source build or a manual registration, configure the MCP client using the same user and ProjectHub data directory as the CLI. With Codex, replace the executable path and run:
 
 ```sh
 codex mcp add projecthub -- /absolute/path/to/phub mcp
@@ -106,5 +106,10 @@ codex mcp add projecthub -- /absolute/path/to/phub mcp
 | `project_status` | Read a project's workspace path, container state, connections, and configuration drift. |
 | `doctor` | Get host checks for rootless Podman, permissions, graphics, and audio. |
 | `run_command` | Run a literal argument array in an explicit project as the regular guest user. Returns stdout, stderr, exit status, and truncation flags. |
+| `gui_start`, `gui_stop` | Start or close an opted-in project's private graphical session. |
+| `gui_list_windows`, `gui_screenshot` | List the project's Wayland and X11 windows or return its screen as a PNG image. |
+| `gui_click`, `gui_type` | Left-click an `(x, y)` screenshot pixel or type text into the focused project window. |
 
 For example, call `run_command` with `{"project":"robot","argv":["python3","-m","unittest"],"timeout_seconds":120}`. Use a trusted project and client. The tool can start a stopped project and therefore may run its configured setup on first use. Command output retains at most 64 KiB per stream. The timeout defaults to 180 seconds and can be set from 1 to 600. Guest images need `timeout` and `setsid`, available on the standard supported Linux bases. The host deadline includes environment preparation. Allow extra time for image pulls and setup on a cold start.
+
+Set up a [private graphical session](integrations.md#private-graphical-sessions) before using the GUI tools. `gui_click` takes zero-based coordinates from the full `gui_screenshot` image. `gui_type` accepts up to 4,096 bytes of text without control characters. Each tool takes an explicit registered project name.

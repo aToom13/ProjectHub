@@ -13,6 +13,7 @@ workspace = true
 
 [dependencies]
 anyhow.workspace = true
+base64 = "0.22"
 clap = { workspace = true, features = ["string"] }
 crossterm.workspace = true
 portable-pty.workspace = true
@@ -24,6 +25,8 @@ serde_json.workspace = true
 shell-words.workspace = true
 sha2.workspace = true
 vt100.workspace = true
+wayland-client = "0.31"
+wayland-protocols-wlr = { version = "0.3", features = ["client"] }
 zeroize.workspace = true
 rmcp = { version = "3.13", default-features = false, features = ["macros", "server", "transport-io"] }
 tokio = { version = "1", features = ["rt", "macros", "process", "time", "io-util"] }

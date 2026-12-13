@@ -13,7 +13,10 @@ use crate::{
     build::{Recipe, image_for, image_tag},
     config::{CONFIG_FILE, ProjectConfig, validate_name},
     error::{CoreError, after_recovery, invalid, io_error},
-    podman_spec::{SHELL, create_args, exec_args, mount_path, root_setup_args, strings, with_ros},
+    podman_spec::{
+        SHELL, VIRTUAL_GUI_DIR, create_args, exec_args, mount_path, root_setup_args, strings,
+        with_ros,
+    },
     probe::{HostEnvironment, prepare_xauthority},
     provisioning::{Provisioning, configure},
     registry::{
@@ -615,7 +618,10 @@ impl<R: CommandRunner> Hub<R> {
                         || mount.destination.ends_with("/pulse/native"))
                 {
                     status.audio.push(mount.destination);
-                } else if path == Path::new("/tmp/.X11-unix") || path.starts_with("/run/user") {
+                } else if path == Path::new("/tmp/.X11-unix")
+                    || path.starts_with("/run/user")
+                    || mount.destination == VIRTUAL_GUI_DIR
+                {
                     status.gui.push(mount.destination);
                 } else if path == Path::new("/dev/bus/usb") {
                     status.devices.push(mount.destination);
@@ -648,15 +654,52 @@ impl<R: CommandRunner> Hub<R> {
         self.stop_runtime(entry)
     }
 
+    /// Start an opted-in project and install its guest GUI dependencies when needed.
+    pub fn start_virtual_gui_container(
+        &self,
+        entry: &ProjectEntry,
+        notify: impl Fn(&str),
+    ) -> Result<String, CoreError> {
+        let _lock = self.lock_project(entry)?;
+        let config = self.load_config(entry)?;
+        if !config.capabilities.virtual_gui {
+            return Err(invalid(
+                "Enable capabilities.virtual_gui and set capabilities.network to isolated",
+            ));
+        }
+        if let Some(container) = self.inspect(entry)? {
+            container.require_virtual_gui()?;
+        }
+        let id = self.ensure_started(entry, &config, &mut self.host()?, notify)?;
+        self.runner
+            .run_progress(
+                "podman",
+                &root_setup_args(&id, include_str!("virtual-gui-setup.sh")),
+            )?
+            .checked("Prepare virtual GUI dependencies")?;
+        Ok(id)
+    }
+
+    /// Return the running container ID when the applied runtime has a private GUI mount.
+    pub fn virtual_gui_container(&self, entry: &ProjectEntry) -> Result<String, CoreError> {
+        let _lock = self.lock_project(entry)?;
+        let container = self
+            .inspect(entry)?
+            .ok_or_else(|| invalid("Start the project GUI first"))?;
+        container.require_virtual_gui()?;
+        if container.state.status != "running" {
+            return Err(invalid("Start the project GUI first"));
+        }
+        Ok(container.id)
+    }
+
     fn stop_runtime(&self, entry: &ProjectEntry) -> Result<(), CoreError> {
         if self.meta(entry)?.is_some_and(|meta| meta.pod)
             && let Some(pod) = self.pod_id(entry)?
         {
             self.capture(&strings(["pod", "stop", &pod]))?
                 .checked("Stop project pod")?;
-            return Ok(());
-        }
-        if let Some(container) = self.inspect(entry)?
+        } else if let Some(container) = self.inspect(entry)?
             && matches!(
                 container.state.status.as_str(),
                 "running" | "paused" | "stopping"
@@ -665,7 +708,7 @@ impl<R: CommandRunner> Hub<R> {
             self.capture(&strings(["stop", &container.id]))?
                 .checked("Stop container")?;
         }
-        Ok(())
+        self.clear_virtual_gui_endpoints(entry)
     }
 
     /// Remove runtime state while preserving the workspace.
@@ -907,6 +950,35 @@ impl<R: CommandRunner> Hub<R> {
         let home = dir.join("home");
         private_dir(&home)?;
         Ok(home)
+    }
+
+    fn clear_virtual_gui_endpoints(&self, entry: &ProjectEntry) -> Result<(), CoreError> {
+        let path = self.env_dir(entry).join("gui");
+        if !exists(&path)? {
+            return Ok(());
+        }
+        let directory = open_directory(&path)?;
+        for name in [
+            "display",
+            "ipc",
+            "vnc",
+            "control",
+            "wayvncctl",
+            "wayland-1",
+            "wayland-1.lock",
+        ] {
+            match rustix::fs::unlinkat(&directory, name, rustix::fs::AtFlags::empty()) {
+                Ok(()) | Err(rustix::io::Errno::NOENT) => {}
+                Err(err) => {
+                    return Err(io_error(
+                        "Remove private GUI endpoint",
+                        &path.join(name),
+                        err.into(),
+                    ));
+                }
+            }
+        }
+        Ok(())
     }
 
     fn meta(&self, entry: &ProjectEntry) -> Result<Option<Meta>, CoreError> {
@@ -1195,7 +1267,10 @@ impl<R: CommandRunner> Hub<R> {
         seed: Option<&Seed>,
     ) -> Result<(String, Meta), CoreError> {
         let home = self.prepare_home(entry)?;
-        if config.capabilities.gui
+        if config.capabilities.virtual_gui {
+            private_dir(&self.env_dir(entry).join("gui"))?;
+            self.clear_virtual_gui_endpoints(entry)?;
+        } else if config.capabilities.gui
             && host.x11_socket_dir_exists
             && let (Some(source), Some(display)) = (&host.xauthority, &host.display)
         {
@@ -1665,6 +1740,22 @@ struct Container {
     config: ContainerConfig,
     #[serde(default)]
     mounts: Vec<Mount>,
+}
+
+impl Container {
+    fn require_virtual_gui(&self) -> Result<(), CoreError> {
+        if self
+            .mounts
+            .iter()
+            .any(|mount| mount.destination == VIRTUAL_GUI_DIR)
+        {
+            Ok(())
+        } else {
+            Err(invalid(
+                "Enable capabilities.virtual_gui and run phub apply",
+            ))
+        }
+    }
 }
 
 #[derive(Deserialize)]
