@@ -111,6 +111,9 @@ pub struct Capabilities {
     pub gpu: bool,
     /// Connect X11 and Wayland.
     pub gui: bool,
+    /// Use a private, headless graphical session in place of host graphics.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub virtual_gui: bool,
     /// Connect PipeWire and PulseAudio.
     pub audio: bool,
     /// Bind the raw USB bus so libusb can see newly connected devices.
@@ -149,6 +152,7 @@ impl Default for Capabilities {
         Self {
             gpu: true,
             gui: true,
+            virtual_gui: false,
             audio: true,
             usb_bus: false,
             network: NetworkMode::Host,
@@ -201,6 +205,11 @@ impl ProjectConfig {
             )));
         }
         validate_name(&self.name)?;
+        if self.capabilities.virtual_gui && self.capabilities.network != NetworkMode::Isolated {
+            return Err(invalid(
+                "capabilities.virtual_gui requires network: isolated for a private X11 socket namespace",
+            ));
+        }
         if let Some(provision) = &self.provision {
             provision.validate(self.image.as_deref())?;
         }

@@ -36,6 +36,8 @@ bin_dir="$HOME/.local/bin"
 install_dir="$HOME/.local/lib/projecthub"
 binary="$install_dir/phub"
 launcher="$bin_dir/phub"
+codex_profile=$(realpath -m -- "${CODEX_HOME:-$HOME/.codex}")
+mcp_record="$install_dir/codex-mcp.sha256"
 login_shell=${SHELL:-}
 fish_conf="${XDG_CONFIG_HOME:-$HOME/.config}/fish/conf.d/projecthub-path.fish"
 fish_path_line='contains -- "$HOME/.local/bin" $PATH; or set -gx PATH "$HOME/.local/bin" $PATH'
@@ -81,6 +83,47 @@ lock_installation() {
     flock -x 9
 }
 
+codex_mcp_digest() {
+    codex mcp get projecthub --json | jq -ceS --arg profile "$codex_profile" \
+        '{profile: $profile, server: .}' | sha256sum
+}
+
+register_codex_mcp() {
+    local registered record
+    "$binary" mcp --help >/dev/null 2>&1 || return 0
+    if ! command -v codex >/dev/null; then
+        printf 'MCP is available via %s mcp. Rerun setup after installing Codex to register it automatically.\n' "$launcher"
+        return
+    fi
+    if ! registered=$(codex mcp list --json | jq -r \
+        'if type == "array" then any(.[]; .name == "projecthub") else error("Expected an MCP server array") end'); then
+        printf 'Could not read Codex MCP configuration. Register ProjectHub with: codex mcp add projecthub -- %q mcp\n' "$launcher" >&2
+        return
+    fi
+    if [[ "$registered" == true ]]; then
+        printf 'Kept the existing ProjectHub MCP registration in Codex.\n'
+    elif codex mcp add projecthub -- "$launcher" mcp && record=$(codex_mcp_digest); then
+        printf '%s\n' "$record" >"$stage/codex-mcp.sha256"
+        mv -fT -- "$stage/codex-mcp.sha256" "$mcp_record"
+        printf 'Start a new Codex session to load the ProjectHub MCP tools.\n'
+    else
+        printf 'Could not finish automatic MCP registration. Check codex mcp list.\n' >&2
+    fi
+}
+
+remove_codex_mcp() {
+    local record
+    [[ -f "$mcp_record" && ! -L "$mcp_record" ]] || return 0
+    if command -v codex >/dev/null && command -v jq >/dev/null &&
+        record=$(codex_mcp_digest 2>/dev/null) &&
+        cmp -s "$mcp_record" <(printf '%s\n' "$record") &&
+        codex mcp remove projecthub; then
+        rm -f -- "$mcp_record"
+    else
+        printf 'Check codex mcp list for any remaining ProjectHub registration.\n' >&2
+    fi
+}
+
 remove_installation() {
     owned_link || fail "No installer-managed ProjectHub at $launcher."
     if ! "$yes"; then
@@ -90,6 +133,7 @@ remove_installation() {
     fi
     lock_installation
     owned_link || fail 'The ProjectHub launcher changed during setup.'
+    remove_codex_mcp
     rm -f -- "$launcher" "$binary"
     if [[ -f "$fish_conf" && ! -L "$fish_conf" ]] && cmp -s "$fish_conf" <(printf '%s\n' "$fish_path_line"); then
         rm -f -- "$fish_conf"
@@ -122,9 +166,13 @@ if [[ -e "$launcher" || -L "$launcher" ]]; then
 fi
 
 packages=()
-for pairing in podman:podman crun:crun tmux:tmux curl:curl tar:tar pasta:passt newuidmap:shadow newgidmap:shadow; do
+for pairing in podman:podman crun:crun tmux:tmux curl:curl tar:tar timeout:coreutils pasta:passt \
+    newuidmap:shadow newgidmap:shadow jq:jq; do
     command -v "${pairing%:*}" >/dev/null || packages+=("${pairing#*:}")
 done
+if ! python3 -c 'import gi; gi.require_version("GtkVnc", "2.0"); from gi.repository import GtkVnc' >/dev/null 2>&1; then
+    packages+=(python-gobject gtk-vnc)
+fi
 # ProjectHub uses tmux allow-passthrough and remain-on-exit settings.
 if command -v tmux >/dev/null; then
     tmux_version=$(tmux -V)
@@ -205,6 +253,8 @@ else
     mv -fT -- "$stage/$asset" "$binary"
     printf 'Installed %s.\n' "$version"
 fi
+
+register_codex_mcp
 
 case ":${PATH:-}:" in
     *":$bin_dir:"*) printf 'Run phub to open ProjectHub.\n' ;;
