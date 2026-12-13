@@ -1329,6 +1329,9 @@ fn render(frame: &mut Frame<'_>, state: &mut Dashboard, sessions: &[Session]) {
                 Span::raw(&project.state),
             ]),
         ];
+        if project.setup_pending {
+            lines.push(Line::styled("Setup    Incomplete", notice));
+        }
         if open > 0 {
             lines.push(Line::from(vec![
                 Span::styled("Shells   ", secondary),
@@ -1456,6 +1459,7 @@ mod tests {
                     template: None,
                     image: Some("ubuntu".into()),
                     config_error: None,
+                    setup_pending: false,
                     state: "running".into(),
                     services: Default::default(),
                     home_bytes: None,
@@ -1522,6 +1526,7 @@ mod tests {
                 template: None,
                 image: None,
                 config_error: None,
+                setup_pending: false,
                 state: "running".into(),
                 services: Default::default(),
                 home_bytes: None,

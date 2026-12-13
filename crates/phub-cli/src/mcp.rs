@@ -2,14 +2,20 @@
 
 use std::{
     env, io,
-    path::Path,
+    path::{Path, PathBuf},
     process::Stdio,
     time::{Duration, Instant},
 };
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
-use projecthub_core::{config::validate_name, lifecycle::Hub, probe::doctor, runner::SystemRunner};
+use projecthub_core::{
+    config::validate_name,
+    lifecycle::{Hub, RegisterOptions},
+    probe::doctor,
+    registry::ProjectEntry,
+    runner::SystemRunner,
+};
 use rmcp::{
     ErrorData, ServerHandler, ServiceExt,
     handler::server::wrapper::Parameters,
@@ -26,7 +32,10 @@ use tokio::{
     process::Command,
 };
 
-use crate::gui::{self, Session};
+use crate::{
+    gui::{self, Session},
+    workspace,
+};
 
 const OUTPUT_LIMIT: usize = 64 * 1024;
 const DEFAULT_TIMEOUT: u64 = 180;
@@ -71,6 +80,58 @@ struct ProjectParams {
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+struct CreateParams {
+    project: String,
+    /// Absolute path to the new workspace.
+    path: PathBuf,
+    /// Built-in or user template, such as ubuntu or python.
+    template: Option<String>,
+    /// Explicit OCI image, if needed.
+    image: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct PathParams {
+    /// Absolute path to the workspace directory.
+    path: PathBuf,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct ConfirmParams {
+    project: String,
+    /// The exact registered project name, as confirmation.
+    confirm: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct SnapshotParams {
+    project: String,
+    tag: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct ExportParams {
+    project: String,
+    /// Absolute output path for the archive.
+    output: PathBuf,
+    snapshot: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct ImportParams {
+    /// Absolute path to a trusted ProjectHub archive.
+    archive: PathBuf,
+    /// Absolute path to a new workspace directory.
+    path: PathBuf,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 struct RunParams {
     /// Explicit registered ProjectHub project name.
     project: String,
@@ -102,6 +163,149 @@ struct TypeParams {
 
 #[tool_router]
 impl ProjectHub {
+    #[tool(description = "Create a local workspace and register it without starting it")]
+    async fn create_project(
+        &self,
+        Parameters(args): Parameters<CreateParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        query(move || {
+            ensure!(args.path.is_absolute(), "Use an absolute workspace path");
+            let entry = Hub::open()?.create(
+                &args.project,
+                &args.path,
+                &RegisterOptions {
+                    template: args.template.as_deref(),
+                    image: args.image.as_deref(),
+                    ..RegisterOptions::default()
+                },
+                |_| {},
+            )?;
+            Ok(json!({"project": entry.name, "workspace": entry.workspace_path}))
+        })
+        .await
+    }
+
+    #[tool(description = "Register an existing trusted local workspace without starting it")]
+    async fn register_project(
+        &self,
+        Parameters(args): Parameters<PathParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        query(move || {
+            ensure!(args.path.is_absolute(), "Use an absolute workspace path");
+            let entry = Hub::open()?.init(&args.path, None, &RegisterOptions::default(), |_| {})?;
+            Ok(json!({"project": entry.name, "workspace": entry.workspace_path}))
+        })
+        .await
+    }
+
+    #[tool(description = "Start a registered project and its sidecars")]
+    async fn start_project(
+        &self,
+        Parameters(args): Parameters<ProjectParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        project_query(args.project, |hub, entry| {
+            hub.start(&entry, |_| {})?;
+            Ok(json!({"project": entry.name, "started": true}))
+        })
+        .await
+    }
+
+    #[tool(
+        description = "Stop a project's runtime, background applications and attached shell sessions"
+    )]
+    async fn stop_project(
+        &self,
+        Parameters(args): Parameters<ProjectParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        project_query(args.project, |hub, entry| {
+            hub.stop(&entry)?;
+            workspace::close_project(&hub, &entry)?;
+            Ok(json!({"project": entry.name, "stopped": true}))
+        })
+        .await
+    }
+
+    #[tool(
+        description = "Apply projecthub.yaml, replacing the runtime and retaining the isolated home"
+    )]
+    async fn apply_project(
+        &self,
+        Parameters(args): Parameters<ConfirmParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        project_query(args.project, move |hub, entry| {
+            ensure!(
+                args.confirm == entry.name,
+                "Pass the exact project name in confirm"
+            );
+            hub.apply(&entry, |_| {})?;
+            workspace::close_project(&hub, &entry)?;
+            Ok(json!({"project": entry.name, "applied": true}))
+        })
+        .await
+    }
+
+    #[tool(description = "Snapshot a project's writable container layer as a local image")]
+    async fn snapshot_project(
+        &self,
+        Parameters(args): Parameters<SnapshotParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        project_query(args.project, move |hub, entry| {
+            let image = hub.snapshot(&entry, args.tag.as_deref(), |_| {})?;
+            Ok(json!({"project": entry.name, "image": image}))
+        })
+        .await
+    }
+
+    #[tool(
+        description = "Export a portable project archive. Running project containers stop temporarily"
+    )]
+    async fn export_project(
+        &self,
+        Parameters(args): Parameters<ExportParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        project_query(args.project, move |hub, entry| {
+            ensure!(args.output.is_absolute(), "Use an absolute archive path");
+            hub.export_project(&entry, &args.output, args.snapshot.as_deref(), |_| {})?;
+            Ok(json!({"project": entry.name, "archive": args.output}))
+        })
+        .await
+    }
+
+    #[tool(description = "Restore an archive into a new local workspace and register it")]
+    async fn import_project(
+        &self,
+        Parameters(args): Parameters<ImportParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        query(move || {
+            ensure!(
+                args.path.is_absolute() && args.archive.is_absolute(),
+                "Use absolute archive and workspace paths"
+            );
+            let entry = Hub::open()?.import_project(&args.archive, &args.path)?;
+            Ok(json!({"project": entry.name, "workspace": entry.workspace_path}))
+        })
+        .await
+    }
+
+    #[tool(
+        description = "Permanently remove a registered workspace and environment. Pass the exact name in confirm"
+    )]
+    async fn delete_project(
+        &self,
+        Parameters(args): Parameters<ConfirmParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        project_query(args.project, move |hub, entry| {
+            ensure!(
+                args.confirm == entry.name,
+                "Pass the exact project name in confirm"
+            );
+            workspace::close_project(&hub, &entry)?;
+            hub.delete(&entry)?;
+            Ok(json!({"project": entry.name, "deleted": true}))
+        })
+        .await
+    }
+
     #[tool(description = "Start the private screen for a project with virtual_gui enabled")]
     async fn gui_start(
         &self,
@@ -267,6 +471,19 @@ async fn query(
     operation: impl FnOnce() -> Result<Value> + Send + 'static,
 ) -> Result<CallToolResult, ErrorData> {
     tool_result(move || operation().map(CallToolResult::structured)).await
+}
+
+async fn project_query(
+    name: String,
+    operation: impl FnOnce(Hub, ProjectEntry) -> Result<Value> + Send + 'static,
+) -> Result<CallToolResult, ErrorData> {
+    validate_name(&name).map_err(|err| ErrorData::invalid_params(err.to_string(), None))?;
+    query(move || {
+        let hub = Hub::open()?;
+        let entry = hub.resolve(Some(&name), Path::new(""))?;
+        operation(hub, entry)
+    })
+    .await
 }
 
 async fn tool_result(

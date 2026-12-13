@@ -11,14 +11,16 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     build::{Recipe, image_for, image_tag},
-    config::{CONFIG_FILE, ProjectConfig, validate_name},
+    config::{
+        Access, CONFIG_FILE, IpcMode, NetworkMode, ProjectConfig, edit_config, validate_name,
+    },
     error::{CoreError, after_recovery, invalid, io_error},
     podman_spec::{
         SHELL, VIRTUAL_GUI_DIR, create_args, exec_args, mount_path, root_setup_args, strings,
         with_ros,
     },
     probe::{HostEnvironment, prepare_xauthority},
-    provisioning::{Provisioning, configure},
+    provisioning::{Provisioning, configure, python_setup},
     registry::{
         ProjectEntry, Registry, data_directory, find_workspace, lock_registry, open_lock,
         private_dir, read_json, write_json,
@@ -58,6 +60,14 @@ struct Meta {
     build_hash: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pod: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    alternate: bool,
+}
+
+#[derive(Deserialize, Serialize)]
+struct ApplyRecovery {
+    previous: Meta,
+    running: Vec<String>,
 }
 
 #[derive(Default)]
@@ -83,6 +93,9 @@ pub struct ProjectSummary {
     pub config_error: Option<String>,
     /// Podman state or `not-created`.
     pub state: String,
+    /// Whether first-start provisioning or setup still needs to finish.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub setup_pending: bool,
     /// Configured sidecars and their current Podman states.
     #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub services: std::collections::BTreeMap<String, String>,
@@ -95,10 +108,14 @@ pub struct ProjectSummary {
 pub struct ProjectStatus {
     /// Podman state or `not-created`.
     pub state: String,
+    /// Whether first-start provisioning or setup still needs to finish.
+    pub setup_pending: bool,
     /// Configured OCI image.
     pub image: String,
     /// Podman container ID, if created.
     pub container_id: Option<String>,
+    /// Actual Podman name of the active runtime slot.
+    pub container_name: String,
     /// GPU connections currently configured in Podman.
     pub gpu: Vec<String>,
     /// GUI connections currently configured in Podman.
@@ -120,6 +137,8 @@ pub struct RegisterOptions<'a> {
     pub image: Option<&'a str>,
     /// Whether to create and start the container immediately.
     pub start: bool,
+    /// Optionally override the template's network and desktop access on creation.
+    pub access: Option<Access>,
 }
 
 /// ProjectHub engine with injectable command execution.
@@ -189,13 +208,16 @@ impl<R: CommandRunner> Hub<R> {
         provisioning: &Provisioning<'_>,
         notify: impl Fn(&str),
     ) -> Result<ProjectEntry, CoreError> {
-        let config = configure(
+        let mut config = configure(
             &self.home,
             name,
             options.template,
             options.image,
             provisioning,
         )?;
+        if let Some(access) = options.access {
+            config.capabilities = access.capabilities();
+        }
         let lock = lock_registry(&self.data)?;
         let registry = Registry::load(&self.data)?;
         let leaf = path
@@ -245,9 +267,13 @@ impl<R: CommandRunner> Hub<R> {
         self.check_workspace_path(&workspace)?;
         let config_path = workspace.join(CONFIG_FILE);
         let config = if exists(&config_path)? {
-            if options.image.is_some() || options.template.is_some() || !provisioning.is_empty() {
+            if options.image.is_some()
+                || options.template.is_some()
+                || options.access.is_some()
+                || !provisioning.is_empty()
+            {
                 return Err(invalid(
-                    "Edit the existing projecthub.yaml to change its template, image or applications",
+                    "Edit the existing projecthub.yaml to change its template, image, access or applications",
                 ));
             }
             let config = ProjectConfig::load(&workspace)?;
@@ -276,13 +302,16 @@ impl<R: CommandRunner> Hub<R> {
             let name = name
                 .or_else(|| workspace.file_name().and_then(|name| name.to_str()))
                 .ok_or_else(|| invalid("Pass --name to register this workspace"))?;
-            let config = configure(
+            let mut config = configure(
                 &self.home,
                 name,
                 options.template,
                 options.image,
                 provisioning,
             )?;
+            if let Some(access) = options.access {
+                config.capabilities = access.capabilities();
+            }
             self.check_registration(&registry, name, &workspace)?;
             config.write_new(&workspace)?;
             config
@@ -552,7 +581,10 @@ impl<R: CommandRunner> Hub<R> {
                         std::collections::BTreeMap::new(),
                     ),
                 };
-                let prefix = format!("phub-svc-{}-", entry.id);
+                let meta = self.meta(&entry).ok().flatten();
+                let alternate = meta.as_ref().is_some_and(|meta| meta.alternate);
+                let prefix = services::service_prefix(&entry, alternate);
+                let runtime_name = runtime_name(&entry, alternate);
                 for container in &containers {
                     if container.labels.get("projecthub.id") != Some(&entry.id) {
                         continue;
@@ -568,11 +600,12 @@ impl<R: CommandRunner> Hub<R> {
                 let state = containers
                     .iter()
                     .find(|container| {
-                        container.names.contains(&entry.container_name)
+                        container.names.contains(&runtime_name)
                             && container.labels.get("projecthub.id") == Some(&entry.id)
                     })
                     .map_or("not-created", |container| &container.state)
                     .to_owned();
+                let setup_pending = meta.is_some_and(|meta| !meta.setup_completed);
                 let home_bytes = measure_home
                     .then(|| self.home_usage(&self.env_dir(&entry).join("home")))
                     .flatten();
@@ -583,6 +616,7 @@ impl<R: CommandRunner> Hub<R> {
                     image,
                     config_error,
                     state,
+                    setup_pending,
                     services,
                     home_bytes,
                 })
@@ -598,8 +632,10 @@ impl<R: CommandRunner> Hub<R> {
         let meta = self.meta(entry)?;
         let mut status = ProjectStatus {
             state: "not-created".into(),
+            setup_pending: meta.as_ref().is_some_and(|meta| !meta.setup_completed),
             image: image_for(&config, entry),
             container_id: None,
+            container_name: runtime_name(entry, meta.as_ref().is_some_and(|meta| meta.alternate)),
             gpu: Vec::new(),
             gui: Vec::new(),
             audio: Vec::new(),
@@ -607,8 +643,7 @@ impl<R: CommandRunner> Hub<R> {
             drift: false,
         };
         if let Some(container) = container {
-            let resuming_setup = meta.as_ref().is_some_and(|meta| !meta.setup_completed);
-            status.drift = is_drifted(meta.as_ref(), &config, entry, resuming_setup)?;
+            status.drift = is_drifted(meta.as_ref(), &config, entry, status.setup_pending)?;
             status.state = container.state.status;
             status.container_id = Some(container.id);
             for mount in container.mounts {
@@ -652,6 +687,36 @@ impl<R: CommandRunner> Hub<R> {
     pub fn stop(&self, entry: &ProjectEntry) -> Result<(), CoreError> {
         let _lock = self.lock_project(entry)?;
         self.stop_runtime(entry)
+    }
+
+    /// Enable a private GUI and isolated networking in the desired configuration.
+    ///
+    /// # Errors
+    /// Returns validation or configuration write errors.
+    pub fn enable_private_gui(
+        &self,
+        entry: &ProjectEntry,
+        notify: impl Fn(&str),
+    ) -> Result<(), CoreError> {
+        let _lock = self.lock_project(entry)?;
+        edit_config(entry, notify, |config, mapping| {
+            if config.capabilities.virtual_gui && config.capabilities.ipc == IpcMode::Private {
+                return Ok(());
+            }
+            config.capabilities.virtual_gui = true;
+            config.capabilities.network = NetworkMode::Isolated;
+            config.capabilities.ipc = IpcMode::Private;
+            if mapping.get("capabilities").is_none() {
+                mapping.set("capabilities", yaml_edit::YamlValue::mapping());
+            }
+            let capabilities = mapping
+                .get_mapping("capabilities")
+                .ok_or_else(|| invalid("capabilities must be an editable mapping"))?;
+            capabilities.set("virtual_gui", true);
+            capabilities.set("network", "isolated");
+            capabilities.set("ipc", "private");
+            Ok(())
+        })
     }
 
     /// Start an opted-in project and install its guest GUI dependencies when needed.
@@ -737,8 +802,8 @@ impl<R: CommandRunner> Hub<R> {
     ///
     /// # Errors
     /// Build and configuration failures detected before replacement leave the current runtime intact.
-    /// A creation failure after removal may leave no runtime. A startup or setup failure may leave
-    /// the replacement stopped and unfinished. The isolated home stays in both cases.
+    /// A failed replacement restores the previous container and previously running pod members.
+    /// Setup scripts can still modify shared workspace, home and service files.
     pub fn apply(&self, entry: &ProjectEntry, notify: impl Fn(&str)) -> Result<(), CoreError> {
         let _lock = self.lock_project(entry)?;
         let config = self.load_config(entry)?;
@@ -747,17 +812,84 @@ impl<R: CommandRunner> Hub<R> {
         check_devices(&config)?;
         let prepared = self.prepare_image(entry, &config, &notify)?;
         self.prepare_service_images(&config, None, &notify)?;
-        self.remove_runtime(entry)?;
-        let runtime = self.create_runtime(entry, &config, &mut host, prepared, None);
-        if let Err(err) = runtime.and_then(|(id, meta)| {
+        let previous = self.meta(entry)?;
+        let alternate = previous.as_ref().is_some_and(|meta| meta.alternate);
+        let recovery = match (previous, self.inspect(entry)?) {
+            (Some(previous), Some(container)) => {
+                let running = if previous.pod {
+                    self.pod_running_members(entry)?.1
+                } else {
+                    match container.state.status.as_str() {
+                        "running" => vec![container.id],
+                        "created" | "configured" | "initialized" | "stopped" | "exited" => {
+                            Vec::new()
+                        }
+                        _ => {
+                            return Err(invalid(
+                                "Stop the paused or transitioning project before applying",
+                            ));
+                        }
+                    }
+                };
+                let recovery = ApplyRecovery { previous, running };
+                write_json(&self.apply_recovery_path(entry), &recovery)?;
+                Some(recovery)
+            }
+            _ => None,
+        };
+        let replacement = (|| {
+            let target = if recovery.is_some() {
+                self.stop_runtime(entry)?;
+                !alternate
+            } else {
+                self.remove_runtime(entry)?;
+                alternate
+            };
+            let (id, meta) =
+                self.create_runtime(entry, &config, &mut host, prepared, (None, target))?;
             self.start_runtime(entry, &config, &host, (&id, false, false), meta, &notify)
-        }) {
+        })();
+        if let Some(recovery) = recovery {
+            let restored = self.finish_apply(entry, recovery);
+            if replacement.is_err() && restored.is_ok() {
+                notify(
+                    "Restored the previous runtime. Restart any applications and shells that were open.",
+                );
+            }
+            after_recovery(replacement, restored)?;
+        } else if let Err(err) = replacement {
             return after_recovery(Err(err), self.stop_runtime(entry));
         }
         if let Err(err) = self.cleanup_builds(entry, &config) {
             notify(&format!("Could not prune superseded project builds: {err}"));
         }
         self.retire_seed(entry)
+    }
+
+    fn apply_recovery_path(&self, entry: &ProjectEntry) -> PathBuf {
+        self.env_dir(entry).join("apply-recovery.json")
+    }
+
+    fn finish_apply(&self, entry: &ProjectEntry, recovery: ApplyRecovery) -> Result<(), CoreError> {
+        let previous = recovery.previous.alternate;
+        if self
+            .meta(entry)?
+            .is_some_and(|meta| meta.alternate != previous && meta.setup_completed)
+        {
+            self.remove_runtime_slot(entry, previous, recovery.previous.pod)?;
+        } else {
+            self.remove_runtime_slot(entry, !previous, true)?;
+            self.clear_virtual_gui_endpoints(entry)?;
+            write_json(&self.env_dir(entry).join("meta.json"), &recovery.previous)?;
+            if !recovery.running.is_empty() {
+                let mut args = vec!["start".to_owned()];
+                args.extend(recovery.running);
+                self.capture(&args)?
+                    .checked("Restart the previous project runtime")?;
+            }
+        }
+        let path = self.apply_recovery_path(entry);
+        fs::remove_file(&path).map_err(|err| io_error("Remove apply recovery state", &path, err))
     }
 
     /// Remove the environment, workspace and registry entry.
@@ -842,6 +974,9 @@ impl<R: CommandRunner> Hub<R> {
         lock.lock()
             .map_err(|err| io_error("Lock project", &path, err))?;
         self.check_registered(entry)?;
+        if let Some(recovery) = read_json(&self.apply_recovery_path(entry))? {
+            self.finish_apply(entry, recovery)?;
+        }
         Ok(lock)
     }
 
@@ -994,10 +1129,15 @@ impl<R: CommandRunner> Hub<R> {
     fn ensure_image(&self, image: &str, notify: &impl Fn(&str)) -> Result<(), CoreError> {
         let output = self.capture(&strings(["image", "exists", "--", image]))?;
         if output.exit_code == 1 {
+            let started = std::time::Instant::now();
             notify(&format!("Pulling image {image}"));
             self.runner
-                .run_progress("podman", &strings(["pull", "--", image]))?
+                .run_progress("podman", &strings(["pull", "--retry=1", "--", image]))?
                 .checked("Pull image")?;
+            notify(&format!(
+                "Image {image} ready in {:.1}s",
+                started.elapsed().as_secs_f64()
+            ));
         } else {
             output.checked("Check local image")?;
         }
@@ -1239,7 +1379,9 @@ impl<R: CommandRunner> Hub<R> {
             if interactive {
                 notify("Creating project container");
             }
-            let (id, meta) = self.create_runtime(entry, config, host, prepared, seed.as_ref())?;
+            let alternate = self.meta(entry)?.is_some_and(|meta| meta.alternate);
+            let (id, meta) =
+                self.create_runtime(entry, config, host, prepared, (seed.as_ref(), alternate))?;
             if seed.is_none()
                 && let Err(err) = self.cleanup_builds(entry, config)
             {
@@ -1264,7 +1406,7 @@ impl<R: CommandRunner> Hub<R> {
         config: &ProjectConfig,
         host: &mut HostEnvironment,
         prepared: PreparedImage,
-        seed: Option<&Seed>,
+        (seed, alternate): (Option<&Seed>, bool),
     ) -> Result<(String, Meta), CoreError> {
         let home = self.prepare_home(entry)?;
         if config.capabilities.virtual_gui {
@@ -1288,15 +1430,21 @@ impl<R: CommandRunner> Hub<R> {
             provision_completed: prepared.catalog_image.is_some(),
             build_hash: prepared.build_hash,
             pod: !config.services.is_empty(),
+            alternate,
         };
-        if self.meta(entry)?.is_some_and(|previous| previous.pod) {
+        if self
+            .meta(entry)?
+            .is_some_and(|previous| previous.pod && previous.alternate == alternate)
+        {
             self.remove_pod(entry)?;
         }
         write_json(&self.env_dir(entry).join("meta.json"), &meta)?;
         let pod = self.create_pod(entry, config, seed)?;
+        let mut runtime = entry.clone();
+        runtime.container_name = runtime_name(entry, alternate);
         let created = create_args(
             config,
-            entry,
+            &runtime,
             host,
             &home,
             pod.as_deref(),
@@ -1363,7 +1511,7 @@ impl<R: CommandRunner> Hub<R> {
                 // The bundled Python template installs distribution packages.
                 let root = config.template.as_deref() == Some("python") && command == PYTHON_SETUP;
                 let setup = if root {
-                    root_setup_args(id, command)
+                    root_setup_args(id, &python_setup())
                 } else {
                     let mut args = exec_args(id, &identity(host, false), None, host);
                     with_ros(&mut args);
@@ -1435,12 +1583,22 @@ impl<R: CommandRunner> Hub<R> {
     }
 
     fn inspect(&self, entry: &ProjectEntry) -> Result<Option<Container>, CoreError> {
-        let exists = self.capture(&strings(["container", "exists", &entry.container_name]))?;
+        let alternate = self.meta(entry)?.is_some_and(|meta| meta.alternate);
+        self.inspect_slot(entry, alternate)
+    }
+
+    fn inspect_slot(
+        &self,
+        entry: &ProjectEntry,
+        alternate: bool,
+    ) -> Result<Option<Container>, CoreError> {
+        let name = runtime_name(entry, alternate);
+        let exists = self.capture(&strings(["container", "exists", &name]))?;
         if exists.exit_code == 1 {
             return Ok(None);
         }
         exists.checked("Check container existence")?;
-        self.inspect_owned(entry, &entry.container_name).map(Some)
+        self.inspect_owned(entry, &name).map(Some)
     }
 
     fn inspect_owned(&self, entry: &ProjectEntry, name: &str) -> Result<Container, CoreError> {
@@ -1467,10 +1625,24 @@ impl<R: CommandRunner> Hub<R> {
     }
 
     fn remove_runtime(&self, entry: &ProjectEntry) -> Result<(), CoreError> {
-        if self.meta(entry)?.is_some_and(|meta| meta.pod) {
-            self.remove_pod(entry)?;
+        let meta = self.meta(entry)?;
+        self.remove_runtime_slot(
+            entry,
+            meta.as_ref().is_some_and(|meta| meta.alternate),
+            meta.is_some_and(|meta| meta.pod),
+        )
+    }
+
+    fn remove_runtime_slot(
+        &self,
+        entry: &ProjectEntry,
+        alternate: bool,
+        pod: bool,
+    ) -> Result<(), CoreError> {
+        if pod {
+            self.remove_pod_slot(entry, alternate)?;
         }
-        match self.inspect(entry) {
+        match self.inspect_slot(entry, alternate) {
             Ok(Some(container)) => {
                 self.capture(&strings(["rm", "-f", "--ignore", &container.id]))?
                     .checked("Remove container")?;
@@ -1697,6 +1869,14 @@ fn check_devices(config: &ProjectConfig) -> Result<(), CoreError> {
         return Err(CoreError::MissingDevice(bus.into()));
     }
     Ok(())
+}
+
+fn runtime_name(entry: &ProjectEntry, alternate: bool) -> String {
+    if alternate {
+        format!("{}.alt", entry.container_name)
+    } else {
+        entry.container_name.clone()
+    }
 }
 
 fn exists(path: &Path) -> Result<bool, CoreError> {
@@ -2027,6 +2207,7 @@ mod tests {
                     template: Some("python"),
                     image: None,
                     start: true,
+                    access: None,
                 },
                 |_| {},
             )

@@ -307,7 +307,11 @@ impl<R: CommandRunner> Hub<R> {
                 self.commit_image(container, &seed.main_image)?;
             }
             for (service, image) in &seed.services {
-                let name = format!("phub-svc-{}-{service}", entry.id);
+                let alternate = self.meta(entry)?.is_some_and(|meta| meta.alternate);
+                let name = format!(
+                    "{}{service}",
+                    super::services::service_prefix(entry, alternate)
+                );
                 let service = self.inspect_owned(entry, &name)?;
                 self.commit_image(&service.id, image)?;
             }

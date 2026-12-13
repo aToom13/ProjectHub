@@ -38,19 +38,20 @@ setup:
 | `template` | Optional template metadata. Use `phub templates` to discover available templates for creating projects. |
 | `workspace.container_path` | Absolute normalized mount point, default `/workspace`. System paths such as `/etc`, `/home`, and `/opt/ros` are reserved. |
 | `capabilities` | Host device, socket, network, and IPC access. Defaults enable GPU, GUI, audio, host networking, and host IPC. Raw USB bus access defaults to off. |
+| `capabilities.ports` | Optional map of host TCP ports to guest ports. Requires `network: isolated` and binds only to `127.0.0.1`. |
 | `devices` | Explicit host device paths. Use stable device paths where available. |
 | `env` | String-valued environment variables applied in the guest. Quote YAML values that could otherwise be interpreted as numbers or booleans. |
 | `provision` | Catalog base and package list. Catalog packages install before project setup steps. |
 | `setup` | Ordered shell commands for runtime setup. User commands run as the mapped guest user. The bundled Python template has its own root package installation step. |
 | `services` | Map of named sidecar containers. |
 
-Unknown fields and invalid combinations fail validation. After changing the configuration, use `phub status NAME` to inspect drift and `phub apply NAME` to recreate the runtime. Setup progress is recorded after successful steps. A failed step is retried on startup, so steps should tolerate partial execution.
+Unknown fields and invalid combinations fail validation. After changing the configuration, use `phub status NAME` to inspect drift and `phub apply NAME` to recreate the runtime. Setup progress is recorded after successful steps. If first-time setup fails, `phub status` marks it incomplete and the next startup retries the failed step. If a replacement fails during apply, the previous runtime and its running sidecars are restarted. Setup commands can modify the shared workspace, home, and service data. Write those commands so they tolerate partial execution.
 
 ## Templates and software catalog
 
 Templates provide defaults for common environments. User templates live under `$XDG_CONFIG_HOME/projecthub/templates`, with `~/.config` as the default configuration directory. List them with `phub templates`. An explicit image supplied alongside a template bypasses the template's image-specific setup commands.
 
-The software catalog covers Ubuntu, Debian, Alpine, Arch Linux, and a custom Raspberry Pi OS profile. The Raspberry Pi OS profile requires an ARM-compatible OCI image and host. Package availability varies by OS and architecture. Check `phub catalog --os PROFILE` for identifiers such as `python-3.12`, `node-22`, and `ros-jazzy-desktop`. Provisioning can use distribution repositories and, for selected versions, verified upstream artifacts. ROS 1 Noetic templates use end-of-life upstream releases.
+The software catalog covers Ubuntu, Debian, Alpine, Arch Linux, and a custom Raspberry Pi OS profile. The Raspberry Pi OS profile requires an ARM-compatible OCI image and host. Package availability varies by OS and architecture. Check `phub catalog --os PROFILE` for identifiers such as `python-3.12`, `node-22`, and `ros-jazzy-desktop`. Provisioning can use distribution repositories and, for selected versions, verified upstream artifacts. ROS 1 Noetic templates use end-of-life upstream releases. New Node projects use the slim Node 22 image. Choose a catalog project with build tools or a custom image if an application needs native compilers.
 
 ## Containerfile builds
 
@@ -88,5 +89,16 @@ services:
     data_volume: true
     data_path: /data
 ```
+
+To reach a web app from the host while using an isolated network, publish a port explicitly. The target application should listen on `0.0.0.0` inside the guest.
+
+```yaml
+capabilities:
+  network: isolated
+  ports:
+    8080: 3000
+```
+
+Open `http://127.0.0.1:8080` on the host. In projects with sidecars, published ports belong to the shared Podman pod.
 
 Persistent services may set `data_path` when their image exposes no single unambiguous data volume. Service data remains across `apply` and is included in portable exports. `clean` and `delete` discard this data.

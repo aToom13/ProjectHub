@@ -117,13 +117,7 @@ impl Workspace {
             .open(data.join("app-launch.lock"))
             .context("Open application launch lock")?;
         lock.lock().context("Lock application launch")?;
-        let name = format!(
-            "a-{}-{}",
-            entry.id,
-            app.bytes()
-                .map(|byte| format!("{byte:02x}"))
-                .collect::<String>()
-        );
+        let name = app_session(&entry.id, app);
         if let Some(item) = self.list()?.into_iter().find(|item| item.name == name) {
             if !item.failed {
                 return Ok(false);
@@ -138,6 +132,31 @@ impl Workspace {
             (100, 28),
         )?;
         Ok(true)
+    }
+
+    pub(crate) fn app_logs(&self, id: &str, app: &str) -> Result<String> {
+        let name = app_session(id, app);
+        let target = format!("={name}:0.0");
+        let exit = self.run(self.command().args([
+            "display-message",
+            "-p",
+            "-t",
+            &target,
+            "#{pane_dead_status}",
+        ]))?;
+        let mut log =
+            self.run(
+                self.command()
+                    .args(["capture-pane", "-p", "-S", "-1000", "-t", &target]),
+            )?;
+        if !exit.trim().is_empty() {
+            log.push_str(&format!("Exit status: {}\n", exit.trim()));
+        }
+        Ok(log)
+    }
+
+    pub(crate) fn stop_app(&self, id: &str, app: &str) -> Result<()> {
+        self.close(&app_session(id, app))
     }
 
     fn start(
@@ -279,6 +298,14 @@ fn assignment(variable: &str, value: &std::ffi::OsStr) -> OsString {
     let mut assignment = OsString::from(format!("{variable}="));
     assignment.push(value);
     assignment
+}
+
+fn app_session(id: &str, app: &str) -> String {
+    let app = app
+        .bytes()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    format!("a-{id}-{app}")
 }
 
 pub(crate) fn app_state(items: &[Item], id: &str, app: &str) -> &'static str {

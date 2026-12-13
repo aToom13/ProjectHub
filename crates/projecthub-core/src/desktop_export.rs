@@ -28,6 +28,10 @@ const ICON_TYPES: &[&str] = &["png", "svg", "xpm", "webp", "ico"];
 pub struct AppOptions<'a> {
     /// Command name or absolute path inside the container.
     pub program: &'a str,
+    /// Stable launcher ID, defaulting to the executable's basename.
+    pub id: Option<&'a str>,
+    /// Explicitly permit replacing a launcher with the same ID.
+    pub replace: bool,
     /// Literal arguments to pass to the command.
     pub args: &'a [String],
     /// Display name in the host application menu.
@@ -65,7 +69,11 @@ impl<R: CommandRunner> Hub<R> {
         options: &AppOptions<'_>,
         notify: impl Fn(&str),
     ) -> Result<PathBuf, CoreError> {
-        let name = app_name(options.program)?;
+        let program = app_name(options.program)?;
+        let name = options.id.unwrap_or(program);
+        if app_name(name)? != name {
+            return Err(invalid("Application ID must be a simple name"));
+        }
         let label = options.label.unwrap_or(name);
         if label.trim().is_empty()
             || label.chars().any(char::is_control)
@@ -87,6 +95,11 @@ impl<R: CommandRunner> Hub<R> {
 
         let state = self.env_dir(entry).join("exports.json");
         let mut exports = self.read_exports(entry)?;
+        if exports.contains_key(name) && !options.replace {
+            return Err(invalid(format!(
+                "Application {name} already exists. Choose another --id or pass --replace."
+            )));
+        }
         let desktop = exports
             .get(name)
             .map(|app| app.desktop.clone())
@@ -407,6 +420,9 @@ fn desktop_entry(
         "[Desktop Entry]\nVersion=1.0\nType=Application\nName={label} ({})\nExec={exec}\nTerminal=false\nCategories=Development;Science;\nX-ProjectHub-Id={}\n",
         entry.name, entry.id
     );
+    if let Some(id) = options.id {
+        text.push_str(&format!("X-ProjectHub-App={id}\n"));
+    }
     if let Some(icon) = icon {
         let icon = icon
             .to_str()
@@ -432,7 +448,11 @@ fn launcher_args(text: &str, entry: &ProjectEntry, name: &str) -> Result<Vec<Str
         && run == "run"
         && project == &entry.name
         && separator == "--"
-        && app_name(program)? == name
+        && text
+            .lines()
+            .find_map(|line| line.strip_prefix("X-ProjectHub-App="))
+            .unwrap_or(app_name(program)?)
+            == name
     {
         let mut command = vec![program.replace("%%", "%")];
         command.extend(args.iter().map(|arg| arg.replace("%%", "%")));
@@ -508,6 +528,8 @@ mod tests {
             &entry,
             &AppOptions {
                 program: "/workspace/viewer",
+                id: None,
+                replace: false,
                 args: &args,
                 label: None,
                 icon: None,
@@ -576,6 +598,8 @@ mod tests {
         fs::write(&icon, b"<svg/>").unwrap();
         let options = AppOptions {
             program: "demo",
+            id: None,
+            replace: false,
             args: &["100% $safe".into()],
             label: None,
             icon: None,

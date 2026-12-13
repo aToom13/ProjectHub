@@ -8,9 +8,9 @@ use std::{
 
 use super::Hub;
 use crate::{
-    config::{CONFIG_FILE, ProjectConfig},
+    config::edit_config,
     error::{CoreError, invalid, io_error},
-    registry::{ProjectEntry, write_bytes_if_unchanged},
+    registry::ProjectEntry,
     runner::CommandRunner,
 };
 
@@ -227,91 +227,53 @@ fn edit_devices(
     attach: bool,
     notify: impl Fn(&str),
 ) -> Result<(), CoreError> {
-    let path = entry.workspace_path.join(CONFIG_FILE);
-    let meta = fs::symlink_metadata(&path)
-        .map_err(|err| io_error("Inspect device configuration at", &path, err))?;
-    if !meta.is_file() {
-        return Err(invalid(
-            "Device editing requires a regular projecthub.yaml file",
-        ));
-    }
-    let source = fs::read_to_string(&path).map_err(|err| io_error("Read", &path, err))?;
-    let parse = |source: &str| {
-        serde_yaml_ng::from_str::<ProjectConfig>(source).map_err(|source| CoreError::Yaml {
-            path: path.clone(),
-            source,
-        })
-    };
-    let mut expected = parse(&source)?;
-    if expected.name != entry.name || expected.devices != devices {
-        return Err(invalid(
-            "projecthub.yaml changed while editing devices; retry the command",
-        ));
-    }
-    let device_text = device
-        .to_str()
-        .ok_or_else(|| invalid("Device path must be UTF-8"))?;
-    let doc: yaml_edit::Document = source
-        .parse()
-        .map_err(|err| invalid(format!("Could not edit {}: {err}", path.display())))?;
-    let mapping = doc
-        .as_mapping()
-        .ok_or_else(|| invalid("projecthub.yaml must be a mapping"))?;
-    if attach {
-        expected.devices.push(device.to_owned());
-    } else {
-        expected.devices.retain(|item| item != device);
-    }
-    if let Some(sequence) = mapping.get_sequence("devices")
-        && !expected.devices.is_empty()
-    {
+    edit_config(entry, notify, |expected, mapping| {
+        if expected.devices != devices {
+            return Err(invalid(
+                "projecthub.yaml changed while editing devices; retry the command",
+            ));
+        }
+        let device_text = device
+            .to_str()
+            .ok_or_else(|| invalid("Device path must be UTF-8"))?;
         if attach {
-            sequence.push(device_text);
+            expected.devices.push(device.to_owned());
         } else {
-            for (index, existing) in devices.iter().enumerate().rev() {
-                if existing == device {
-                    sequence.remove(index);
+            expected.devices.retain(|item| item != device);
+        }
+        if let Some(sequence) = mapping.get_sequence("devices")
+            && !expected.devices.is_empty()
+        {
+            if attach {
+                sequence.push(device_text);
+            } else {
+                for (index, existing) in devices.iter().enumerate().rev() {
+                    if existing == device {
+                        sequence.remove(index);
+                    }
                 }
             }
+        } else {
+            let values = expected
+                .devices
+                .iter()
+                .map(|path| {
+                    let path = path
+                        .to_str()
+                        .ok_or_else(|| invalid("Device path must be UTF-8"))?;
+                    Ok(yaml_edit::YamlValue::scalar(path))
+                })
+                .collect::<Result<Vec<_>, CoreError>>()?;
+            mapping.set("devices", yaml_edit::YamlValue::Sequence(values));
         }
-    } else {
-        let values = expected
-            .devices
-            .iter()
-            .map(|path| {
-                let path = path
-                    .to_str()
-                    .ok_or_else(|| invalid("Device path must be UTF-8"))?;
-                Ok(yaml_edit::YamlValue::scalar(path))
-            })
-            .collect::<Result<Vec<_>, CoreError>>()?;
-        mapping.set("devices", yaml_edit::YamlValue::Sequence(values));
-    }
-    let edited = doc.to_string();
-    let actual = parse(&edited)?;
-    actual.validate()?;
-    if actual.digest()? != expected.digest()?
-        || actual.name != expected.name
-        || actual.template != expected.template
-    {
-        return Err(invalid(
-            "Could not preserve the other YAML settings; edit devices by hand",
-        ));
-    }
-    if let Some(backup) =
-        write_bytes_if_unchanged(&path, edited.as_bytes(), meta.mode() & 0o777, Some(&source))?
-    {
-        notify(&format!(
-            "Previous project configuration preserved at {}",
-            backup.display()
-        ));
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::{CONFIG_FILE, ProjectConfig};
     use std::os::unix::fs::symlink;
 
     #[test]

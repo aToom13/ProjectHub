@@ -22,7 +22,9 @@ jobs:
         run: |
           set -euo pipefail
           test "$(target/release/phub --version)" = "phub ${GITHUB_REF_NAME#v}"
+          test "$(target/release/phub -v)" = "phub ${GITHUB_REF_NAME#v}"
           install -Dm755 target/release/phub dist/phub-linux-x86_64
+          cp setup.sh dist/setup.sh
           cd dist
           sha256sum phub-linux-x86_64 > phub-linux-x86_64.sha256
           sha256sum --check phub-linux-x86_64.sha256
@@ -35,4 +37,4 @@ jobs:
             options+=(--prerelease)
           fi
           gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes "${options[@]}" \
-            dist/phub-linux-x86_64 dist/phub-linux-x86_64.sha256
+            dist/phub-linux-x86_64 dist/phub-linux-x86_64.sha256 dist/setup.sh

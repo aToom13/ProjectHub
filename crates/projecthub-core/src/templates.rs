@@ -71,7 +71,7 @@ pub const TEMPLATES: &[Template] = &[
     },
     Template {
         name: "node",
-        image: "docker.io/library/node:22-bookworm",
+        image: "docker.io/library/node:22-bookworm-slim",
         description: "Node.js and web development",
         env: &[],
         setup: &[],

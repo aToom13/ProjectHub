@@ -4,6 +4,7 @@ use std::{
     collections::BTreeMap,
     fs,
     io::Write,
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
 };
 
@@ -13,10 +14,66 @@ use sha2::{Digest, Sha256};
 use crate::{
     error::{CoreError, invalid, io_error},
     provisioning::ProvisionConfig,
+    registry::{ProjectEntry, write_bytes_if_unchanged},
 };
 
 /// Name of the workspace configuration file.
 pub const CONFIG_FILE: &str = "projecthub.yaml";
+
+pub(crate) fn edit_config(
+    entry: &ProjectEntry,
+    notify: impl Fn(&str),
+    edit: impl FnOnce(&mut ProjectConfig, &yaml_edit::Mapping) -> Result<(), CoreError>,
+) -> Result<(), CoreError> {
+    let path = entry.workspace_path.join(CONFIG_FILE);
+    let meta = fs::symlink_metadata(&path)
+        .map_err(|err| io_error("Inspect project configuration at", &path, err))?;
+    if !meta.is_file() {
+        return Err(invalid("Editing requires a regular projecthub.yaml file"));
+    }
+    let source = fs::read_to_string(&path).map_err(|err| io_error("Read", &path, err))?;
+    let parse = |source: &str| {
+        serde_yaml_ng::from_str::<ProjectConfig>(source).map_err(|source| CoreError::Yaml {
+            path: path.clone(),
+            source,
+        })
+    };
+    let mut expected = parse(&source)?;
+    if expected.name != entry.name {
+        return Err(invalid(
+            "projecthub.yaml name changed; restore the registered name",
+        ));
+    }
+    expected.validate()?;
+    let doc: yaml_edit::Document = source
+        .parse()
+        .map_err(|err| invalid(format!("Could not edit {}: {err}", path.display())))?;
+    let mapping = doc
+        .as_mapping()
+        .ok_or_else(|| invalid("projecthub.yaml must be a mapping"))?;
+    edit(&mut expected, &mapping)?;
+    let edited = doc.to_string();
+    let actual = parse(&edited)?;
+    actual.validate()?;
+    if actual.digest()? != expected.digest()?
+        || actual.name != expected.name
+        || actual.template != expected.template
+    {
+        return Err(invalid("Could not preserve the other YAML settings"));
+    }
+    if edited == source {
+        return Ok(());
+    }
+    if let Some(backup) =
+        write_bytes_if_unchanged(&path, edited.as_bytes(), meta.mode() & 0o777, Some(&source))?
+    {
+        notify(&format!(
+            "Previous project configuration preserved at {}",
+            backup.display()
+        ));
+    }
+    Ok(())
+}
 
 /// Declarative environment configuration.
 #[derive(Debug, Deserialize, Serialize)]
@@ -121,6 +178,9 @@ pub struct Capabilities {
     pub usb_bus: bool,
     /// Select the container network namespace.
     pub network: NetworkMode,
+    /// Loopback-only host TCP ports mapped to guest ports in isolated mode.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub ports: BTreeMap<u16, u16>,
     /// Select the container IPC namespace.
     pub ipc: IpcMode,
 }
@@ -147,6 +207,34 @@ pub enum IpcMode {
     Private,
 }
 
+/// Network and desktop access for a new workspace.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Access {
+    /// Share the host network, IPC, GPU, display and audio.
+    Host,
+    /// Isolate networking and IPC and disable desktop and device forwarding.
+    Isolated,
+    /// Isolate host access and enable a private graphical session.
+    PrivateGui,
+}
+
+impl Access {
+    pub(crate) fn capabilities(self) -> Capabilities {
+        match self {
+            Self::Host => Capabilities::default(),
+            Self::Isolated | Self::PrivateGui => Capabilities {
+                gpu: false,
+                gui: false,
+                audio: false,
+                virtual_gui: self == Self::PrivateGui,
+                network: NetworkMode::Isolated,
+                ipc: IpcMode::Private,
+                ..Capabilities::default()
+            },
+        }
+    }
+}
+
 impl Default for Capabilities {
     fn default() -> Self {
         Self {
@@ -156,6 +244,7 @@ impl Default for Capabilities {
             audio: true,
             usb_bus: false,
             network: NetworkMode::Host,
+            ports: BTreeMap::new(),
             ipc: IpcMode::Host,
         }
     }
@@ -209,6 +298,18 @@ impl ProjectConfig {
             return Err(invalid(
                 "capabilities.virtual_gui requires network: isolated for a private X11 socket namespace",
             ));
+        }
+        if !self.capabilities.ports.is_empty() && self.capabilities.network != NetworkMode::Isolated
+        {
+            return Err(invalid("capabilities.ports requires network: isolated"));
+        }
+        if self
+            .capabilities
+            .ports
+            .iter()
+            .any(|(&host, &guest)| host == 0 || guest == 0)
+        {
+            return Err(invalid("Published ports must be between 1 and 65535"));
         }
         if let Some(provision) = &self.provision {
             provision.validate(self.image.as_deref())?;

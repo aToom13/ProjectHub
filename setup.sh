@@ -41,6 +41,35 @@ mcp_record="$install_dir/codex-mcp.sha256"
 login_shell=${SHELL:-}
 fish_conf="${XDG_CONFIG_HOME:-$HOME/.config}/fish/conf.d/projecthub-path.fish"
 fish_path_line='contains -- "$HOME/.local/bin" $PATH; or set -gx PATH "$HOME/.local/bin" $PATH'
+bash_path="$install_dir/path.sh"
+bash_path_line='case ":$PATH:" in *":$HOME/.local/bin:"*) ;; *) export PATH="$HOME/.local/bin:$PATH";; esac'
+bash_source_line='[ ! -r "$HOME/.local/lib/projecthub/path.sh" ] || . "$HOME/.local/lib/projecthub/path.sh"'
+
+append_bash_source() {
+    local profile=$1 line
+    [[ ! -L "$profile" ]] || return 1
+    if [[ -e "$profile" ]]; then
+        [[ -f "$profile" && -O "$profile" && -w "$profile" ]] || return 1
+        while IFS= read -r line || [[ -n "$line" ]]; do
+            [[ "$line" != "$bash_source_line" ]] || return 0
+        done <"$profile"
+    fi
+    printf '\n%s\n' "$bash_source_line" >>"$profile"
+}
+
+install_bash_path() {
+    local login_profile="$HOME/.profile" candidate
+    if [[ -e "$bash_path" || -L "$bash_path" ]]; then
+        [[ -f "$bash_path" && ! -L "$bash_path" ]] &&
+            cmp -s "$bash_path" <(printf '%s\n' "$bash_path_line") || return 1
+    else
+        (set -o noclobber; printf '%s\n' "$bash_path_line" >"$bash_path") || return 1
+    fi
+    for candidate in "$HOME/.bash_profile" "$HOME/.bash_login"; do
+        if [[ -r "$candidate" ]]; then login_profile=$candidate; break; fi
+    done
+    append_bash_source "$HOME/.bashrc" && append_bash_source "$login_profile"
+}
 
 owned_link() {
     [[ -L "$launcher" && $(readlink -- "$launcher") == "$binary" ]]
@@ -137,6 +166,9 @@ remove_installation() {
     rm -f -- "$launcher" "$binary"
     if [[ -f "$fish_conf" && ! -L "$fish_conf" ]] && cmp -s "$fish_conf" <(printf '%s\n' "$fish_path_line"); then
         rm -f -- "$fish_conf"
+    fi
+    if [[ -f "$bash_path" && ! -L "$bash_path" ]] && cmp -s "$bash_path" <(printf '%s\n' "$bash_path_line"); then
+        rm -f -- "$bash_path"
     fi
     printf 'Removed ProjectHub. Project data and system packages were kept.\n'
 }
@@ -263,6 +295,8 @@ case ":${PATH:-}:" in
             mkdir -p -- "${fish_conf%/*}" &&
             (set -o noclobber; printf '%s\n' "$fish_path_line" >"$fish_conf"); then
             printf 'Open a new Fish terminal and run phub.\n'
+        elif [[ ${login_shell##*/} == bash ]] && install_bash_path; then
+            printf 'Open a new Bash terminal and run phub.\n'
         else
             printf 'Add %s to your shell PATH, or run %s.\n' "$bin_dir" "$launcher"
         fi
