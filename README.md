@@ -1,74 +1,79 @@
 # ProjectHub
 
-ProjectHub (`phub`) runs Linux development environments in rootless Podman. Each project keeps its source files in a normal host directory and gets a separate container home for tools, caches, and configuration. Use the command line for automation or the terminal dashboard to manage several projects and their interactive shells.
+ProjectHub runs Linux development environments in rootless Podman. Keep your code in its existing host directory, give each project its own container home and tools, and manage its shells, services, and tasks through a CLI, terminal dashboard, or local MCP client.
 
-ProjectHub supports local OCI images, Containerfile builds, application provisioning, service containers, desktop and device integration, and portable project archives.
+| Workflow | What ProjectHub provides |
+| --- | --- |
+| Set up a project | Register an existing folder or create a new one from an OS profile, a trusted OCI image, or a Containerfile. Save packages, services, and access settings in `projecthub.yaml`. |
+| Work across projects | Open multiple terminal tabs, reattach to them with tmux, and run commands from the CLI. |
+| Run services | Publish ports on an isolated network, inspect which processes are listening, and run startup, interval, hourly, daily, or shutdown tasks. |
+| Use desktop tools | Launch exported apps, attach VS Code to rootless Podman, use guest language servers, or give an agent a private graphical session. |
+| Transfer an environment | Snapshot installed software or export the workspace, isolated home, service data, and images together. |
 
-## Requirements
+## Install
 
-- Linux and a regular user account with working rootless Podman.
-- The `crun` OCI runtime for supplementary host group access.
-- Bash and curl for the installer. Rust 1.100 or later for source builds.
-- tmux for persistent dashboard tabs and background application launches.
-- Foot or Kitty for their respective terminal options. The integrated terminal uses the current terminal.
-- `curl` and `tar` on the host for automatic Fastfetch installation on supported glibc images.
+ProjectHub runs on Linux as a regular user with rootless Podman and `crun`. Use tmux 3.3 or later for persistent shell tabs and background applications. Host device and graphics integrations depend on the Linux session and its permissions.
 
-## Install and start
+### Arch Linux and CachyOS on x86-64
 
-On Arch Linux or CachyOS x86-64, open the interactive setup menu:
+The setup script downloads the latest published CLI release, verifies its SHA-256 checksum, and installs `~/.local/bin/phub`. It prompts before installing missing system packages. Use `phub --update` to update the managed installation. [Releases](https://github.com/aToom13/ProjectHub/releases) · [Setup and maintenance](docs/usage.md#setup-and-maintenance)
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/aToom13/ProjectHub/main/setup.sh | bash
+phub -v
+phub doctor
 ```
 
-Run setup as your regular user. It downloads the latest GitHub release, checks download integrity against the release SHA-256 checksum, and installs a stable `~/.local/bin/phub` command. It uses `sudo pacman` only when system packages are missing. If pacman reports outdated package lists or failed mirror downloads, complete your usual system upgrade before retrying setup. For unattended setup, pass `bash -s -- --install --yes` on the right of the pipe.
+### Build from source
 
-Setup installs the GTK live preview dependencies and registers the bundled `phub mcp` server when Codex is available. Start a new Codex session to load the tools. Existing Codex registrations are preserved.
-
-Open a terminal and run `phub` for the dashboard, `phub -v` for the version, or `phub doctor` to inspect the host. Use `phub --update` to update a setup-managed installation and `phub --remove` to uninstall it. Removal keeps registered projects, isolated homes, Podman objects, and system packages. On Bash and Fish, setup adds the command to new sessions when the user bin directory is missing from PATH. Setup prints the binary location and PATH guidance for other shells.
+From a checkout, install the host dependencies and use Rust 1.100 or later. Add `~/.cargo/bin` to your PATH for commands installed by Cargo. [Host dependencies and checks](docs/development.md#prerequisites)
 
 ```sh
-phub catalog --os ubuntu-24.04
-phub create demo --os ubuntu-24.04 --package python-3.12 --package git --no-start
-phub shell demo
+cargo install --locked --path crates/phub-cli
+phub -v
 ```
 
-The first shell prepares the selected software and starts the container. New projects with the same stock catalog image and package recipe can reuse the prepared image. It reports progress while preparing the image, account, and tools. Run `exit` to close the shell. Use `phub stop demo` to stop the container.
+For an MCP-only installation, run `bash MCP/install.sh --source` from the checkout. [Standalone MCP setup](MCP/README.md)
 
-You can also register an existing directory with `phub init --path ./my-project` or open the dashboard with `phub tui`. In the dashboard, press `n` to create a project, `Enter` to open its shell, or `a` to manage exported applications. With tmux, use `q` to detach and reopen the dashboard to resume live shells.
+## Quick start
 
-## Common workflows
+Create an isolated Ubuntu development project and install Python from the catalog. The first start prepares the image and runs the project setup. [Registration and software selection](docs/usage.md#registration-and-provisioning)
 
-| Task | Command |
+```sh
+phub create demo --os ubuntu-24.04 --package python-3.12 --access isolated --no-start
+phub run demo -- python3 --version
+phub tui
+```
+
+To register an existing directory in place, run `phub init --path ./my-project`. If it already has a `projecthub.yaml`, ProjectHub uses that file. Run `phub shell` from the registered directory to work inside it. [Configuration reference](docs/configuration.md)
+
+In the dashboard, press `Enter` to open a shell and `F2` to return to the project list. Press `v` for ports and services, then `Tab` for scheduled tasks. [Dashboard controls](docs/usage.md#dashboard-and-guest-controls)
+
+## Common commands
+
+| Goal | Command |
 | --- | --- |
 | Inspect a project | `phub status demo` |
-| List projects for a script | `phub list --json` |
-| Run a project command | `phub run demo -- python3 --version` |
-| Choose a shell and terminal | `phub settings demo --shell fish --terminal foot` |
-| Open managed sessions from the CLI | `phub shell demo --workspace` |
-| Attach VS Code Dev Containers | `phub code demo --attach-podman` |
-| Apply changes to the project configuration | `phub apply demo` |
-| Save an installed environment | `phub snapshot demo --tag baseline` |
-| Create a portable archive | `phub export demo --snapshot baseline --output demo.phub.tar.zst` |
+| Start or stop a project | `phub start demo` or `phub stop demo` |
+| Open a managed shell | `phub shell demo --workspace` |
+| List saved tasks | `phub task list demo` |
+| Apply configuration changes | `phub apply demo` |
+| Attach VS Code | `phub code demo --attach-podman` |
+| Snapshot the container layer | `phub snapshot demo --tag baseline` |
+| Export an archive | `phub export demo --snapshot baseline --output demo.phub.tar.zst` |
 
-`phub clean demo` removes the runtime and isolated environment while keeping the workspace and registration. `phub delete demo` also deletes the workspace and removes the registration. Review the path in the confirmation prompt before deleting.
+`apply` recreates the runtime while retaining the workspace, isolated home, and configured service volumes. Put persistent application data in one of those locations, and capture the writable layer before applying if it contains data or manually installed tools you need. [Data and backup behavior](docs/backup-and-transfer.md#choose-what-to-save)
+
+## Agent integration
+
+Run `phub mcp` or start the standalone `phub-mcp` executable over stdio. Both use the same local registry and support project lifecycle, live ports, tasks, terminal sessions, apps, private GUI, and archive transfer. Configure the client under the same regular user as the CLI. [MCP installation, client configuration, and tools](MCP/README.md)
 
 ## Documentation
 
-| Guide | Contents |
-| --- | --- |
-| [CLI and dashboard](docs/usage.md) | Command reference, registration, shell controls, and automation |
-| [Project configuration](docs/configuration.md) | YAML schema, templates, packages, Containerfiles, and services |
-| [Host integration](docs/integrations.md) | GPU, display, audio, USB, editors, LSP, and application launchers |
-| [Snapshots and transfer](docs/backup-and-transfer.md) | Snapshot semantics, export, import, and recovery |
-| [Architecture](ARCHITECTURE.md) | Module map, runtime flows, concurrency, and trust boundaries |
-| [Development and testing](docs/development.md) | Build checks, smoke tests, and module ownership |
-
-## Build from the working tree
-
-On other Linux distributions, install the host requirements, run `cargo install --locked --path crates/phub-cli`, and add `~/.cargo/bin` to PATH.
-
-```sh
-cargo run --locked -p phub-cli -- tui
-cargo test --locked --workspace --all-targets
-```
+- [CLI and dashboard](docs/usage.md)
+- [Project configuration, services, and tasks](docs/configuration.md)
+- [Graphics, devices, editors, and desktop launchers](docs/integrations.md)
+- [Snapshots and portable archives](docs/backup-and-transfer.md)
+- [Architecture and source map](ARCHITECTURE.md)
+- [Development, testing, and release workflow](docs/development.md)
+- [Türkçe durum özeti](docs/current-state-audit.tr.md)

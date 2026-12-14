@@ -119,6 +119,7 @@ pub fn configure(
             .collect(),
         provision: None,
         services: Default::default(),
+        tasks: Default::default(),
     };
     config.validate()?;
     Ok(config)

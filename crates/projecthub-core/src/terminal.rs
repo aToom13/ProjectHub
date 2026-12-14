@@ -12,7 +12,9 @@ use crate::{
 };
 
 /// Where to display new project shells opened from the dashboard.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(
+    Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, schemars::JsonSchema,
+)]
 #[serde(rename_all = "lowercase")]
 pub enum Emulator {
     /// Show the shell in the current terminal.
@@ -25,7 +27,9 @@ pub enum Emulator {
 }
 
 /// Shell to run inside the project environment.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(
+    Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, schemars::JsonSchema,
+)]
 #[serde(rename_all = "lowercase")]
 pub enum Shell {
     /// Use Bash if the image includes it, otherwise POSIX sh.

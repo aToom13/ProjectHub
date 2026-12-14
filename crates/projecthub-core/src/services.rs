@@ -137,7 +137,15 @@ impl<R: CommandRunner> Hub<R> {
                 &format!("{}:{target}", mount_path(&source)?),
             ]));
         }
+        if let Some(entrypoint) = &service.entrypoint {
+            args.extend(strings([
+                "--entrypoint",
+                &serde_json::to_string(entrypoint)
+                    .map_err(|err| invalid(format!("Encode service entrypoint: {err}")))?,
+            ]));
+        }
         args.extend(strings(["--", image]));
+        args.extend(service.command.iter().cloned());
         Ok(args)
     }
 

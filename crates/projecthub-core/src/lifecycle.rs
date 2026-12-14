@@ -10,6 +10,8 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 
 use crate::{
+    RuntimeActivity, TaskActivity,
+    activity::PortMapping,
     build::{Recipe, image_for, image_tag},
     config::{
         Access, CONFIG_FILE, IpcMode, NetworkMode, ProjectConfig, edit_config, validate_name,
@@ -26,6 +28,7 @@ use crate::{
         private_dir, read_json, write_json,
     },
     runner::{CommandOutput, CommandRunner, SystemRunner},
+    tasks,
     templates::{PYTHON_SETUP, TemplateSummary, catalog},
 };
 
@@ -62,6 +65,10 @@ struct Meta {
     pod: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     alternate: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    task_gate: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    task_stop_timeout: Option<u16>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -99,6 +106,9 @@ pub struct ProjectSummary {
     /// Configured sidecars and their current Podman states.
     #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub services: std::collections::BTreeMap<String, String>,
+    /// Live listeners and task state, when requested for this project.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub activity: Option<RuntimeActivity>,
     /// Allocated space for the isolated home if readable.
     pub home_bytes: Option<u64>,
 }
@@ -183,6 +193,15 @@ impl<R: CommandRunner> Hub<R> {
     /// Canonical location of this registry's local state.
     pub fn data_path(&self) -> &Path {
         &self.data
+    }
+
+    /// Use another command runner with this registry and home directory.
+    pub fn with_command_runner<S: CommandRunner>(&self, runner: S) -> Hub<S> {
+        Hub {
+            runner,
+            home: self.home.clone(),
+            data: self.data.clone(),
+        }
     }
 
     /// Create a fresh workspace and register it, optionally starting it.
@@ -537,15 +556,154 @@ impl<R: CommandRunner> Hub<R> {
 
     /// Return the current registry, Podman states and isolated home usage.
     pub fn list(&self) -> Result<Vec<ProjectSummary>, CoreError> {
-        self.project_summaries(true)
+        self.project_summaries(true, None)
     }
 
     /// List project states without traversing the isolated home directories.
     pub fn overview(&self) -> Result<Vec<ProjectSummary>, CoreError> {
-        self.project_summaries(false)
+        self.project_summaries(false, None)
     }
 
-    fn project_summaries(&self, measure_home: bool) -> Result<Vec<ProjectSummary>, CoreError> {
+    /// Include live sockets and task state for the selected registration ID.
+    pub fn overview_with_activity(
+        &self,
+        project_id: &str,
+    ) -> Result<Vec<ProjectSummary>, CoreError> {
+        self.project_summaries(false, Some(project_id))
+    }
+
+    /// Read the validated, desired configuration of a registered workspace.
+    pub fn project_config(&self, entry: &ProjectEntry) -> Result<ProjectConfig, CoreError> {
+        let _lock = self.lock_project(entry)?;
+        self.load_config(entry)
+    }
+
+    /// Replace the supplied top-level settings in the workspace YAML.
+    ///
+    /// Null values remove settings. The project name and schema version are immutable.
+    pub fn update_project_config(
+        &self,
+        entry: &ProjectEntry,
+        patch: serde_json::Map<String, serde_json::Value>,
+    ) -> Result<(), CoreError> {
+        let _lock = self.lock_project(entry)?;
+        edit_config(
+            entry,
+            |_| {},
+            |config, mapping| {
+                let json_error = |err| invalid(format!("Invalid project settings: {err}"));
+                let mut desired: serde_json::Map<_, _> = serde_json::to_value(&*config)
+                    .and_then(serde_json::from_value)
+                    .map_err(json_error)?;
+                for (key, value) in &patch {
+                    if matches!(key.as_str(), "name" | "version") {
+                        return Err(invalid(format!(
+                            "The project setting {key} cannot be changed"
+                        )));
+                    }
+                    if value.is_null() {
+                        desired.remove(key);
+                    } else {
+                        desired.insert(key.clone(), value.clone());
+                    }
+                }
+                *config = serde_json::from_value(serde_json::Value::Object(desired))
+                    .map_err(json_error)?;
+                config.validate()?;
+                let yaml = serde_yaml_ng::to_string(config)
+                    .map_err(|err| invalid(format!("Encode project settings: {err}")))?;
+                let document: yaml_edit::Document = yaml
+                    .parse()
+                    .map_err(|err| invalid(format!("Write project settings: {err}")))?;
+                for (key, value) in patch {
+                    if !value.is_null()
+                        && let Some(node) = document.get(key.as_str())
+                    {
+                        mapping.set(key.as_str(), node);
+                    } else {
+                        mapping.remove(key.as_str());
+                    }
+                }
+                Ok(())
+            },
+        )
+    }
+
+    /// Read the desired task definitions from the workspace.
+    pub fn configured_tasks(
+        &self,
+        entry: &ProjectEntry,
+    ) -> Result<std::collections::BTreeMap<String, tasks::Task>, CoreError> {
+        Ok(self.load_config(entry)?.tasks)
+    }
+
+    /// Save a task without changing the running container.
+    pub fn set_task(
+        &self,
+        entry: &ProjectEntry,
+        name: &str,
+        task: tasks::Task,
+    ) -> Result<(), CoreError> {
+        self.edit_task(entry, name, Some(task))
+    }
+
+    /// Remove a task from the desired workspace configuration.
+    pub fn remove_task(&self, entry: &ProjectEntry, name: &str) -> Result<(), CoreError> {
+        self.edit_task(entry, name, None)
+    }
+
+    fn edit_task(
+        &self,
+        entry: &ProjectEntry,
+        name: &str,
+        task: Option<tasks::Task>,
+    ) -> Result<(), CoreError> {
+        validate_name(name)?;
+        let _lock = self.lock_project(entry)?;
+        edit_config(
+            entry,
+            |_| {},
+            |config, mapping| {
+                if let Some(task) = task {
+                    let text = serde_yaml_ng::to_string(&task)
+                        .map_err(|err| invalid(format!("Encode task: {err}")))?;
+                    let doc: yaml_edit::Document = text
+                        .parse()
+                        .map_err(|err| invalid(format!("Write task: {err}")))?;
+                    let value = doc
+                        .as_mapping()
+                        .ok_or_else(|| invalid("Invalid task settings"))?;
+                    if mapping.get("tasks").is_none() {
+                        mapping.set("tasks", yaml_edit::YamlValue::mapping());
+                    }
+                    let tasks = mapping
+                        .get_mapping("tasks")
+                        .ok_or_else(|| invalid("tasks must be a mapping"))?;
+                    tasks.set(name, value);
+                    config.tasks.insert(name.into(), task);
+                } else {
+                    if config.tasks.remove(name).is_none() {
+                        return Err(invalid(format!("No task named {name}")));
+                    }
+                    if config.tasks.is_empty() {
+                        mapping.remove("tasks");
+                    } else {
+                        let tasks = mapping
+                            .get_mapping("tasks")
+                            .ok_or_else(|| invalid("tasks must be a mapping"))?;
+                        tasks.remove(name);
+                    }
+                }
+                Ok(())
+            },
+        )
+    }
+
+    fn project_summaries(
+        &self,
+        measure_home: bool,
+        selected: Option<&str>,
+    ) -> Result<Vec<ProjectSummary>, CoreError> {
         let registry = Registry::load(&self.data)?;
         if registry.projects.is_empty() {
             return Ok(Vec::new());
@@ -565,44 +723,40 @@ impl<R: CommandRunner> Hub<R> {
             .projects
             .into_iter()
             .map(|entry| {
-                let (image, config_error, mut services) = match self.load_config(&entry) {
-                    Ok(config) => (
-                        Some(image_for(&config, &entry)),
-                        None,
-                        config
-                            .services
-                            .into_keys()
-                            .map(|name| (name, "not-created".into()))
-                            .collect(),
-                    ),
-                    Err(err) => (
-                        None,
-                        Some(err.to_string()),
-                        std::collections::BTreeMap::new(),
-                    ),
+                let (config, config_error) = match self.load_config(&entry) {
+                    Ok(config) => (Some(config), None),
+                    Err(err) => (None, Some(err.to_string())),
                 };
+                let image = config.as_ref().map(|config| image_for(config, &entry));
+                let mut services = config
+                    .iter()
+                    .flat_map(|config| config.services.keys())
+                    .map(|name| (name.clone(), "not-created".into()))
+                    .collect::<std::collections::BTreeMap<_, _>>();
                 let meta = self.meta(&entry).ok().flatten();
                 let alternate = meta.as_ref().is_some_and(|meta| meta.alternate);
                 let prefix = services::service_prefix(&entry, alternate);
                 let runtime_name = runtime_name(&entry, alternate);
-                for container in &containers {
-                    if container.labels.get("projecthub.id") != Some(&entry.id) {
-                        continue;
-                    }
+                let owned = || {
+                    containers.iter().filter(|container| {
+                        container.labels.get("projecthub.id") == Some(&entry.id)
+                    })
+                };
+                let mut sidecars = Vec::new();
+                for container in owned() {
                     for name in container
                         .names
                         .iter()
                         .filter_map(|name| name.strip_prefix(&prefix))
                     {
                         services.insert(name.to_owned(), container.state.clone());
+                        sidecars.push((name, container));
                     }
                 }
-                let state = containers
-                    .iter()
-                    .find(|container| {
-                        container.names.contains(&runtime_name)
-                            && container.labels.get("projecthub.id") == Some(&entry.id)
-                    })
+                let main = owned().find(|container| container.names.contains(&runtime_name));
+                let activity = (selected == Some(entry.id.as_str()))
+                    .then(|| self.collect_activity(main, sidecars, config.as_ref(), meta.as_ref()));
+                let state = main
                     .map_or("not-created", |container| &container.state)
                     .to_owned();
                 let setup_pending = meta.is_some_and(|meta| !meta.setup_completed);
@@ -618,10 +772,123 @@ impl<R: CommandRunner> Hub<R> {
                     state,
                     setup_pending,
                     services,
+                    activity,
                     home_bytes,
                 })
             })
             .collect()
+    }
+
+    fn collect_activity(
+        &self,
+        main: Option<&ListContainer>,
+        sidecars: Vec<(&str, &ListContainer)>,
+        config: Option<&ProjectConfig>,
+        meta: Option<&Meta>,
+    ) -> RuntimeActivity {
+        let mut activity = RuntimeActivity::default();
+        for (name, container) in main
+            .into_iter()
+            .map(|container| ("main", container))
+            .chain(sidecars)
+        {
+            if container.state == "running" && !container.id.is_empty() {
+                match self.listeners(&container.id, name) {
+                    Ok(listeners) => activity.listeners.extend(listeners),
+                    Err(err) => activity
+                        .notes
+                        .push(format!("{name}: could not read listeners: {err}")),
+                }
+            }
+        }
+        if let Some(main) = main.filter(|container| container.state == "running") {
+            activity.published = main
+                .ports
+                .iter()
+                .flatten()
+                .flat_map(|mapping| mapping.published(&activity.listeners))
+                .collect();
+            if activity.published.is_empty()
+                && !activity.listeners.is_empty()
+                && !main.id.is_empty()
+            {
+                activity.host_network = self
+                    .capture(&strings([
+                        "container",
+                        "inspect",
+                        &main.id,
+                        "--format",
+                        "{{.HostConfig.NetworkMode}}",
+                    ]))
+                    .is_ok_and(|output| output.stdout.trim() == "host");
+            }
+        }
+        if let Some(config) = config {
+            let running = main.filter(|container| container.state == "running");
+            let applied = meta.is_some_and(|meta| {
+                meta.task_gate.is_some()
+                    && config.digest().is_ok_and(|digest| digest == meta.digest)
+            });
+            activity.tasks_need_apply = !applied
+                && meta.is_some_and(|meta| meta.task_gate.is_some() || !config.tasks.is_empty());
+            if !config.tasks.is_empty() {
+                let mut states = std::collections::BTreeMap::new();
+                if applied && let Some(container) = running {
+                    let mut args = root_setup_args(
+                        &container.id,
+                        r#"for name do
+                            file="/run/phub-tasks/status/$name"
+                            if [ -f "$file" ] && [ ! -L "$file" ]; then
+                                printf '%s\t' "$name"
+                                head -c 100 "$file"
+                            fi
+                        done"#,
+                    );
+                    args.push("phub-task-status".into());
+                    args.extend(config.tasks.keys().cloned());
+                    match self
+                        .capture(&args)
+                        .and_then(|output| output.checked("Read task status"))
+                    {
+                        Ok(output) => {
+                            for (name, state) in output
+                                .stdout
+                                .lines()
+                                .filter_map(|line| line.split_once('\t'))
+                            {
+                                if config.tasks.contains_key(name) {
+                                    states.insert(
+                                        name.to_owned(),
+                                        state.chars().filter(|ch| !ch.is_control()).collect(),
+                                    );
+                                }
+                            }
+                        }
+                        Err(err) => activity
+                            .notes
+                            .push(format!("Could not read task status: {err}")),
+                    }
+                }
+                activity.tasks = config
+                    .tasks
+                    .iter()
+                    .map(|(name, task)| TaskActivity {
+                        name: name.clone(),
+                        schedule: task.schedule(),
+                        state: states.remove(name).unwrap_or_else(|| {
+                            if activity.tasks_need_apply {
+                                "apply needed".into()
+                            } else if running.is_some() {
+                                "pending".into()
+                            } else {
+                                "stopped".into()
+                            }
+                        }),
+                    })
+                    .collect();
+            }
+        }
+        activity
     }
 
     /// Inspect the applied runtime state and compare it to the YAML.
@@ -759,10 +1026,12 @@ impl<R: CommandRunner> Hub<R> {
     }
 
     fn stop_runtime(&self, entry: &ProjectEntry) -> Result<(), CoreError> {
-        if self.meta(entry)?.is_some_and(|meta| meta.pod)
+        let meta = self.meta(entry)?;
+        let timeout = meta.as_ref().and_then(|meta| meta.task_stop_timeout);
+        if meta.is_some_and(|meta| meta.pod)
             && let Some(pod) = self.pod_id(entry)?
         {
-            self.capture(&strings(["pod", "stop", &pod]))?
+            self.capture(&stop_args(Some("pod"), &pod, timeout))?
                 .checked("Stop project pod")?;
         } else if let Some(container) = self.inspect(entry)?
             && matches!(
@@ -770,7 +1039,7 @@ impl<R: CommandRunner> Hub<R> {
                 "running" | "paused" | "stopping"
             )
         {
-            self.capture(&strings(["stop", &container.id]))?
+            self.capture(&stop_args(None, &container.id, timeout))?
                 .checked("Stop container")?;
         }
         self.clear_virtual_gui_endpoints(entry)
@@ -808,6 +1077,7 @@ impl<R: CommandRunner> Hub<R> {
         let _lock = self.lock_project(entry)?;
         let config = self.load_config(entry)?;
         config.validate_runtime_architecture()?;
+        tasks::check_timezones(&config.tasks)?;
         let mut host = self.host()?;
         check_devices(&config)?;
         let prepared = self.prepare_image(entry, &config, &notify)?;
@@ -1352,6 +1622,7 @@ impl<R: CommandRunner> Hub<R> {
         notify: impl Fn(&str),
     ) -> Result<String, CoreError> {
         config.validate_runtime_architecture()?;
+        tasks::check_timezones(&config.tasks)?;
         check_devices(config)?;
         let (id, running, meta) = if let Some(container) = self.inspect(entry)? {
             let meta = self
@@ -1431,6 +1702,8 @@ impl<R: CommandRunner> Hub<R> {
             build_hash: prepared.build_hash,
             pod: !config.services.is_empty(),
             alternate,
+            task_gate: tasks::new_gate(config),
+            task_stop_timeout: tasks::stop_timeout(&config.tasks),
         };
         if self
             .meta(entry)?
@@ -1447,9 +1720,12 @@ impl<R: CommandRunner> Hub<R> {
             &runtime,
             host,
             &home,
-            pod.as_deref(),
-            seed.map(|seed| seed.main_image.as_str())
-                .or(prepared.catalog_image.as_deref()),
+            (
+                pod.as_deref(),
+                seed.map(|seed| seed.main_image.as_str())
+                    .or(prepared.catalog_image.as_deref()),
+            ),
+            meta.task_gate.as_deref(),
         )
         .and_then(|args| self.capture(&args))
         .and_then(|out| out.checked("Create container"))
@@ -1529,6 +1805,34 @@ impl<R: CommandRunner> Hub<R> {
                 meta.setup_next = index + 1;
                 write_json(&path, &meta)?;
             }
+        }
+        if (!meta.setup_completed || !running)
+            && let Some(gate) = &meta.task_gate
+        {
+            let mut args = root_setup_args(
+                id,
+                r#"
+set -eu
+if [ "$2" = yes ] && ! command -v timeout >/dev/null; then
+    echo 'Install timeout in the container image to run shutdown tasks.' >&2
+    exit 1
+fi
+umask 077
+: > "$1"
+"#,
+            );
+            args.extend(strings([
+                "phub-tasks-ready",
+                gate,
+                if meta.task_stop_timeout.is_some() {
+                    "yes"
+                } else {
+                    "no"
+                },
+            ]));
+            self.capture(&args)?.checked("Enable project tasks")?;
+        }
+        if !meta.setup_completed {
             meta.setup_completed = true;
             write_json(&path, &meta)?;
         }
@@ -1574,12 +1878,80 @@ impl<R: CommandRunner> Hub<R> {
                 })?;
         // Stdout may hold the root hash inherited from a snapshot.
         let hash = std::mem::take(&mut result.stdout);
-        result.checked("Bootstrap container user")?;
+        result
+            .checked("Bootstrap container user")
+            .map_err(|err| self.bootstrap_error(entry, id, err))?;
         if !hash.trim().is_empty() {
             self.write_root_hash(entry, hash.trim())?;
         }
         self.record_applied_root_policy(entry)?;
         Ok(())
+    }
+
+    fn bootstrap_error(&self, entry: &ProjectEntry, id: &str, error: CoreError) -> CoreError {
+        let Ok(container) = self.inspect_owned(entry, id) else {
+            return error;
+        };
+        if !matches!(
+            container.state.status.as_str(),
+            "exited" | "stopped" | "dead"
+        ) {
+            return error;
+        }
+        let log = self
+            .capture(&strings(["logs", "--tail", "6", "--", id]))
+            .ok()
+            .filter(|output| output.exit_code == 0)
+            .map(|output| format!("{}\n{}", output.stdout, output.stderr))
+            .unwrap_or_default();
+        let host_arch = match env::consts::ARCH {
+            "x86_64" => "amd64",
+            "aarch64" => "arm64",
+            value => value,
+        };
+        let host_platform = format!("linux/{host_arch}");
+        if log.to_ascii_lowercase().contains("exec format error")
+            && let Some(image) = &container.image
+            && let Ok(output) = self.capture(&strings([
+                "image",
+                "inspect",
+                "--format",
+                "{{.Os}}/{{.Architecture}}",
+                "--",
+                image,
+            ]))
+            && output.exit_code == 0
+            && let Some((os, arch)) = output.stdout.trim().split_once('/')
+            && os == "linux"
+            && !arch.is_empty()
+            && arch
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+            && arch != host_arch
+        {
+            return invalid(format!(
+                "Project container could not start: image platform linux/{arch} is incompatible with {host_platform} on this host (Exec format error). Select a {host_platform} image or update projecthub.yaml and run phub apply {}.",
+                entry.name
+            ));
+        }
+        let detail = log
+            .trim()
+            .chars()
+            .filter(|ch| *ch == '\n' || !ch.is_control())
+            .take(600)
+            .collect::<String>();
+        let message = if detail.is_empty() {
+            error.to_string()
+        } else {
+            detail
+        };
+        let code = container
+            .state
+            .exit_code
+            .map_or_else(String::new, |code| format!(" (exit {code})"));
+        invalid(format!(
+            "Project container exited before user setup{code}: {message}"
+        ))
     }
 
     fn inspect(&self, entry: &ProjectEntry) -> Result<Option<Container>, CoreError> {
@@ -1661,6 +2033,12 @@ impl<R: CommandRunner> Hub<R> {
     }
 
     fn remove_environment(&self, entry: &ProjectEntry) -> Result<(), CoreError> {
+        if self
+            .meta(entry)?
+            .is_some_and(|meta| meta.task_gate.is_some())
+        {
+            self.stop_runtime(entry)?;
+        }
         self.remove_runtime(entry)?;
         let dir = self.env_dir(entry);
         if !exists(&dir)? {
@@ -1749,7 +2127,7 @@ impl<R: CommandRunner> Hub<R> {
         }
     }
 
-    fn capture(&self, args: &[String]) -> Result<CommandOutput, CoreError> {
+    pub(crate) fn capture(&self, args: &[String]) -> Result<CommandOutput, CoreError> {
         self.runner.run_capture("podman", args)
     }
 }
@@ -1896,6 +2274,19 @@ fn identity(host: &HostEnvironment, root: bool) -> String {
     }
 }
 
+fn stop_args(kind: Option<&str>, id: &str, timeout: Option<u16>) -> Vec<String> {
+    let mut args = kind
+        .into_iter()
+        .chain(["stop"])
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    if let Some(seconds) = timeout {
+        args.push(format!("--time={seconds}"));
+    }
+    args.push(id.into());
+    args
+}
+
 fn parse_output<T: DeserializeOwned>(output: &str, program: &str) -> Result<T, CoreError> {
     serde_json::from_str(output).map_err(|source| CoreError::Json {
         path: program.into(),
@@ -1906,8 +2297,11 @@ fn parse_output<T: DeserializeOwned>(output: &str, program: &str) -> Result<T, C
 #[derive(Deserialize)]
 #[serde(rename_all = "PascalCase")]
 struct ListContainer {
+    #[serde(default)]
+    id: String,
     names: Vec<String>,
     state: String,
+    ports: Option<Vec<PortMapping>>,
     #[serde(default)]
     labels: std::collections::BTreeMap<String, String>,
 }
@@ -1916,6 +2310,7 @@ struct ListContainer {
 #[serde(rename_all = "PascalCase")]
 struct Container {
     id: String,
+    image: Option<String>,
     state: ContainerState,
     config: ContainerConfig,
     #[serde(default)]
@@ -1942,6 +2337,7 @@ impl Container {
 #[serde(rename_all = "PascalCase")]
 struct ContainerState {
     status: String,
+    exit_code: Option<i32>,
 }
 
 #[derive(Deserialize)]
@@ -2060,6 +2456,37 @@ mod tests {
     }
 
     #[test]
+    fn configuration_patch_keeps_other_yaml_and_rejects_invalid_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = hub(dir.path());
+        let workspace = dir.path().join("workspace");
+        let entry = hub
+            .create("sample", &workspace, &RegisterOptions::default(), |_| {})
+            .unwrap();
+        let config_path = workspace.join(CONFIG_FILE);
+        let original = "version: 1\nname: sample\nimage: ubuntu # keep this image note\nenv: {KEEP: previous}\n";
+        fs::write(&config_path, original).unwrap();
+
+        let patch = serde_json::from_value(serde_json::json!({
+            "capabilities": {"network": "isolated", "ports": {"8080": 3000}}
+        }))
+        .unwrap();
+        hub.update_project_config(&entry, patch).unwrap();
+        let updated = fs::read_to_string(&config_path).unwrap();
+        let settings = hub.project_config(&entry).unwrap();
+        assert!(updated.contains("image: ubuntu # keep this image note"));
+        assert_eq!(settings.env["KEEP"], "previous");
+        assert_eq!(settings.capabilities.ports[&8080], 3000);
+
+        let invalid = serde_json::from_value(serde_json::json!({
+            "env": {"HOME": "/invalid"}
+        }))
+        .unwrap();
+        assert!(hub.update_project_config(&entry, invalid).is_err());
+        assert_eq!(fs::read_to_string(config_path).unwrap(), updated);
+    }
+
+    #[test]
     fn bootstrap_delivers_the_private_root_policy_on_stdin() {
         let dir = tempfile::tempdir().unwrap();
         let hub = hub(dir.path());
@@ -2079,6 +2506,45 @@ mod tests {
         hub.bootstrap_user(&entry, &host, "container-id", false, |_| {})
             .unwrap();
         assert_eq!(hub.runner.1.lock().unwrap().as_slice(), ["!\n"]);
+        hub.runner.finished();
+    }
+
+    #[test]
+    fn bootstrap_reports_the_foreign_image_platform_when_the_container_exits() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = hub(dir.path());
+        let entry = hub
+            .create(
+                "sample",
+                &dir.path().join("workspace"),
+                &RegisterOptions::default(),
+                |_| {},
+            )
+            .unwrap();
+        let platform = if std::env::consts::ARCH == "aarch64" {
+            "linux/amd64"
+        } else {
+            "linux/arm64"
+        };
+        hub.runner.queue(&["podman", "container", "inspect"], 0, format!(
+            r#"{{"Id":"container-id","Image":"sha256:example","State":{{"Status":"exited","ExitCode":1}},"Config":{{"Labels":{{"managed-by":"projecthub","projecthub.id":"{}"}}}}}}"#,
+            entry.id
+        ));
+        hub.runner.queue(
+            &["podman", "logs", "--tail", "6", "--", "container-id"],
+            0,
+            "exec container process `/bin/sh`: Exec format error",
+        );
+        hub.runner
+            .queue(&["podman", "image", "inspect"], 0, platform);
+        let error = hub.bootstrap_error(
+            &entry,
+            "container-id",
+            invalid("can only create exec sessions on running containers"),
+        );
+        let message = error.to_string();
+        assert!(message.contains(&format!("image platform {platform}")));
+        assert!(message.contains("phub apply sample"));
         hub.runner.finished();
     }
 
@@ -2103,7 +2569,7 @@ mod tests {
                 },
                 &Provisioning {
                     base: Some(base),
-                    packages: &[],
+                    ..Provisioning::default()
                 },
                 |_| {},
             )
@@ -2205,7 +2671,7 @@ mod tests {
                 &dir.path().join("workspace"),
                 &RegisterOptions {
                     template: Some("python"),
-                    image: None,
+                    image: Some("docker.io/library/ubuntu:24.04"),
                     start: true,
                     access: None,
                 },

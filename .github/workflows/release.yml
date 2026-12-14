@@ -15,19 +15,24 @@ jobs:
         with:
           persist-credentials: false
       - run: rustup toolchain install 1.100.0 --profile minimal
-      - run: bash -n setup.sh
+      - run: bash -n setup.sh && bash -n MCP/install.sh
       - run: cargo +1.100.0 test --workspace --all-targets --locked
-      - run: cargo +1.100.0 build --release --locked -p phub-cli
+      - run: cargo +1.100.0 build --release --locked -p phub-cli -p phub-mcp
       - name: Verify version and prepare release assets
         run: |
           set -euo pipefail
           test "$(target/release/phub --version)" = "phub ${GITHUB_REF_NAME#v}"
           test "$(target/release/phub -v)" = "phub ${GITHUB_REF_NAME#v}"
+          test "$(target/release/phub-mcp --version)" = "phub ${GITHUB_REF_NAME#v}"
           install -Dm755 target/release/phub dist/phub-linux-x86_64
+          install -Dm755 target/release/phub-mcp dist/phub-mcp-linux-x86_64
           cp setup.sh dist/setup.sh
+          cp MCP/install.sh dist/setup-mcp.sh
           cd dist
           sha256sum phub-linux-x86_64 > phub-linux-x86_64.sha256
+          sha256sum phub-mcp-linux-x86_64 > phub-mcp-linux-x86_64.sha256
           sha256sum --check phub-linux-x86_64.sha256
+          sha256sum --check phub-mcp-linux-x86_64.sha256
       - name: Publish GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -37,4 +42,5 @@ jobs:
             options+=(--prerelease)
           fi
           gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes "${options[@]}" \
-            dist/phub-linux-x86_64 dist/phub-linux-x86_64.sha256 dist/setup.sh
+            dist/phub-linux-x86_64 dist/phub-linux-x86_64.sha256 dist/setup.sh \
+            dist/phub-mcp-linux-x86_64 dist/phub-mcp-linux-x86_64.sha256 dist/setup-mcp.sh

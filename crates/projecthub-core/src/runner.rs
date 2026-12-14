@@ -1,9 +1,10 @@
 //! Injectable subprocess execution for Podman and diagnostic probes.
 
 use std::{
+    collections::VecDeque,
     ffi::{OsStr, OsString},
     fs::File,
-    io::{self, BufRead, BufReader},
+    io::{self, BufRead, BufReader, Read, Write},
     os::unix::process::ExitStatusExt,
     process::{Command, ExitStatus, Stdio},
     thread,
@@ -100,6 +101,67 @@ pub trait CommandRunner: Send + Sync {
 #[derive(Debug, Default)]
 pub struct SystemRunner;
 
+impl SystemRunner {
+    /// Report merged progress lines as they arrive and retain a short diagnostic tail.
+    pub fn run_progress_reporting(
+        &self,
+        program: &str,
+        args: &[String],
+        report: &dyn Fn(&str),
+    ) -> Result<CommandOutput, CoreError> {
+        let execute = |source| CoreError::Execute {
+            program: program.into(),
+            source,
+        };
+        let (reader, writer) = io::pipe().map_err(execute)?;
+        let mut child = host_command(program, args)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(writer.try_clone().map_err(execute)?))
+            .stderr(Stdio::from(writer))
+            .spawn()
+            .map_err(execute)?;
+        let mut tail = VecDeque::new();
+        let received = {
+            let mut reader = BufReader::new(reader);
+            let mut buffer = Vec::new();
+            loop {
+                buffer.clear();
+                match (&mut reader).take(8192).read_until(b'\n', &mut buffer) {
+                    Ok(0) => break Ok(()),
+                    Ok(_) => {
+                        let text = String::from_utf8_lossy(&buffer);
+                        let line = text.trim_end_matches(['\r', '\n']);
+                        report(line);
+                        if !apt_progress_line(line) && !line.is_empty() {
+                            if tail.len() == 24 {
+                                tail.pop_front();
+                            }
+                            tail.push_back(line.chars().take(1024).collect::<String>());
+                        }
+                    }
+                    Err(err) => break Err(err),
+                }
+            }
+        };
+        let status = child.wait().map_err(execute)?;
+        received.map_err(execute)?;
+        Ok(CommandOutput {
+            exit_code: exit_code(status),
+            stdout: String::new(),
+            stderr: if status.success() {
+                String::new()
+            } else {
+                tail.make_contiguous().join("\n")
+            },
+        })
+    }
+}
+
+fn apt_progress_line(line: &str) -> bool {
+    line.starts_with("dlstatus:") || line.starts_with("pmstatus:")
+}
+
 impl CommandRunner for SystemRunner {
     fn run_capture(&self, program: &str, args: &[String]) -> Result<CommandOutput, CoreError> {
         capture(program, args, Stdio::null())
@@ -177,23 +239,10 @@ impl CommandRunner for SystemRunner {
     }
 
     fn run_progress(&self, program: &str, args: &[String]) -> Result<CommandOutput, CoreError> {
-        let stderr = rustix::io::dup(std::io::stderr()).map_err(|source| CoreError::Execute {
-            program: program.into(),
-            source: source.into(),
-        })?;
-        let status = host_command(program, args)
-            .args(args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::from(stderr))
-            .status()
-            .map_err(|source| CoreError::Execute {
-                program: program.into(),
-                source,
-            })?;
-        Ok(CommandOutput {
-            exit_code: exit_code(status),
-            stdout: String::new(),
-            stderr: String::new(),
+        self.run_progress_reporting(program, args, &|line| {
+            if !apt_progress_line(line) {
+                let _ = writeln!(io::stderr().lock(), "{line}");
+            }
         })
     }
 }

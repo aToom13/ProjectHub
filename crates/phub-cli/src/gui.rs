@@ -356,6 +356,55 @@ impl Session {
         Ok(())
     }
 
+    pub(crate) fn press_key(&self, key: &str, modifiers: &[String]) -> Result<()> {
+        ensure!(
+            !key.is_empty()
+                && key.len() <= 64
+                && key
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_'),
+            "Use an XKB key name such as Return or F5"
+        );
+        ensure!(
+            modifiers.len() <= 4
+                && modifiers
+                    .iter()
+                    .all(|value| matches!(value.as_str(), "ctrl" | "shift" | "alt" | "logo")),
+            "Use up to four modifiers from ctrl, shift, alt or logo"
+        );
+        let mut command = self.guest();
+        // XWayland needs time to receive the new virtual keyboard's keymap.
+        command.args(["env", "LC_ALL=C.UTF-8", "wtype", "-s", "60"]);
+        for modifier in modifiers {
+            command.args(["-M", modifier]);
+        }
+        command.args(["-k", key]);
+        for modifier in modifiers.iter().rev() {
+            command.args(["-m", modifier]);
+        }
+        capture(&mut command, 4096)?;
+        Ok(())
+    }
+
+    pub(crate) fn focus_window(&self, id: u64) -> Result<()> {
+        let output = capture(
+            self.guest().args([
+                "swaymsg",
+                "-r",
+                "-s",
+                "/run/phub-gui/ipc",
+                &format!("[con_id={id}] focus"),
+            ]),
+            16 * 1024,
+        )?;
+        let results: Vec<Value> = serde_json::from_slice(&output)?;
+        ensure!(
+            !results.is_empty() && results.iter().all(|result| result["success"] == true),
+            "The private GUI could not focus window {id}"
+        );
+        Ok(())
+    }
+
     pub(crate) fn click(&self, x: u16, y: u16) -> Result<()> {
         let output = capture(
             self.guest().args([

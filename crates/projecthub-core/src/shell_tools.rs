@@ -54,8 +54,8 @@ impl<R: CommandRunner> Hub<R> {
             fi
             if command -v apt-get >/dev/null; then
                 export DEBIAN_FRONTEND=noninteractive
-                apt-get -o Acquire::Retries=0 -o Acquire::http::Timeout=10 update &&
-                    exec apt-get -o Acquire::http::Timeout=10 install -y --no-install-recommends "$1"
+                apt-get -o APT::Status-Fd=2 -o Acquire::Retries=0 -o Acquire::http::Timeout=10 update &&
+                    exec apt-get -o APT::Status-Fd=2 -o Acquire::http::Timeout=10 install -y --no-install-recommends "$1"
                 exit 1
             fi
             printf 'Install %s in the container image, or select Auto or POSIX sh in terminal settings.\n' "$1" >&2

@@ -1,0 +1,15 @@
+[package]
+name = "phub-mcp"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+phub-cli = { path = "../crates/phub-cli" }
+
+[dev-dependencies]
+serde_json.workspace = true
+tokio = { version = "1", features = ["rt", "macros", "process", "io-util", "time"] }

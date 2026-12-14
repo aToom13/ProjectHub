@@ -39,13 +39,17 @@ setup:
 | `workspace.container_path` | Absolute normalized mount point, default `/workspace`. System paths such as `/etc`, `/home`, and `/opt/ros` are reserved. |
 | `capabilities` | Host device, socket, network, and IPC access. Defaults enable GPU, GUI, audio, host networking, and host IPC. Raw USB bus access defaults to off. |
 | `capabilities.ports` | Optional map of host TCP ports to guest ports. Requires `network: isolated` and binds only to `127.0.0.1`. |
+| `capabilities.virtual_gui` | Starts an isolated graphical session when requested. Requires `network: isolated`. The private GUI preset also uses `ipc: private`. |
 | `devices` | Explicit host device paths. Use stable device paths where available. |
-| `env` | String-valued environment variables applied in the guest. Quote YAML values that could otherwise be interpreted as numbers or booleans. |
+| `env` | String-valued environment variables applied in the guest. Quote YAML values that could otherwise be interpreted as numbers or booleans. ProjectHub reserves `HOME`, `USER`, and `PHUB_PROJECT`. |
 | `provision` | Catalog base and package list. Catalog packages install before project setup steps. |
 | `setup` | Ordered shell commands for runtime setup. User commands run as the mapped guest user. The bundled Python template has its own root package installation step. |
+| `tasks` | Named shell commands triggered by container startup, an interval, a wall-clock schedule, or graceful shutdown. |
 | `services` | Map of named sidecar containers. |
 
 Unknown fields and invalid combinations fail validation. After changing the configuration, use `phub status NAME` to inspect drift and `phub apply NAME` to recreate the runtime. Setup progress is recorded after successful steps. If first-time setup fails, `phub status` marks it incomplete and the next startup retries the failed step. If a replacement fails during apply, the previous runtime and its running sidecars are restarted. Setup commands can modify the shared workspace, home, and service data. Write those commands so they tolerate partial execution.
+
+Main containers use ProjectHub's shell entry point. For an application image, define a `start` task with the appropriate executable and working directory. For sidecars, use the image entry point or set `entrypoint` and `command` explicitly. [Main container specification](../crates/projecthub-core/src/podman_spec.rs#L197)
 
 ## Templates and software catalog
 
@@ -102,3 +106,55 @@ capabilities:
 Open `http://127.0.0.1:8080` on the host. In projects with sidecars, published ports belong to the shared Podman pod.
 
 Persistent services may set `data_path` when their image exposes no single unambiguous data volume. Service data remains across `apply` and is included in portable exports. `clean` and `delete` discard this data.
+
+Each service can set a `command` list to override the image's default arguments. Set an `entrypoint` list to replace its executable and initial arguments as well. Both lists are passed directly to Podman. Use `["/bin/sh", "-c", "…"]` when a shell is needed.
+
+## Runtime tasks
+
+Task names use the same syntax as project names. Tasks run inside the main container as the regular project user, from its workspace directory. The command accepts POSIX shell syntax. The first start waits for provisioning and `setup` before beginning tasks. Tasks run inside the container when the dashboard is closed.
+
+```yaml
+tasks:
+  router:
+    trigger: start
+    command: cd /app && HOSTNAME=127.0.0.1 PORT=20129 exec node custom-server.js
+  refresh:
+    trigger: every
+    interval: 15m
+    command: ./refresh.sh
+  daily-backup:
+    trigger: daily
+    at: "13:00"
+    timezone: Europe/Istanbul
+    command: ./backup.sh
+  hourly-report:
+    trigger: hourly
+    minute: 0
+    timezone: Europe/Istanbul
+    command: ./report.sh
+  flush:
+    trigger: stop
+    timeout_seconds: 15
+    command: ./flush.sh
+```
+
+| Trigger | Options and timing |
+| --- | --- |
+| `start` | Launches once per container start, including long-running programs. |
+| `every` | `interval` in seconds, minutes, or hours with an `s`, `m`, or `h` suffix, up to seven days. Uses a fixed cadence from activation and skips overlapping runs. |
+| `daily` | `at` in 24-hour `HH:MM` format and an optional IANA `timezone`. |
+| `hourly` | `minute` from 0 to 59, default 0, and an optional IANA `timezone`. |
+| `stop` | `timeout_seconds` from 1 to 300, default 15. Hooks run in task-name order during graceful shutdown. |
+
+Clock tasks default to UTC and use the host's zoneinfo data. Each task definition records its last executed clock slot in the isolated home and reuses that marker across restarts. Tasks only run while the container is active. Shutdown hooks require `timeout` in the guest and run while startup processes are still available. The total shutdown budget, including supervisor overhead, is limited to ten minutes. A forced kill bypasses hooks. Task output is available in Podman container logs. [Task validation](../crates/projecthub-core/src/tasks.rs#L207) · [Guest supervisor](../crates/projecthub-core/src/task-supervisor.sh)
+
+Use a YAML block scalar for multi-line shell commands. In an existing runtime, changes remain pending until you run `phub apply NAME` or press **a** in the dashboard's **Tasks** tab. A normal stop and start reuses the applied container. Store main application data in the isolated home or workspace when it must survive replacement. [Persistence and backups](backup-and-transfer.md#choose-what-to-save)
+
+```yaml
+tasks:
+  web:
+    trigger: start
+    command: |
+      mkdir -p "$HOME/.local/share/demo"
+      exec python3 -m http.server 3000 --bind 0.0.0.0
+```
