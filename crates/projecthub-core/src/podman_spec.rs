@@ -8,6 +8,7 @@ use crate::{
     error::{CoreError, invalid},
     probe::{HostEnvironment, validate_username, wayland_socket},
     registry::ProjectEntry,
+    tasks::{self, STATE_DIR, SYSTEM_ZONEINFO, TIME_ZONE_DIR},
 };
 
 const KEEP_ALIVE: &str = "trap 'exit 0' TERM INT; while :; do sleep 3600 & wait $!; done";
@@ -38,7 +39,14 @@ pub fn build_create_args(
     host: &HostEnvironment,
     isolated_home: &Path,
 ) -> Result<Vec<String>, CoreError> {
-    create_args(config, entry, host, isolated_home, None, None)
+    create_args(
+        config,
+        entry,
+        host,
+        isolated_home,
+        (None, None),
+        tasks::new_gate(config).as_deref(),
+    )
 }
 
 pub(crate) fn create_args(
@@ -46,8 +54,8 @@ pub(crate) fn create_args(
     entry: &ProjectEntry,
     host: &HostEnvironment,
     isolated_home: &Path,
-    pod: Option<&str>,
-    image_override: Option<&str>,
+    (pod, image_override): (Option<&str>, Option<&str>),
+    task_gate: Option<&str>,
 ) -> Result<Vec<String>, CoreError> {
     config.validate()?;
     validate_username(&host.username)?;
@@ -186,13 +194,39 @@ pub(crate) fn create_args(
             env_arg(&mut args, "XDG_RUNTIME_DIR", &runtime);
         }
     }
+    if task_gate.is_some() {
+        tasks::check_timezones(&config.tasks)?;
+        args.extend(strings([
+            "--user",
+            &format!("{}:{}", host.uid, host.gid),
+            "--tmpfs",
+            &format!("{STATE_DIR}:rw,noexec,nodev,nosuid,mode=1777"),
+        ]));
+        if config.tasks.values().any(|task| task.timezone().is_some()) {
+            bind(&mut args, Path::new(SYSTEM_ZONEINFO), TIME_ZONE_DIR, true)?;
+        }
+        if let Some(seconds) = tasks::stop_timeout(&config.tasks) {
+            args.push(format!("--stop-timeout={seconds}"));
+        }
+    }
     args.extend(strings([
         "--entrypoint",
         "/bin/sh",
         image_override.unwrap_or(&image_for(config, entry)),
         "-c",
-        KEEP_ALIVE,
+        if task_gate.is_some() {
+            include_str!("task-supervisor.sh")
+        } else {
+            KEEP_ALIVE
+        },
     ]));
+    if let Some(gate) = task_gate {
+        args.extend(strings(["phub-tasks", gate, ROS_EXEC]));
+        args.push(tasks::shutdown_script(&config.tasks));
+        for (name, task) in &config.tasks {
+            args.extend(task.guest_args(name)?);
+        }
+    }
     Ok(args)
 }
 
@@ -461,8 +495,8 @@ mod tests {
             &entry,
             &host(),
             Path::new("/isolated/home"),
-            Some("phub-pod-test"),
-            Some("localhost/archived:test"),
+            (Some("phub-pod-test"), Some("localhost/archived:test")),
+            None,
         )
         .unwrap();
         assert!(

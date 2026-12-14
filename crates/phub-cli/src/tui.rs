@@ -3,6 +3,8 @@
 mod commands;
 mod form;
 mod jobs;
+mod runtime;
+mod task_form;
 mod terminal_form;
 
 use std::{
@@ -19,8 +21,8 @@ use anyhow::{Context, Result, bail};
 use crossterm::{
     cursor::Show,
     event::{
-        self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEventKind,
-        KeyModifiers,
+        self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+        Event, KeyCode, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind,
     },
     execute,
     terminal::{self, EnterAlternateScreen, LeaveAlternateScreen},
@@ -51,6 +53,8 @@ const WARNING: Color = Color::Rgb(255, 178, 165);
 use commands::Palette;
 use form::Form;
 use jobs::{Finished, Job, Jobs};
+use runtime::RuntimePanel;
+use task_form::TaskForm;
 
 use crate::{
     terminal_session::{Request, Session},
@@ -167,6 +171,24 @@ pub(crate) fn run(hub: &Hub, project: Option<&str>) -> Result<i32> {
                     }
                     redraw = true;
                 }
+                Ok(Some(Finished::Task(result))) => {
+                    match result {
+                        Ok(()) => {
+                            state.task_form = None;
+                            state.message =
+                                Some((false, "Task settings saved. Press a to apply.".into()));
+                            overview.request();
+                        }
+                        Err(err) => {
+                            if let Some(form) = &mut state.task_form {
+                                form.error = Some(format!("{err:#}"));
+                            } else {
+                                state.report(err);
+                            }
+                        }
+                    }
+                    redraw = true;
+                }
                 Ok(None) => {}
                 Err(err) => {
                     state.report(err);
@@ -270,6 +292,16 @@ pub(crate) fn run(hub: &Hub, project: Option<&str>) -> Result<i32> {
             redraw = true;
         }
 
+        screen.mouse_capture(
+            size.0 >= 24
+                && size.1 >= 8
+                && active.is_none()
+                && command.is_none()
+                && state.confirm.is_none()
+                && state.task_form.is_none()
+                && !jobs.busy
+                && state.runtime.as_ref().is_some_and(|panel| !panel.tasks),
+        )?;
         if let Some((session, finished)) = &mut command {
             if finished.is_none()
                 && let Some(status) = session.update(false)?
@@ -432,12 +464,44 @@ pub(crate) fn run(hub: &Hub, project: Option<&str>) -> Result<i32> {
             }
             continue;
         }
+        if let Event::Mouse(mouse) = event {
+            if screen.1
+                && mouse.kind == MouseEventKind::Down(MouseButton::Left)
+                && mouse.modifiers == KeyModifiers::CONTROL
+                && let Some(url) = state
+                    .runtime
+                    .as_ref()
+                    .and_then(|panel| panel.url_at(mouse.column, mouse.row))
+            {
+                match Command::new("xdg-open")
+                    .arg(url)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                {
+                    Ok(mut child) => {
+                        thread::spawn(move || {
+                            let _ = child.wait();
+                        });
+                    }
+                    Err(error) => {
+                        state.report(format!("Could not open the HTTP address: {error}"));
+                        redraw = true;
+                    }
+                }
+            }
+            continue;
+        }
         if let Event::Paste(text) = event {
             if let Some(palette) = &mut state.palette {
                 palette.paste(&text);
                 redraw = true;
             } else if let Some(form) = &mut state.form {
                 form.paste(text);
+                redraw = true;
+            } else if let Some(form) = &mut state.task_form {
+                form.paste(&text);
                 redraw = true;
             }
             continue;
@@ -534,6 +598,39 @@ pub(crate) fn run(hub: &Hub, project: Option<&str>) -> Result<i32> {
             }
             continue;
         }
+        if let Some(form) = &mut state.task_form {
+            if key.code == KeyCode::Esc {
+                state.task_form = None;
+            } else if size.0 >= 24 && size.1 >= 8 {
+                match form.key(key) {
+                    Ok(Some((name, task))) => {
+                        if let Some(runtime) = &state.runtime {
+                            state.submit(
+                                &mut jobs,
+                                Job::Task(runtime.entry.clone(), name, Some(task)),
+                            );
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(err) => form.error = Some(format!("{err:#}")),
+                }
+            }
+            continue;
+        }
+        if state.runtime.is_some() {
+            if key.code == KeyCode::Esc {
+                if let Some(runtime) = &mut state.runtime
+                    && runtime.removing.take().is_some()
+                {
+                    continue;
+                }
+                state.runtime = None;
+                state.message = None;
+            } else if size.0 >= 24 && size.1 >= 8 {
+                state.runtime_key(hub, &mut jobs, key.code);
+            }
+            continue;
+        }
         if matches!(key.code, KeyCode::Esc | KeyCode::Char('q')) {
             return Ok(0);
         }
@@ -561,6 +658,17 @@ pub(crate) fn run(hub: &Hub, project: Option<&str>) -> Result<i32> {
             KeyCode::Char('r') => {
                 overview.request();
                 state.message = None;
+            }
+            KeyCode::Char('v' | 'b') if state.selected().is_some() => {
+                match state.resolve_selected(hub) {
+                    Ok(entry) if key.code == KeyCode::Char('v') => {
+                        state.runtime = Some(RuntimePanel::new(entry));
+                        state.message = None;
+                        overview.request();
+                    }
+                    Ok(entry) => state.submit(&mut jobs, Job::Runtime(Action::Start, entry)),
+                    Err(err) => state.report(err),
+                }
             }
             KeyCode::Char('n' | 'i') => {
                 let register = key.code == KeyCode::Char('i');
@@ -748,24 +856,28 @@ pub(crate) fn spawn_terminal(
 }
 
 struct Overview {
-    requests: SyncSender<()>,
+    requests: SyncSender<Option<String>>,
     results: Receiver<(Instant, Result<Vec<ProjectSummary>, CoreError>)>,
     next: Instant,
 }
 
 impl Overview {
     fn start() -> Result<Self> {
-        let (requests, work) = sync_channel(1);
+        let (requests, work) = sync_channel::<Option<String>>(1);
         let (send, results) = sync_channel(1);
         thread::Builder::new()
             .name("project-overview".into())
             .spawn(move || {
                 let hub = Hub::open();
-                while work.recv().is_ok() {
+                while let Ok(project) = work.recv() {
                     let started = Instant::now();
+                    let overview = |hub: &Hub| match project.as_deref() {
+                        Some(project) => hub.overview_with_activity(project),
+                        None => hub.overview(),
+                    };
                     let result = match &hub {
-                        Ok(hub) => hub.overview(),
-                        Err(_) => Hub::open().and_then(|hub| hub.overview()),
+                        Ok(hub) => overview(hub),
+                        Err(_) => Hub::open().and_then(|hub| overview(&hub)),
                     };
                     if send.send((started, result)).is_err() {
                         break;
@@ -781,13 +893,18 @@ impl Overview {
     }
 
     fn request(&mut self) {
-        let _ = self.requests.try_send(());
-        self.next = Instant::now() + REFRESH_INTERVAL;
+        self.next = Instant::now();
     }
 
     fn update(&mut self, state: &mut Dashboard) -> bool {
         if Instant::now() >= self.next {
-            self.request();
+            let project = state
+                .runtime
+                .as_ref()
+                .map(|panel| panel.entry.id.clone())
+                .or_else(|| state.selected().map(|project| project.id.clone()));
+            let _ = self.requests.try_send(project);
+            self.next = Instant::now() + REFRESH_INTERVAL;
         }
         if let Ok((started, projects)) = self.results.try_recv() {
             return state.update(started, projects);
@@ -796,19 +913,31 @@ impl Overview {
     }
 }
 
-struct Screen(Terminal<CrosstermBackend<Stdout>>);
+struct Screen(Terminal<CrosstermBackend<Stdout>>, bool);
 
 impl Screen {
     fn open() -> io::Result<Self> {
         terminal::enable_raw_mode()?;
         let result = (|| {
             execute!(io::stdout(), EnterAlternateScreen, EnableBracketedPaste)?;
-            Terminal::new(CrosstermBackend::new(io::stdout())).map(Self)
+            Terminal::new(CrosstermBackend::new(io::stdout())).map(|terminal| Self(terminal, false))
         })();
         if result.is_err() {
             restore();
         }
         result
+    }
+
+    fn mouse_capture(&mut self, enabled: bool) -> io::Result<()> {
+        if enabled != self.1 {
+            if enabled {
+                execute!(io::stdout(), EnableMouseCapture)?;
+            } else {
+                execute!(io::stdout(), DisableMouseCapture)?;
+            }
+            self.1 = enabled;
+        }
+        Ok(())
     }
 }
 
@@ -824,6 +953,7 @@ fn restore() {
     let _ = execute!(
         io::stdout(),
         DisableBracketedPaste,
+        DisableMouseCapture,
         Show,
         LeaveAlternateScreen
     );
@@ -831,6 +961,8 @@ fn restore() {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Action {
+    Start,
+    Apply,
     Stop,
     Clean,
     Remove,
@@ -937,6 +1069,8 @@ struct Dashboard {
     selection: ListState,
     confirm: Option<Confirmation>,
     form: Option<Form>,
+    runtime: Option<RuntimePanel>,
+    task_form: Option<TaskForm>,
     message: Option<(bool, String)>,
     refresh_error: Option<String>,
     refreshed: Option<Instant>,
@@ -967,6 +1101,86 @@ impl Dashboard {
         self.selection
             .selected()
             .and_then(|index| self.projects.get(index))
+    }
+
+    fn runtime_key(&mut self, hub: &Hub, jobs: &mut Jobs, code: KeyCode) {
+        let Some(panel) = &mut self.runtime else {
+            return;
+        };
+        if panel.removing.is_some() {
+            if code == KeyCode::Char('y')
+                && let Some(name) = panel.removing.take()
+            {
+                let entry = panel.entry.clone();
+                self.submit(jobs, Job::Task(entry, name, None));
+            }
+            return;
+        }
+        let tasks = self
+            .projects
+            .iter()
+            .find(|project| project.id == panel.entry.id)
+            .and_then(|project| project.activity.as_ref())
+            .map(|activity| activity.tasks.as_slice())
+            .unwrap_or_default();
+        let previous = panel.task_selection.selected().unwrap_or(0);
+        let move_by = match code {
+            KeyCode::Up => -1,
+            KeyCode::Down => 1,
+            KeyCode::PageUp => -8,
+            KeyCode::PageDown => 8,
+            _ => 0,
+        };
+        match code {
+            KeyCode::Tab | KeyCode::BackTab | KeyCode::Left | KeyCode::Right => {
+                panel.tasks = !panel.tasks;
+            }
+            KeyCode::Up | KeyCode::Down | KeyCode::PageUp | KeyCode::PageDown if panel.tasks => {
+                panel.task_selection.select(Some(
+                    previous
+                        .saturating_add_signed(move_by)
+                        .min(tasks.len().saturating_sub(1)),
+                ));
+            }
+            KeyCode::Home if panel.tasks => panel.task_selection.select_first(),
+            KeyCode::End if panel.tasks => {
+                panel
+                    .task_selection
+                    .select(Some(tasks.len().saturating_sub(1)));
+            }
+            KeyCode::Up | KeyCode::Down | KeyCode::PageUp | KeyCode::PageDown => {
+                panel.scroll = panel.scroll.saturating_add_signed(move_by as i16);
+            }
+            KeyCode::Home => panel.scroll = 0,
+            KeyCode::End => panel.scroll = u16::MAX,
+            KeyCode::Char('n') if panel.tasks => self.task_form = Some(TaskForm::open(None)),
+            KeyCode::Enter | KeyCode::Char('e') if panel.tasks => {
+                if let Some(row) = tasks.get(previous) {
+                    match hub.configured_tasks(&panel.entry) {
+                        Ok(mut entries) => {
+                            if let Some(task) = entries.remove(&row.name) {
+                                self.task_form = Some(TaskForm::open(Some((&row.name, task))));
+                            }
+                        }
+                        Err(err) => self.report(err),
+                    }
+                }
+            }
+            KeyCode::Char('d') if panel.tasks => {
+                panel.removing = tasks.get(previous).map(|task| task.name.clone())
+            }
+            KeyCode::Char('a') if panel.tasks => {
+                self.confirm = Some(Confirmation::new(Action::Apply, panel.entry.clone()))
+            }
+            KeyCode::Char('b') if !panel.tasks => {
+                let entry = panel.entry.clone();
+                self.submit(jobs, Job::Runtime(Action::Start, entry));
+            }
+            KeyCode::Char('s') if !panel.tasks => {
+                self.confirm = Some(Confirmation::new(Action::Stop, panel.entry.clone()))
+            }
+            _ => {}
+        }
     }
 
     fn select(&mut self, name: &str) -> bool {
@@ -1060,6 +1274,8 @@ impl Dashboard {
         let message = match &job {
             Job::Runtime(action, entry) => {
                 let operation = match action {
+                    Action::Start => "Starting",
+                    Action::Apply => "Applying",
                     Action::Stop => "Stopping",
                     Action::Clean => "Cleaning",
                     Action::Remove => "Removing",
@@ -1068,6 +1284,7 @@ impl Dashboard {
             }
             Job::Register(_) => "Saving project registration…".into(),
             Job::Apps(_) => "Loading applications…".into(),
+            Job::Task(..) => "Saving task settings…".into(),
         };
         match jobs.submit(job) {
             None => self.message = Some((false, message)),
@@ -1075,7 +1292,7 @@ impl Dashboard {
                 form.report(anyhow::anyhow!("Project operations are unavailable"));
                 self.form = Some(*form);
             }
-            Some(Job::Runtime(_, _) | Job::Apps(_)) => {
+            Some(Job::Runtime(_, _) | Job::Apps(_) | Job::Task(..)) => {
                 self.report("Project operations are unavailable")
             }
         }
@@ -1084,6 +1301,8 @@ impl Dashboard {
     fn runtime_finished(&mut self, action: Action, entry: &ProjectEntry, result: Result<()>) {
         self.message = Some(match result {
             Ok(()) => match action {
+                Action::Start => (false, format!("Started {}.", entry.name)),
+                Action::Apply => (false, format!("Applied settings for {}.", entry.name)),
                 Action::Clean => (
                     false,
                     format!("Cleaned {}. Project files kept.", entry.name),
@@ -1099,6 +1318,11 @@ impl Dashboard {
 fn confirm(frame: &mut Frame<'_>, action: Action, name: &str, base: Style, notice: Style) {
     let area = frame.area();
     let (title, question, confirm) = match action {
+        Action::Apply => (
+            "Apply project settings",
+            "Recreate the runtime and keep its isolated HOME?",
+            "Apply",
+        ),
         Action::Clean => (
             "Clean project",
             "Remove isolated HOME and runtime?",
@@ -1109,7 +1333,7 @@ fn confirm(frame: &mut Frame<'_>, action: Action, name: &str, base: Style, notic
             "Stop the project, its terminals, apps and services?",
             "Stop",
         ),
-        Action::Remove => return,
+        Action::Start | Action::Remove => return,
     };
     let mut lines = vec![Line::styled(title, notice.add_modifier(Modifier::BOLD))];
     lines.extend(wrapped_name(name, area.width, base));
@@ -1152,6 +1376,25 @@ fn render(frame: &mut Frame<'_>, state: &mut Dashboard, sessions: &[Session]) {
     }
     if let Some(form) = &mut state.form {
         form.render(frame, area);
+        return;
+    }
+    if let Some(form) = &state.task_form
+        && let Some(runtime) = &state.runtime
+    {
+        form.render(frame, area, &runtime.entry.name);
+        return;
+    }
+    if let Some(runtime) = &mut state.runtime {
+        let project = state
+            .projects
+            .iter()
+            .find(|project| project.id == runtime.entry.id);
+        let notice = state
+            .message
+            .as_ref()
+            .map(|(error, message)| (*error, message.as_str()))
+            .or_else(|| state.refresh_error.as_deref().map(|error| (true, error)));
+        runtime.render(frame, project, notice);
         return;
     }
     if let Some(palette) = &mut state.palette {
@@ -1344,6 +1587,25 @@ fn render(frame: &mut Frame<'_>, state: &mut Dashboard, sessions: &[Session]) {
         for (name, service) in &project.services {
             lines.push(Line::from(format!("Service  {name} [{service}]")));
         }
+        if let Some(activity) = &project.activity {
+            let ports = activity
+                .listeners
+                .iter()
+                .map(|listener| listener.address.port().to_string())
+                .collect::<std::collections::BTreeSet<_>>();
+            if !ports.is_empty() {
+                lines.push(Line::from(format!(
+                    "Ports    {}",
+                    ports.into_iter().collect::<Vec<_>>().join(", ")
+                )));
+            }
+            if !activity.tasks.is_empty() {
+                lines.push(Line::from(format!(
+                    "Tasks    {} configured",
+                    activity.tasks.len()
+                )));
+            }
+        }
         if let Some(image) = &project.image {
             lines.push(Line::from(vec![
                 Span::styled("Image    ", secondary),
@@ -1390,6 +1652,8 @@ fn action_rows(area: Rect, has_project: bool, persistent: bool) -> Vec<Line<'sta
         ("Enter", "Shell", true),
         ("t", "New tab", true),
         ("a", "Apps", true),
+        ("v", "Runtime", true),
+        ("b", "Start", true),
         ("s", "Stop project", true),
         ("c", "Clean", true),
         ("d", "Remove", true),
@@ -1462,6 +1726,7 @@ mod tests {
                     setup_pending: false,
                     state: "running".into(),
                     services: Default::default(),
+                    activity: None,
                     home_bytes: None,
                 }],
                 ..Default::default()
@@ -1529,6 +1794,7 @@ mod tests {
                 setup_pending: false,
                 state: "running".into(),
                 services: Default::default(),
+                activity: None,
                 home_bytes: None,
             }],
             message: Some((false, "Refreshing projects…".into())),

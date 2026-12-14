@@ -1,9 +1,9 @@
 [workspace]
-members = ["crates/projecthub-core", "crates/phub-cli"]
+members = ["crates/projecthub-core", "crates/phub-cli", "MCP"]
 resolver = "3"
 
 [workspace.package]
-version = "0.3.1"
+version = "0.3.2"
 edition = "2024"
 rust-version = "1.100"
 
@@ -17,6 +17,7 @@ portable-pty = "0.9.0"
 projecthub-core = { path = "crates/projecthub-core" }
 ratatui = { version = "0.30.2", default-features = false, features = ["crossterm_0_29", "unstable-rendered-line-info"] }
 rustix = { version = "1", features = ["fs", "process"] }
+schemars = "1.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_yaml_ng = "0.10"

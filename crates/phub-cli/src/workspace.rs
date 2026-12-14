@@ -4,7 +4,7 @@ use std::{
     env,
     ffi::OsString,
     fs::OpenOptions,
-    io,
+    io::{self, Write},
     path::Path,
     process::{Command, Stdio},
     time::{SystemTime, UNIX_EPOCH},
@@ -159,6 +159,84 @@ impl Workspace {
         self.close(&app_session(id, app))
     }
 
+    pub(crate) fn shell_output(&self, session: &str) -> Result<String> {
+        self.run(self.command().args([
+            "capture-pane",
+            "-p",
+            "-S",
+            "-200",
+            "-t",
+            &format!("={session}:0.0"),
+        ]))
+    }
+
+    pub(crate) fn shell_input(
+        &self,
+        session: &str,
+        text: Option<&str>,
+        keys: &[String],
+    ) -> Result<()> {
+        let target = format!("={session}:0.0");
+        if let Some(text) = text.filter(|text| !text.is_empty()) {
+            let now = SystemTime::now().duration_since(UNIX_EPOCH)?;
+            let buffer = format!("phub-input-{}-{}", std::process::id(), now.as_nanos());
+            let mut child = self
+                .command()
+                .args(["load-buffer", "-b", &buffer, "-"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn()?;
+            let written = child
+                .stdin
+                .take()
+                .context("Open tmux input")?
+                .write_all(text.as_bytes());
+            let output = child.wait_with_output()?;
+            written?;
+            if !output.status.success() {
+                bail!(
+                    "Load tmux input: {}",
+                    String::from_utf8_lossy(&output.stderr).trim()
+                );
+            }
+            if let Err(error) = self.run(self.command().args([
+                "paste-buffer",
+                "-d",
+                "-r",
+                "-p",
+                "-b",
+                &buffer,
+                "-t",
+                &target,
+            ])) {
+                let _ = self.run(self.command().args(["delete-buffer", "-b", &buffer]));
+                return Err(error);
+            }
+        }
+        if !keys.is_empty() {
+            self.run(
+                self.command()
+                    .args(["send-keys", "-t", &target, "--"])
+                    .args(keys),
+            )?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn resize_shell(&self, session: &str, columns: u16, rows: u16) -> Result<()> {
+        self.run(self.command().args([
+            "resize-window",
+            "-t",
+            &format!("={session}:0"),
+            "-x",
+            &columns.to_string(),
+            "-y",
+            &rows.to_string(),
+        ]))?;
+        Ok(())
+    }
+
     fn start(
         &self,
         name: &str,
@@ -190,6 +268,12 @@ impl Workspace {
             "-g",
             "remain-on-exit",
             "failed",
+            ";",
+            // The tmux exit banner scrolls the launcher error out of view.
+            "set-option",
+            "-g",
+            "remain-on-exit-format",
+            "",
             ";",
             "new-session",
             "-d",

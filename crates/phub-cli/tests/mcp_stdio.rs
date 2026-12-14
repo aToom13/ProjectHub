@@ -47,28 +47,22 @@ async fn discovers_projecthub_tools_over_stdio() {
         let response: Value =
             serde_json::from_str(&output.next_line().await.unwrap().unwrap()).unwrap();
         let tools = response["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 19);
-        for name in [
-            "list_projects",
-            "project_status",
-            "doctor",
-            "run_command",
-            "gui_start",
-            "gui_stop",
-            "gui_list_windows",
-            "gui_screenshot",
-            "gui_click",
-            "gui_type",
-            "create_project",
-            "register_project",
-            "start_project",
-            "stop_project",
-            "apply_project",
-            "snapshot_project",
-            "export_project",
-            "import_project",
-            "delete_project",
-        ] {
+        let expected = "
+            list_projects project_status runtime_activity open_http_port doctor
+            create_project register_project get_project_config update_project_config
+            get_project_settings set_project_settings list_templates list_images environment_catalog
+            start_project stop_project apply_project clean_project delete_project
+            snapshot_project export_project import_project
+            list_tasks set_task remove_task run_command
+            open_shell_session list_shell_sessions read_shell_session send_shell_input
+            resize_shell_session close_shell_session
+            export_app unexport_app list_apps launch_app app_logs stop_app
+            scan_devices attach_device detach_device open_editor create_lsp_shim
+            gui_enable gui_start gui_stop gui_list_windows gui_screenshot
+            gui_click gui_type gui_press_key gui_focus_window gui_view
+        ";
+        assert_eq!(tools.len(), expected.split_whitespace().count());
+        for name in expected.split_whitespace() {
             assert!(tools.iter().any(|tool| tool["name"] == name), "{name}");
         }
 

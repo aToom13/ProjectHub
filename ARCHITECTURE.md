@@ -1,62 +1,204 @@
 # ProjectHub architecture
 
-[ProjectHub README](README.md) · [Development and testing](docs/development.md)
+[README](README.md) · [Development and testing](docs/development.md) · [MCP reference](MCP/README.md)
 
-ProjectHub is a Rust workspace with a host executable and a reusable core. The executable handles input, output, and terminal presentation. The core owns project state and invokes local rootless Podman. A project consists of a host workspace, a registry entry, a declarative configuration, and an optional runtime.
+## Technical map
 
-## Crate and module map
+ProjectHub is a local Linux environment manager. A project joins a host workspace and its declarative YAML to a registry identity, an isolated container home, and a rootless Podman runtime. The CLI and TUI run in the same `phub` executable. The standalone MCP executable defaults to serving stdio and reuses the same command implementation for application and terminal launchers. [Project overview](README.md) · [CLI entry point](crates/phub-cli/src/main.rs#L3) · [Shared command entry](crates/phub-cli/src/lib.rs#L464) · [Standalone entry point](MCP/src/main.rs#L3)
 
-### Host interfaces · `crates/phub-cli`
+| Layer | Technology and role | Evidence |
+| --- | --- | --- |
+| Build | Rust 2024, minimum Rust 1.100, three Cargo workspace packages | [Workspace manifest](Cargo.toml#L1) |
+| Host interfaces | Clap commands, Ratatui and Crossterm dashboard, portable PTY and VT screen parsing | [CLI dependencies](crates/phub-cli/Cargo.toml#L14) · [Terminal session](crates/phub-cli/src/terminal_session.rs) |
+| Engine | Rootless Podman with `crun`, OCI images and Containerfile builds, optional Podman pods | [Command runner](crates/projecthub-core/src/runner.rs) · [Podman arguments](crates/projecthub-core/src/podman_spec.rs) · [Services](crates/projecthub-core/src/services.rs) |
+| Local state | YAML project definition, JSON registry and runtime records, private host directories | [YAML schema](crates/projecthub-core/src/config.rs#L80) · [Registry](crates/projecthub-core/src/registry.rs#L134) |
+| Agent interface | rmcp with Tokio over stdio, typed tools and bounded guest command capture | [Dependencies](crates/phub-cli/Cargo.toml#L14) · [MCP entry point](crates/phub-cli/src/mcp.rs#L74) · [Guest command runner](crates/phub-cli/src/mcp.rs#L1481) |
+| Graphical integration | Direct host sockets or a private Sway/XWayland screen with an optional GTK-VNC viewer | [Container mounts](crates/projecthub-core/src/podman_spec.rs) · [Private screen](crates/phub-cli/src/gui.rs#L118) · [Preview](crates/phub-cli/src/gui-view.py) |
+| Portability | Versioned Zstandard tar archive with image and filesystem members | [Snapshot and archive engine](crates/projecthub-core/src/snapshot.rs#L98) |
 
-| Module | Responsibility |
+### Source layout
+
+| Location | Ownership |
 | --- | --- |
-| [`main.rs`](crates/phub-cli/src/main.rs) | Clap command tree, argument validation, project resolution, human and JSON output, exit codes, and confirmations. |
-| [`project_options.rs`](crates/phub-cli/src/project_options.rs) | Typed catalog arguments, local terminal preferences, and hidden password entry. |
-| [`tui.rs`](crates/phub-cli/src/tui.rs) | Dashboard layout, project selection, refresh, confirmations, external terminal windows, and shell focus. |
-| [`tui/form.rs`](crates/phub-cli/src/tui/form.rs) | Registration wizard, source choices, and application catalog selection. |
-| [`tui/terminal_form.rs`](crates/phub-cli/src/tui/terminal_form.rs) | Emulator, guest shell, and password form with masked input. |
-| [`tui/jobs.rs`](crates/phub-cli/src/tui/jobs.rs) | Background registration and runtime operations so blocking work stays off the dashboard event loop. |
-| [`tui/commands.rs`](crates/phub-cli/src/tui/commands.rs) | Command menu using Clap metadata and the same host executable as the CLI. It forwards parsed arguments without a host shell. |
-| [`terminal_session.rs`](crates/phub-cli/src/terminal_session.rs) | PTY ownership, input queues, resize, VT screen state, scrollback, and managed guest control messages. |
+| [`crates/phub-cli/src/lib.rs`](crates/phub-cli/src/lib.rs#L64) | Host commands, target resolution, confirmations, and output. |
+| [`tui.rs`](crates/phub-cli/src/tui.rs#L67), [`tui/form.rs`](crates/phub-cli/src/tui/form.rs), [`tui/terminal_form.rs`](crates/phub-cli/src/tui/terminal_form.rs) | Dashboard loop, project and terminal setup, and keyboard navigation. |
+| [`tui/runtime.rs`](crates/phub-cli/src/tui/runtime.rs), [`tui/task_form.rs`](crates/phub-cli/src/tui/task_form.rs), [`tui/jobs.rs`](crates/phub-cli/src/tui/jobs.rs) | Live ports, task editor, and background state changes. |
+| [`tui/commands.rs`](crates/phub-cli/src/tui/commands.rs), [`setup_progress.rs`](crates/phub-cli/src/setup_progress.rs), [`terminal_session.rs`](crates/phub-cli/src/terminal_session.rs) | Clap command menu, rendered startup progress, and embedded terminal I/O. |
+| [`workspace.rs`](crates/phub-cli/src/workspace.rs#L33), [`project_options.rs`](crates/phub-cli/src/project_options.rs) | Shared tmux shell/app sessions, typed catalog options, and local terminal settings. |
+| [`mcp.rs`](crates/phub-cli/src/mcp.rs), [`MCP/`](MCP/README.md) | Shared stdio tool router, standalone entry point, and standalone installer. |
+| [`gui.rs`](crates/phub-cli/src/gui.rs), [`gui.sh`](crates/phub-cli/src/gui.sh), [`gui-view.py`](crates/phub-cli/src/gui-view.py), [`lsp.rs`](crates/phub-cli/src/lsp.rs) | Private screen control and preview, plus the optional LSP URI relay. |
+| [`config.rs`](crates/projecthub-core/src/config.rs#L24), [`registry.rs`](crates/projecthub-core/src/registry.rs) | YAML validation and edits, stable project identity, and atomic state writes. |
+| [`lifecycle.rs`](crates/projecthub-core/src/lifecycle.rs), [`podman_spec.rs`](crates/projecthub-core/src/podman_spec.rs), [`services.rs`](crates/projecthub-core/src/services.rs) | Registration, Podman lifecycle and ownership, guest arguments, and service containers. |
+| [`build.rs`](crates/projecthub-core/src/build.rs), [`provisioning.rs`](crates/projecthub-core/src/provisioning.rs), [`templates.rs`](crates/projecthub-core/src/templates.rs) | Build fingerprints, OS/package catalog, stock image reuse, and templates. |
+| [`tasks.rs`](crates/projecthub-core/src/tasks.rs), [`task-supervisor.sh`](crates/projecthub-core/src/task-supervisor.sh), [`activity.rs`](crates/projecthub-core/src/activity.rs) | Task validation and scheduling, lifecycle hooks, port mappings, and socket ownership. |
+| [`probe.rs`](crates/projecthub-core/src/probe.rs), [`runner.rs`](crates/projecthub-core/src/runner.rs), [`error.rs`](crates/projecthub-core/src/error.rs) | Host capabilities, injectable subprocess execution, and operational errors. |
+| [`devices.rs`](crates/projecthub-core/src/devices.rs), [`ide.rs`](crates/projecthub-core/src/ide.rs), [`desktop_export.rs`](crates/projecthub-core/src/desktop_export.rs) | Hardware discovery and YAML changes, editor attachment and shims, and desktop launchers. |
+| [`terminal.rs`](crates/projecthub-core/src/terminal.rs), [`root_password.rs`](crates/projecthub-core/src/root_password.rs), [`shell_tools.rs`](crates/projecthub-core/src/shell_tools.rs) | Local terminal profiles, container root policy, shell setup, and optional Fastfetch. |
+| [`snapshot.rs`](crates/projecthub-core/src/snapshot.rs), [`setup.sh`](setup.sh), [`.github/workflows/`](.github/workflows) | Environment backup/transfer, host installation, and release automation. |
 
-### Runtime and project state · `crates/projecthub-core`
+Guest scripts provide [bootstrap](crates/projecthub-core/src/bootstrap.sh), [interactive shell entry](crates/projecthub-core/src/shell.sh), [guest controls](crates/projecthub-core/src/shell-control.sh), [Bash/POSIX startup](crates/projecthub-core/src/shellrc.sh), [Fish startup](crates/projecthub-core/src/shellrc.fish), and [private screen provisioning](crates/projecthub-core/src/virtual-gui-setup.sh).
 
-| Module | Responsibility |
+### Commands and verification
+
+Run these commands from the repository root. [Developer guide](docs/development.md)
+
+| Command | Purpose | Evidence |
+| --- | --- | --- |
+| `cargo build --locked --workspace` | Build the core and both executables | [Workspace members](Cargo.toml#L1) |
+| `cargo run --locked -p phub-cli -- tui` | Open the dashboard from this checkout | [Command entry point](crates/phub-cli/src/lib.rs#L495) |
+| `cargo run --locked -p phub-mcp` | Start the standalone stdio server for an MCP client | [Standalone entry point](MCP/src/main.rs#L3) |
+| `cargo fmt --all --check` | Check source formatting | [CI workflow](.github/workflows/ci.yml) |
+| `cargo check --workspace --locked` | Type-check locked workspace packages | [CI workflow](.github/workflows/ci.yml) |
+| `cargo clippy --workspace --all-targets --locked -- -D warnings` | Run strict Clippy | [CI workflow](.github/workflows/ci.yml) |
+| `cargo test --workspace --all-targets --locked` | Run core, CLI, TUI, and MCP tests | [CI workflow](.github/workflows/ci.yml) |
+| `cargo test --locked -p phub-cli --test mcp_stdio` | Check bundled tool discovery | [Bundled MCP test](crates/phub-cli/tests/mcp_stdio.rs) |
+| `cargo test --locked -p phub-mcp --test stdio` | Check argument-free standalone startup with an empty PATH | [Standalone MCP test](MCP/tests/stdio.rs) |
+| `bash tests/setup-mcp.sh target/debug/phub` | Verify the CLI installer and Codex ownership rules with fixture downloads | [Installer smoke test](tests/setup-mcp.sh) |
+| `cargo build --release --locked -p phub-cli -p phub-mcp` | Build both release executables | [Release workflow](.github/workflows/release.yml) |
+
+CI runs on pushes to `main` and pull requests. The release job runs on `v*` tags and checks the binary version against the tag before publishing Linux x86-64 executables and SHA-256 files. Required checks and branch protection are **[UNVERIFIED]** from the checkout. [CI triggers](.github/workflows/ci.yml#L3) · [Release job](.github/workflows/release.yml)
+
+### Deployment and runtime versions
+
+| Surface | Version or selection | Evidence |
+| --- | --- | --- |
+| Host and CI | Linux and rootless Podman. CLI installer for Arch/CachyOS-family x86-64. CI uses `ubuntu-latest`. Release uses `ubuntu-24.04` and Rust 1.100.0. | [Host setup checks](setup.sh#L181) · [CI](.github/workflows/ci.yml) · [Release](.github/workflows/release.yml) |
+| Stock guest images | Ubuntu 24.04/22.04, Debian 13/12, Alpine 3.23/3.22, Arch `latest` on x86-64. Raspberry Pi OS uses a user-supplied native ARM image. | [Stock image selection](crates/projecthub-core/src/provisioning.rs#L93) |
+| Language and robotics templates | Node uses `22-bookworm-slim`. ROS 2 uses Jazzy Desktop Full. ROS 1 templates use Noetic on Focal. | [Built-in templates](crates/projecthub-core/src/templates.rs#L29) |
+| Databases and caches | The workspace selects sidecar images. Redis 7 Alpine is a documentation example. Application data upgrade procedures belong to the selected service. | [Service schema](crates/projecthub-core/src/config.rs#L137) · [Service example](docs/configuration.md#services) |
+| Compatibility | Noetic is explicitly marked end of life. Support dates for rolling images and third-party packages are **[UNVERIFIED]** here. Catalog image reuse is keyed to the locally resolved base image ID and recipe. | [Template descriptions](crates/projecthub-core/src/templates.rs#L53) · [Catalog image preparation](crates/projecthub-core/src/lifecycle.rs#L1451) |
+
+## Checkout context
+
+| Item | Value |
 | --- | --- |
-| [`config.rs`](crates/projecthub-core/src/config.rs) | YAML schema, defaults, validation, and configuration digest. |
-| [`registry.rs`](crates/projecthub-core/src/registry.rs) | Project identifiers, canonical workspace records, identity tracking, locks, and atomic state writes. |
-| [`lifecycle.rs`](crates/projecthub-core/src/lifecycle.rs) | `Hub` orchestration, project resolution, create/start/stop/apply/clean/delete, and Podman ownership checks. |
-| [`podman_spec.rs`](crates/projecthub-core/src/podman_spec.rs) | Deterministic Podman create and exec arguments, namespace settings, mounts, identity, and ROS environment wrapping. |
-| [`probe.rs`](crates/projecthub-core/src/probe.rs) | Host identity, devices, GPU, session sockets, and diagnostics. |
-| [`runner.rs`](crates/projecthub-core/src/runner.rs) | Injectable command execution. Supports captured results, live stderr progress, inherited streams, and private descriptor input. |
-| [`error.rs`](crates/projecthub-core/src/error.rs) | Structured failures with operation context and secondary recovery errors. |
-| [`templates.rs`](crates/projecthub-core/src/templates.rs) and [`provisioning.rs`](crates/projecthub-core/src/provisioning.rs) | Built-in and user templates, OS and package catalog, compatibility checks, and first-start package commands. |
-| [`build.rs`](crates/projecthub-core/src/build.rs) and [`services.rs`](crates/projecthub-core/src/services.rs) | Validated Containerfile build inputs and image reuse, plus Podman pods and persistent service data. |
-| [`snapshot.rs`](crates/projecthub-core/src/snapshot.rs) | Snapshot commits, portable archive staging and validation, ownership/ACL restoration, and imported image seeds. |
-| [`devices.rs`](crates/projecthub-core/src/devices.rs) | Device discovery and validated YAML edits. |
-| [`ide.rs`](crates/projecthub-core/src/ide.rs) and [`desktop_export.rs`](crates/projecthub-core/src/desktop_export.rs) | Editor profiles, LSP wrappers, application launchers, and icon lifecycle. |
-| [`terminal.rs`](crates/projecthub-core/src/terminal.rs), [`root_password.rs`](crates/projecthub-core/src/root_password.rs), and [`shell_tools.rs`](crates/projecthub-core/src/shell_tools.rs) | Local terminal preferences, container root policy, guest shell installation, and best-effort Fastfetch. |
+| Remote | [`aToom13/ProjectHub`](https://github.com/aToom13/ProjectHub) |
+| Audited branch | `feat/faz2-dx-and-hardware` |
+| Base commit | [`8b957d7`](https://github.com/aToom13/ProjectHub/commit/8b957d7), plus the local changes documented here |
+| Workspace version | `0.3.2`, from [Cargo.toml](Cargo.toml#L6) |
+| License | **[UNVERIFIED]**. A repository-wide license choice requires confirmation. |
 
-The guest-side scripts include [bootstrap](crates/projecthub-core/src/bootstrap.sh), [shell startup](crates/projecthub-core/src/shell.sh), [guest controls](crates/projecthub-core/src/shell-control.sh), and the [POSIX/Bash](crates/projecthub-core/src/shellrc.sh) and [Fish](crates/projecthub-core/src/shellrc.fish) startup hooks. They install the shell interface and choose the appropriate interactive invocation.
+The README is the entry point for users. The developer guide owns build and test instructions. This document follows the checked-out source, including local changes pending publication. Runtime dependencies such as Podman, tmux, optional editors, and display tools run as local host processes. The MCP server uses stdio from the client and needs no service port. [Dependency and integration guide](docs/integrations.md) · [MCP startup](crates/phub-cli/src/mcp.rs#L74)
 
-## Runtime flow
+Cold builds and first starts can wait for image pulls, build context scanning, or package installation. Thin custom images need the guest tools used by the selected workflow. The Rust tests use mock subprocesses for many engine cases. Test hardware, live graphics, and networking on a representative rootless host. [Developer smoke tests](docs/development.md) · [Runner](crates/projecthub-core/src/runner.rs) · [Guest package setup](crates/projecthub-core/src/virtual-gui-setup.sh)
 
-1. Registration validates the selected source, records a canonical workspace and identity, and creates private environment state.
-2. A shell or command resolves the project, checks ownership and the configuration, then finds or creates the runtime. Creation prepares the main and service images before building the Podman specification. Stock catalog recipes share a local image keyed by the base image ID and installation script. A per-recipe lock serializes image creation.
-3. Bootstrap maps the invoking user's UID, GID, and username into the container. It prepares the guest home, shell controls, local hostname resolution, and sudo policy. The host's real home directory stays separate from the guest home.
-4. On a fresh runtime, pending catalog provisioning precedes ordered setup. Stock catalog images already contain their selected packages. Runtime metadata tracks configuration drift and successful setup steps. Interactive launches also prepare the selected shell and attempt Fastfetch installation.
-5. The command runs in the guest. Each managed interactive shell has a PTY. When tmux is available, the workspace owns one tmux session per terminal tab and runs background application launches on the same private server. Closing the dashboard ends its attachments, allowing it to reconnect later. Shell navigation emits a project-scoped terminal control sequence that the dashboard consumes. The MCP stdio entry point uses the core for inspection and the existing non-interactive guest command path for execution.
+## Architectural blueprint
 
-Project locks serialize state-changing operations for a single entry. Registry locks protect short registration transactions. Dashboard background work keeps project refresh and PTY handling independent of long Podman operations. The runner supports test doubles for failure and ordering tests.
+### System context
 
-## Storage and ownership
+```mermaid
+flowchart LR
+    Developer["Developer"] --> ProjectHub["ProjectHub on Linux"]
+    Agent["Local MCP client"] --> ProjectHub
+    ProjectHub --> Workspace["Host workspace"]
+    ProjectHub --> Podman["Rootless Podman and OCI images"]
+    ProjectHub --> Host["Optional terminal, editor and display tools"]
+```
 
-The host workspace contains project source and `projecthub.yaml`. Local state defaults to `~/.local/share/projecthub`. An absolute `PROJECTHUB_DATA_DIR` overrides this location. Local state contains the registry, isolated homes in `envs/<id>/home`, runtime metadata, service volumes, and local policies. Podman owns runtime layers and image storage.
+### Runtime components
 
-The core checks managed-container labels and project IDs before acting on an existing runtime. Workspace deletion verifies the registered directory identity before removal. Namespace-aware cleanup handles files created by mapped guest users. Terminal preferences and root password policy are stored in private files. The root password hash is sent to bootstrap through standard input when needed and kept out of progress output.
+```mermaid
+flowchart TB
+    CLI["phub CLI and TUI"] --> Hub["projecthub-core Hub"]
+    MCP["phub mcp or phub-mcp"] --> Hub
+    CLI --> Sessions["Registry-scoped tmux"]
+    MCP --> Sessions
+    CLI --> GUI["Private GUI adapter"]
+    MCP --> GUI
+    Hub --> State["YAML, registry and isolated HOME"]
+    Hub --> Runner["CommandRunner"]
+    Runner --> Pod["Podman runtime"]
+    Pod --> Main["Main container"]
+    Pod --> Services["Optional sidecars"]
+    Main --> Tasks["Optional task supervisor"]
+    GUI --> Main
+```
 
-## Trust boundaries
+The core has no terminal UI or MCP server dependency. The host layer shares operations through `Hub` and `Workspace` and owns interaction-specific policy. Cargo dependencies establish this direction. `CommandRunner` lets core tests substitute Podman and exercise ordering and rollback. [Core manifest](crates/projecthub-core/Cargo.toml) · [CLI manifest](crates/phub-cli/Cargo.toml) · [Standalone manifest](MCP/Cargo.toml) · [Runner interface](crates/projecthub-core/src/runner.rs)
 
-Rootless Podman maps container privileges into the current user's namespaces. Project files are writable from the guest when mounted. Host networking, host IPC, display sockets, audio sockets, and devices deliberately extend guest access. Use trusted images, setup commands, and archives, and enable the host integrations your project needs.
+### Apply request
 
-The original phase planning notes are available in [Phase 1](Faz1.md), [Phase 2](Faz2.md), and [Phase 3](Faz3.md). Use this guide and the command's help for the implemented behavior.
+```mermaid
+sequenceDiagram
+    participant Client as CLI, TUI or MCP
+    participant Hub
+    participant Podman
+    Client->>Hub: Apply confirmed project changes
+    Hub->>Hub: Lock project, validate YAML, record recovery state
+    Hub->>Podman: Prepare image, stop previous runtime
+    Hub->>Podman: Create replacement, bootstrap and run setup
+    alt Replacement starts
+        Hub->>Podman: Retire previous runtime
+        Hub-->>Client: Applied
+    else Replacement fails
+        Hub->>Podman: Restore previous runtime and running members
+        Hub-->>Client: Error with recovery outcome
+    end
+```
+
+Image preparation precedes replacement. `apply` uses alternate runtime slots and preserves shared workspace and data mounts. A successful replacement discards the old writable layer. Startup or setup code can still alter shared files before an error, so recovery restores the runtime and its running members. [Apply and recovery](crates/projecthub-core/src/lifecycle.rs#L1076) · [Backup semantics](docs/backup-and-transfer.md)
+
+### Cross-cutting rules
+
+| Concern | Implementation and boundary | Evidence |
+| --- | --- | --- |
+| Identity and privilege | A regular host user owns the registry. Podman maps the guest identity and configured groups. Optional guest root authentication uses the saved sudo policy. | [Hub and identity](crates/projecthub-core/src/lifecycle.rs) · [Root password policy](crates/projecthub-core/src/root_password.rs) |
+| Consistency | Registry locks protect registrations, project locks serialize lifecycle changes, and validated YAML edits use compare-before-write and atomic replacement. | [Registry writes](crates/projecthub-core/src/registry.rs#L224) · [YAML editing](crates/projecthub-core/src/config.rs#L24) · [Project lock](crates/projecthub-core/src/lifecycle.rs#L1235) |
+| Secrets | Local policy files are private. The root password hash is supplied through stdin to bootstrap. YAML values, logs, images, and archives can carry credentials. | [Root policy](crates/projecthub-core/src/root_password.rs) · [Archive guide](docs/backup-and-transfer.md) |
+| Logging and errors | CLI and TUI show progress and diagnostics. Tasks write to container logs. MCP returns structured errors or bounded captured output. | [Progress renderer](crates/phub-cli/src/setup_progress.rs) · [Supervisor](crates/projecthub-core/src/task-supervisor.sh) · [MCP subprocess capture](crates/phub-cli/src/mcp.rs#L1481) |
+| Host access | Network, IPC, devices, graphics, and audio are project capabilities. Private GUI input connects to the designated project socket. | [Capabilities](crates/projecthub-core/src/config.rs#L176) · [Private socket handling](crates/phub-cli/src/gui.rs#L203) |
+| Governance | Cargo forbids unsafe code and CI checks Rust. Release generation checks tag versions and checksums. Platform protection settings require separate verification. | [Workspace lints](Cargo.toml) · [CI](.github/workflows/ci.yml) · [Release](.github/workflows/release.yml) |
+
+### Decisions inferred from the source
+
+- **[INFERRED] Keep source and durable data on the host.** Bind mounts allow editor interoperability and give runtime replacement a defined persistence boundary. [Runtime mounts](crates/projecthub-core/src/podman_spec.rs) · [Archive layout](crates/projecthub-core/src/snapshot.rs)
+- **[INFERRED] Reuse local primitives for lifecycle and sessions.** Podman owns the containers and tmux owns reattachable shells. Both remain available after a dashboard disconnect. [Podman orchestration](crates/projecthub-core/src/lifecycle.rs#L1616) · [Workspace sessions](crates/phub-cli/src/workspace.rs#L33)
+- **[INFERRED] Keep terminal and MCP behavior on one implementation.** Domain methods own validation and state changes. The UI and MCP choose their own input and output forms. [Shared command dispatch](crates/phub-cli/src/lib.rs#L495) · [MCP project resolution](crates/phub-cli/src/mcp.rs#L1453)
+
+### Add a feature
+
+1. For a persisted setting, add validation and compatibility defaults to the core schema and account for runtime drift.
+2. Implement the operation in the owning module. Reuse it from the CLI, dashboard jobs, and MCP when it belongs to project management.
+3. Add focused tests for observable behavior and recovery where appropriate. Check CLI help and MCP tool discovery when interfaces change.
+4. Update the usage guide or schema reference and the architecture links. [Schema and digest](crates/projecthub-core/src/config.rs#L418) · [Shared dispatcher](crates/phub-cli/src/lib.rs#L495) · [TUI jobs](crates/phub-cli/src/tui/jobs.rs) · [Verification](docs/development.md)
+
+## Subsystem deep dives
+
+### Runtime lifecycle and replacement
+
+`ProjectEntry` binds a stable ID to the canonical workspace and recorded filesystem identity. Registry version 1 rejects invalid or duplicate identifiers, names, and paths. `Hub` resolves a workspace or explicit name before operating on a labeled Podman runtime. ProjectHub data defaults to `~/.local/share/projecthub`. Set an absolute `PROJECTHUB_DATA_DIR` for a separate registry. The project home is `envs/<id>/home` inside that registry. Podman stores images and writable container layers separately. [Registry identity and storage](crates/projecthub-core/src/registry.rs#L134) · [Ownership inspection](crates/projecthub-core/src/lifecycle.rs#L1957)
+
+On a cold start, the engine prepares the image and sidecars, creates the runtime, and bootstraps the mapped user and shell support. It runs pending provisioning before ordered setup, persisting progress after each successful step. On a warm start, drift is reported while the existing setup-complete runtime can still start. `apply` is the explicit replacement path. `clean` drops isolated runtime data and keeps the workspace. `delete` checks workspace identity before removing its files. [Runtime preparation](crates/projecthub-core/src/lifecycle.rs#L1417) · [Start logic](crates/projecthub-core/src/lifecycle.rs#L1616) · [Setup checkpoints](crates/projecthub-core/src/lifecycle.rs#L1746) · [Destructive lifecycle](crates/projecthub-core/src/lifecycle.rs#L1049)
+
+### Task activation and runtime activity
+
+A task definition is a typed `start`, `every`, `daily`, `hourly`, or `stop` variant. Saving or removing a task edits the desired YAML. A runtime with tasks uses a guest supervisor as PID 1. It waits for a gate written after successful provisioning and setup, then runs commands as the mapped project user. Scheduled commands run while the container is active. Clock task execution markers live in the isolated home. Graceful stop signals the supervisor and lets shutdown hooks run within their configured timeouts. [Task types and validation](crates/projecthub-core/src/tasks.rs#L24) · [Task-enabled container spec](crates/projecthub-core/src/podman_spec.rs#L197) · [Gate activation](crates/projecthub-core/src/lifecycle.rs#L1746) · [Supervisor](crates/projecthub-core/src/task-supervisor.sh)
+
+```mermaid
+flowchart LR
+    Saved["Tasks saved in YAML"] --> Apply["Apply or create runtime"]
+    Apply --> Gate["Complete bootstrap, provision and setup"]
+    Gate --> Running["Start and scheduled commands"]
+    Running --> Stop["Graceful shutdown hooks"]
+    Running --> Activity["Guest task status and container logs"]
+```
+
+Port reporting joins actual Podman mappings to TCP listeners and bound UDP sockets owned by the selected project's processes. The collector identifies processes through Podman and matches socket inodes using Linux procfs. The UI describes published mappings separately and marks observed guest listeners. In host-network mode it scopes the view to container processes. The dashboard and MCP consume the same runtime activity. [Runtime collection](crates/projecthub-core/src/lifecycle.rs#L782) · [Socket attribution](crates/projecthub-core/src/activity.rs#L119) · [Runtime view](crates/phub-cli/src/tui/runtime.rs#L183)
+
+### Interactive sessions and private GUI
+
+A dashboard terminal attaches a PTY to a registry-scoped tmux session when tmux is present. Shell tabs and exported apps share the same private server, with project IDs in session names. The CLI and MCP can reopen or close them, and MCP validates a session belongs to the selected project before reading or sending input. The dashboard runs Podman operations in background jobs and resumes terminal rendering independently. [Workspace identity](crates/phub-cli/src/workspace.rs#L33) · [Shell input](crates/phub-cli/src/workspace.rs#L173) · [TUI refresh and worker](crates/phub-cli/src/tui.rs#L858) · [MCP session ownership](crates/phub-cli/src/mcp.rs)
+
+Private GUI mode enables isolated networking and suppresses host display forwarding. The guest supervisor starts Sway and XWayland. Host-side adapters capture PNG output and send text, keypresses, and pointer events through the project's own display. The optional viewer uses a project Unix socket and starts WayVNC on demand. The viewer retries once after a disconnect. [GUI enablement](crates/projecthub-core/src/lifecycle.rs#L963) · [Guest compositor](crates/phub-cli/src/gui.sh) · [Preview and input](crates/phub-cli/src/gui.rs#L265)
+
+## Confidence and evidence
+
+| Area | Confidence |
+| --- | --- |
+| Build, module ownership, configuration, and lifecycle | High. Workspace manifests and implementation were inspected. |
+| MCP contract and package | High. The bundled and standalone stdio tests verify startup and discovery. The [developer guide](docs/development.md) lists host-level checks separately. |
+| Deployment runtime support | High for declared platform and image references. Live behavior varies with host drivers, packages, and attached hardware. |
+| Architectural intent | Inferred from the implementation and shared boundaries above. |
+| Remote release availability, branch protection, and licensing | Unverified from the local checkout. |
+
+Primary source references are the [CLI dispatch](crates/phub-cli/src/lib.rs#L495), [lifecycle engine](crates/projecthub-core/src/lifecycle.rs#L1076), [schema](crates/projecthub-core/src/config.rs#L80), [registry](crates/projecthub-core/src/registry.rs#L134), [stdio server](crates/phub-cli/src/mcp.rs#L74), and [release workflow](.github/workflows/release.yml).

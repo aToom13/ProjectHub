@@ -110,6 +110,10 @@ pub(crate) fn package_parser() -> impl TypedValueParser<Value = Package> {
     value_parser(Package::ALL)
 }
 
+pub(crate) fn default_package_parser() -> impl TypedValueParser<Value = Package> {
+    value_parser(Package::DEVELOPMENT_DEFAULTS)
+}
+
 fn emulator_parser() -> impl TypedValueParser<Value = Emulator> {
     value_parser(&[Emulator::Integrated, Emulator::Foot, Emulator::Kitty])
 }

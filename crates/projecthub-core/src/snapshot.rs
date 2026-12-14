@@ -231,7 +231,11 @@ impl<R: CommandRunner> Hub<R> {
             .as_deref()
             .map_or((None, container.as_str()), |pod| (Some("pod"), pod));
         let quiesced = if !running.is_empty() {
-            self.stop_for_export(kind, unit)
+            self.stop_for_export(
+                kind,
+                unit,
+                self.meta(entry)?.and_then(|meta| meta.task_stop_timeout),
+            )
         } else {
             Ok(())
         };
@@ -693,12 +697,13 @@ impl<R: CommandRunner> Hub<R> {
         Ok(())
     }
 
-    fn stop_for_export(&self, kind: Option<&str>, id: &str) -> Result<(), CoreError> {
-        let args = kind
-            .into_iter()
-            .chain(["stop", id])
-            .map(str::to_owned)
-            .collect::<Vec<_>>();
+    fn stop_for_export(
+        &self,
+        kind: Option<&str>,
+        id: &str,
+        timeout: Option<u16>,
+    ) -> Result<(), CoreError> {
+        let args = super::stop_args(kind, id, timeout);
         self.capture(&args)?.checked("Stop project for export")?;
         Ok(())
     }

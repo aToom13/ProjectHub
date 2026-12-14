@@ -7,7 +7,9 @@ use std::{
 };
 
 use anyhow::{Context, Result, anyhow};
-use projecthub_core::{desktop_export::ExportedApp, lifecycle::Hub, registry::ProjectEntry};
+use projecthub_core::{
+    desktop_export::ExportedApp, lifecycle::Hub, registry::ProjectEntry, tasks::Task,
+};
 
 use super::{Action, form::Form};
 
@@ -15,12 +17,14 @@ pub(super) enum Job {
     Runtime(Action, ProjectEntry),
     Register(Box<Form>),
     Apps(ProjectEntry),
+    Task(ProjectEntry, String, Option<Task>),
 }
 
 pub(super) enum Finished {
     Runtime(Action, ProjectEntry, Result<()>),
     Register(Box<Form>, Result<ProjectEntry>),
     Apps(ProjectEntry, Result<BTreeMap<String, ExportedApp>>),
+    Task(Result<()>),
 }
 
 impl Job {
@@ -30,6 +34,8 @@ impl Job {
             Self::Runtime(action, entry) => {
                 let result = hub.and_then(|hub| {
                     match action {
+                        Action::Start => return Ok(hub.start(&entry, |_| {})?),
+                        Action::Apply => hub.apply(&entry, |_| {}),
                         Action::Stop => hub.stop(&entry),
                         Action::Clean => hub.clean(&entry),
                         Action::Remove => {
@@ -45,6 +51,13 @@ impl Job {
                 let result = hub.and_then(|hub| Ok(hub.exported_apps(&entry)?));
                 Finished::Apps(entry, result)
             }
+            Self::Task(entry, name, task) => Finished::Task(hub.and_then(|hub| {
+                match task {
+                    Some(task) => hub.set_task(&entry, &name, task),
+                    None => hub.remove_task(&entry, &name),
+                }?;
+                Ok(())
+            })),
             Self::Register(mut form) => {
                 let result = hub.and_then(|hub| form.save(&hub));
                 Finished::Register(form, result)

@@ -28,9 +28,10 @@ For a new project, choose **Private GUI and isolated network** in the dashboard 
 capabilities:
   virtual_gui: true
   network: isolated
+  ipc: private
 ```
 
-On first GUI start, ProjectHub installs the missing desktop tools inside the opted-in project on Debian, Ubuntu, Arch, and Alpine guests with the required repositories enabled. The installer checks for the commands before using the guest package manager. For custom images, you can supply `sway`, `swaymsg`, `Xwayland`, `wayvnc`, `grim`, `wtype`, and `flock` in the image. A first start can take longer while the guest downloads packages. For an agent's first session, start with the CLI if your MCP client has a short tool timeout.
+On first GUI start, ProjectHub installs missing guest desktop tools on Debian, Ubuntu, Arch, and Alpine when the required repositories are enabled. Custom images can supply `sway`, `swaymsg`, `Xwayland`, `wayvnc`, `grim`, `wtype`, and `flock`. Allow time for a cold install and set the MCP client tool timeout accordingly. [MCP client setup](../MCP/README.md#client-configuration)
 
 Apply the configuration, start the session, then launch a previously exported application:
 
@@ -42,6 +43,8 @@ phub gui view robot
 ```
 
 ProjectHub setup installs PyGObject and GTK-VNC on the host for the read-only preview. Source-build users can install them separately. WayVNC starts when the preview opens. If it disconnects while the project screen is running, the preview retries once. Applications and MCP control keep running during the reconnect. From another terminal, use `phub gui windows robot` or `phub gui screenshot robot screen.png`. `phub gui stop robot` closes the private screen and its windows. `phub stop robot` also stops the project container and its services. Start the private screen before launching exported applications or running GUI programs via `phub run`.
+
+MCP clients can list window IDs, focus a window, request a PNG, click within the screenshot, type UTF-8 text, and press keys with modifiers. `gui_view` requests an optional host preview. [Private GUI operations](../MCP/README.md#private-gui)
 
 ## Serial, camera, HID, and USB devices
 
@@ -83,7 +86,11 @@ The first attach can take time while VS Code downloads and installs its guest se
 ```sh
 phub export-app robot --bin rviz2 --label 'RViz 2'
 phub exported-apps robot
+phub app launch robot rviz2
+phub app list robot
+phub app logs robot rviz2
+phub app stop robot rviz2
 phub unexport-app robot rviz2
 ```
 
-The executable runs in the guest when opened from the host application menu. Pass application arguments after `--`. Use either `--icon PATH` for a host file or `--container-icon PATH` for an absolute guest path. ProjectHub tracks the generated entries and associated icons for later removal. Desktop launch still depends on the active graphical session and the guest's toolkit and GPU libraries.
+The executable runs in the guest when opened from the host application menu. Pass application arguments after `--`. Use either `--icon PATH` for a host file or `--container-icon PATH` for an absolute guest path. ProjectHub tracks the entries and icons for later removal. `phub app` manages tmux-backed background launches. A GUI app uses the configured host display or the project's running private screen. Desktop launch depends on the guest toolkit and its graphics libraries. [MCP application tools](../MCP/README.md#operations)

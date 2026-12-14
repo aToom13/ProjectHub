@@ -7,10 +7,10 @@ use serde::{Deserialize, Serialize};
 use crate::{
     config::ProjectConfig,
     error::{CoreError, invalid},
-    templates::configure_project,
+    templates::{TEMPLATES, configure_project},
 };
 
-const APT: &str = "apt-get -o Acquire::Retries=1 -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15 -o Acquire::Languages=none";
+const APT: &str = "apt-get -o APT::Status-Fd=2 -o Acquire::Retries=1 -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15 -o Acquire::Languages=none";
 const CURL: &str = "timeout 180s curl -fLSs --retry 1 --connect-timeout 10 --speed-limit 1024 --speed-time 15 --proto '=https' --proto-redir '=https'";
 
 pub(crate) fn python_setup() -> String {
@@ -20,7 +20,7 @@ pub(crate) fn python_setup() -> String {
 }
 
 /// A supported Linux base for a new project.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 pub enum Base {
     /// Ubuntu 24.04 LTS (Noble).
@@ -105,10 +105,16 @@ impl Base {
 
     /// Recognize a stock OCI reference, including one supplied by an existing template.
     pub fn for_image(image: &str) -> Option<Self> {
-        Self::ALL
-            .iter()
-            .copied()
-            .find(|base| base.image() == Some(image))
+        match image {
+            "docker.io/library/node:22-bookworm-slim" | "docker.io/library/node:22-bookworm" => {
+                Some(Self::Debian12)
+            }
+            "docker.io/osrf/ros:jazzy-desktop-full" => Some(Self::Ubuntu2404),
+            _ => Self::ALL
+                .iter()
+                .copied()
+                .find(|base| base.image() == Some(image)),
+        }
     }
 
     /// Explain why the image cannot run natively on the current host.
@@ -132,7 +138,9 @@ impl Base {
 }
 
 /// One package or package group approved for container-root provisioning.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize, schemars::JsonSchema,
+)]
 #[serde(rename_all = "kebab-case")]
 pub enum Package {
     /// Git version control.
@@ -218,6 +226,17 @@ pub enum Package {
 }
 
 impl Package {
+    /// Development tools included when generating a supported stock configuration.
+    pub const DEVELOPMENT_DEFAULTS: &'static [Self] = &[
+        Self::Git,
+        Self::Curl,
+        Self::Wget,
+        Self::Ripgrep,
+        Self::Jq,
+        Self::Nano,
+        Self::Zip,
+    ];
+
     /// Ordered application catalog.
     pub const ALL: &'static [Self] = &[
         Self::Git,
@@ -541,11 +560,13 @@ pub struct Provisioning<'a> {
     pub base: Option<Base>,
     /// Approved applications to install.
     pub packages: &'a [Package],
+    /// Defaults to omit when generating the package list.
+    pub excluded_defaults: &'a [Package],
 }
 
 impl Provisioning<'_> {
     pub(crate) fn is_empty(&self) -> bool {
-        self.base.is_none() && self.packages.is_empty()
+        self.base.is_none() && self.packages.is_empty() && self.excluded_defaults.is_empty()
     }
 }
 
@@ -567,10 +588,8 @@ impl ProvisionConfig {
             ));
         }
         if image.is_none()
-            || self
-                .base
-                .image()
-                .is_some_and(|expected| image != Some(expected))
+            || (self.base != Base::RaspberryPiOs
+                && image.and_then(Base::for_image) != Some(self.base))
         {
             return Err(invalid(format!(
                 "Provisioning for {} requires its catalog image",
@@ -615,7 +634,7 @@ impl ProvisionConfig {
             .iter()
             .find_map(|package| package.node_archive(self.base));
         // Work outside the bind-mounted project as container root.
-        let mut script = String::from("set -eu\numask 077\n");
+        let mut script = String::from("set -eu\numask 077\nexport LC_ALL=C\n");
         if ros.is_some() || node.is_some() {
             packages.extend(["ca-certificates", "curl"]);
             script.push_str("work=$(mktemp -d /tmp/phub-provision.XXXXXX)\ntrap 'rm -rf -- \"$work\"' EXIT\ncd \"$work\"\n");
@@ -719,16 +738,31 @@ pub(crate) fn configure(
             ));
         }
     }
+    let include_defaults = selection.base.and_then(Base::image).is_some()
+        || (image.is_none()
+            && template.is_none_or(|name| TEMPLATES.iter().any(|item| item.name == name)));
     let image = selection.base.and_then(Base::image).or(image);
     let mut config = configure_project(home, name, template, image)?;
-    if selection.base == Some(Base::RaspberryPiOs) || !selection.packages.is_empty() {
+    let stock_base = config.image.as_deref().and_then(Base::for_image);
+    let include_defaults = include_defaults && stock_base.is_some();
+    if include_defaults
+        || selection.base == Some(Base::RaspberryPiOs)
+        || !selection.packages.is_empty()
+    {
         let previous = config.provision.take();
         let base = selection
             .base
             .or_else(|| previous.as_ref().map(|provision| provision.base))
-            .or_else(|| config.image.as_deref().and_then(Base::for_image))
+            .or(stock_base)
             .ok_or_else(|| invalid("Choose a supported OS base to use the application catalog"))?;
         let mut packages = previous.map_or_else(Vec::new, |provision| provision.packages);
+        if include_defaults {
+            packages.extend(
+                Package::DEVELOPMENT_DEFAULTS
+                    .iter()
+                    .filter(|package| !selection.excluded_defaults.contains(package)),
+            );
+        }
         packages.extend_from_slice(selection.packages);
         packages.sort_unstable();
         packages.dedup();
@@ -788,6 +822,7 @@ mod tests {
                 &Provisioning {
                     base: Some(base),
                     packages,
+                    ..Provisioning::default()
                 },
             )
             .unwrap();
@@ -809,7 +844,7 @@ mod tests {
             home,
             "example",
             Some("arch"),
-            None,
+            Base::Arch.image(),
             &Provisioning::default(),
         )
         .unwrap();
@@ -834,6 +869,7 @@ mod tests {
         let selection = Provisioning {
             base: Some(Base::Ubuntu2404),
             packages: &[Package::Python312, Package::Git, Package::Git],
+            ..Provisioning::default()
         };
         let config = configure(home, "example", None, None, &selection).unwrap();
         let yaml = serde_yaml_ng::to_string(&config).unwrap();
@@ -847,9 +883,8 @@ mod tests {
         let config: ProjectConfig = serde_yaml_ng::from_str(&yaml).unwrap();
         config.validate().unwrap();
         let script = config.provision.unwrap().command().unwrap();
-        assert!(script.contains(
-            "install -y --no-install-recommends git python3-pip python3.12 python3.12-venv"
-        ));
+        assert!(script.contains("install -y --no-install-recommends"));
+        assert!(script.contains("git jq nano python3-pip python3.12 python3.12-venv"));
         assert!(script.contains("Acquire::http::Timeout=15"));
         assert!(Package::Git.unavailable_reason(None, &[]).is_some());
         assert!(
@@ -868,5 +903,55 @@ mod tests {
                 .is_some()
         );
         assert!(configure(home, "example", None, Some("alpine"), &selection).is_err());
+    }
+
+    #[test]
+    fn stock_project_defaults_include_development_tools() {
+        let home = Path::new("/nonexistent");
+        for template in [
+            None,
+            Some("python"),
+            Some("arch"),
+            Some("node"),
+            Some("ros2-jazzy"),
+        ] {
+            let config = configure(home, "demo", template, None, &Provisioning::default()).unwrap();
+            let provision = config.provision.unwrap();
+            assert!(
+                Package::DEVELOPMENT_DEFAULTS
+                    .iter()
+                    .all(|tool| provision.packages.contains(tool))
+            );
+            assert!(provision.image_command().unwrap().contains("nano"));
+        }
+        let raw = configure(
+            home,
+            "demo",
+            None,
+            Base::Ubuntu2404.image(),
+            &Provisioning::default(),
+        )
+        .unwrap();
+        assert!(raw.provision.is_none());
+    }
+
+    #[test]
+    fn stock_defaults_can_all_be_skipped_and_explicit_packages_still_install() {
+        let selection = Provisioning {
+            excluded_defaults: Package::DEVELOPMENT_DEFAULTS,
+            ..Provisioning::default()
+        };
+        let configure = |selection| {
+            configure(Path::new("/nonexistent"), "demo", None, None, selection)
+                .unwrap()
+                .provision
+                .unwrap()
+        };
+        assert!(configure(&selection).image_command().is_none());
+        let explicit = Provisioning {
+            packages: &[Package::Nano],
+            ..selection
+        };
+        assert_eq!(configure(&explicit).packages, [Package::Nano]);
     }
 }

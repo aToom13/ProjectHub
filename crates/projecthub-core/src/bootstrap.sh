@@ -50,9 +50,9 @@ install_sudo() {
     if command -v apt-get >/dev/null 2>&1; then
         export DEBIAN_FRONTEND=noninteractive
         echo 'phub: Downloading APT package indexes for sudo' >&2
-        apt-get -o APT::Update::Error-Mode=any -o Acquire::Retries=0 -o Acquire::http::Timeout=10 update >&2 || return 1
+        apt-get -o APT::Status-Fd=2 -o APT::Update::Error-Mode=any -o Acquire::Retries=0 -o Acquire::http::Timeout=10 update >&2 || return 1
         echo 'phub: Installing sudo' >&2
-        apt-get -o Acquire::Retries=0 -o Acquire::http::Timeout=10 install -y --no-install-recommends sudo >&2
+        apt-get -o APT::Status-Fd=2 -o Acquire::Retries=0 -o Acquire::http::Timeout=10 install -y --no-install-recommends sudo >&2
     elif command -v apk >/dev/null 2>&1; then
         echo 'phub: Installing sudo' >&2
         apk add --no-cache --timeout 10 sudo >&2

@@ -2,3 +2,6 @@
 **/*.rs.bk
 *.swp
 .env
+/Faz1.md
+/Faz2.md
+/Faz3.md

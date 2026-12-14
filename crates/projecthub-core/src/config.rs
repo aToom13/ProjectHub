@@ -15,6 +15,7 @@ use crate::{
     error::{CoreError, invalid, io_error},
     provisioning::ProvisionConfig,
     registry::{ProjectEntry, write_bytes_if_unchanged},
+    tasks::{self, Task},
 };
 
 /// Name of the workspace configuration file.
@@ -112,6 +113,9 @@ pub struct ProjectConfig {
     /// Sidecars sharing the project's network namespace.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub services: BTreeMap<String, Service>,
+    /// Named lifecycle and scheduled commands in the main container.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub tasks: BTreeMap<String, Task>,
 }
 
 /// A Containerfile build rooted in the project workspace.
@@ -133,6 +137,12 @@ pub struct Build {
 pub struct Service {
     /// OCI image reference.
     pub image: String,
+    /// Override the image's command arguments, preserving its entrypoint.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub command: Vec<String>,
+    /// Optional executable and arguments replacing the image's entrypoint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entrypoint: Option<Vec<String>>,
     /// Environment passed to the service.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub env: BTreeMap<String, String>,
@@ -208,7 +218,8 @@ pub enum IpcMode {
 }
 
 /// Network and desktop access for a new workspace.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "kebab-case")]
 pub enum Access {
     /// Share the host network, IPC, GPU, display and audio.
     Host,
@@ -294,6 +305,7 @@ impl ProjectConfig {
             )));
         }
         validate_name(&self.name)?;
+        tasks::validate(&self.tasks)?;
         if self.capabilities.virtual_gui && self.capabilities.network != NetworkMode::Isolated {
             return Err(invalid(
                 "capabilities.virtual_gui requires network: isolated for a private X11 socket namespace",
@@ -327,6 +339,16 @@ impl ProjectConfig {
             validate_name(name)?;
             validate_image(&service.image)?;
             validate_variables(&service.env)?;
+            if service.command.iter().any(|arg| arg.contains('\0'))
+                || service.entrypoint.as_ref().is_some_and(|args| {
+                    args.first().is_none_or(String::is_empty)
+                        || args.iter().any(|arg| arg.contains('\0'))
+                })
+            {
+                return Err(invalid(format!(
+                    "Invalid command or entrypoint for service {name}"
+                )));
+            }
             if let Some(path) = &service.data_path
                 && (!service.data_volume || !valid_data_path(path))
             {
@@ -403,7 +425,15 @@ impl ProjectConfig {
             &self.setup,
         );
         // Retain the original hash for existing environments with the original schema.
-        let bytes = if let Some(provision) = &self.provision {
+        let bytes = if !self.tasks.is_empty() {
+            serde_json::to_vec(&(
+                phase_one_fields,
+                &self.build,
+                &self.services,
+                &self.provision,
+                &self.tasks,
+            ))
+        } else if let Some(provision) = &self.provision {
             serde_json::to_vec(&(phase_one_fields, &self.build, &self.services, provision))
         } else if self.build.is_none() && self.services.is_empty() {
             serde_json::to_vec(&phase_one_fields)
@@ -512,6 +542,38 @@ mod tests {
         assert_eq!(config.capabilities.network, NetworkMode::Host);
         assert_eq!(config.capabilities.ipc, IpcMode::Host);
         assert!(config.env.is_empty() && config.setup.is_empty() && config.devices.is_empty());
+    }
+
+    #[test]
+    fn task_edits_change_digest_and_removal_restores_legacy_digest() {
+        let mut config: ProjectConfig =
+            serde_yaml_ng::from_str("version: 1\nname: drone\nimage: ubuntu\n").unwrap();
+        let legacy_bytes = serde_json::to_vec(&(
+            &config.capabilities,
+            &config.devices,
+            &config.image,
+            &config.workspace,
+            &config.env,
+            &config.setup,
+        ))
+        .unwrap();
+        let legacy_digest = format!("{:x}", Sha256::digest(legacy_bytes));
+        assert_eq!(config.digest().unwrap(), legacy_digest);
+
+        for time in ["13:00", "14:00"] {
+            let before = config.digest().unwrap();
+            config.tasks.insert(
+                "backup".into(),
+                crate::tasks::Task::Daily {
+                    at: time.into(),
+                    timezone: "Europe/Istanbul".into(),
+                    command: "./backup.sh".into(),
+                },
+            );
+            assert_ne!(config.digest().unwrap(), before);
+        }
+        config.tasks.clear();
+        assert_eq!(config.digest().unwrap(), legacy_digest);
     }
 
     #[test]
