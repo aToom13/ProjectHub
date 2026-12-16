@@ -6,6 +6,7 @@ mod jobs;
 mod overview;
 mod render;
 mod runtime;
+mod security_form;
 mod state;
 mod task_form;
 mod terminal_form;
@@ -190,6 +191,34 @@ pub(crate) fn run(hub: &Hub, project: Option<&str>) -> Result<i32> {
                         Err(err) => {
                             if let Some(form) = &mut state.task_form {
                                 form.error = Some(format!("{err:#}"));
+                            } else {
+                                state.report(err);
+                            }
+                        }
+                    }
+                    redraw = true;
+                }
+                Ok(Some((Finished::Security(entry, result), _cancelled))) => {
+                    match result {
+                        Ok((caps, drift)) => {
+                            state.security = None;
+                            let preset = caps.preset_label();
+                            state.message = Some((
+                                false,
+                                if drift {
+                                    format!(
+                                        "Saved {preset} security for {}. Run phub apply {} to recreate runtime.",
+                                        entry.name, entry.name
+                                    )
+                                } else {
+                                    format!("Saved {preset} security for {}.", entry.name)
+                                },
+                            ));
+                            overview.request();
+                        }
+                        Err(err) => {
+                            if let Some(modal) = &mut state.security {
+                                modal.error = Some(format!("{err:#}"));
                             } else {
                                 state.report(err);
                             }
@@ -637,6 +666,18 @@ pub(crate) fn run(hub: &Hub, project: Option<&str>) -> Result<i32> {
                     Ok(false) => {}
                     Err(err) => form.report(err),
                 }
+            }
+            continue;
+        }
+        if let Some(modal) = &mut state.security {
+            if key.code == KeyCode::Esc {
+                state.security = None;
+            } else if size.0 >= 24
+                && size.1 >= 8
+                && let Some(patch) = modal.key(key)
+            {
+                let entry = modal.entry.clone();
+                state.submit(&mut jobs, Job::Security(entry, patch));
             }
             continue;
         }

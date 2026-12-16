@@ -1,0 +1,27 @@
+# Maintainer: ProjectHub Contributors <https://github.com/aToom13/ProjectHub>
+pkgname=projecthub-bin
+pkgver=0.4.0
+pkgrel=1
+pkgdesc='Manage isolated Linux project environments with rootless Podman'
+arch=('x86_64')
+url='https://github.com/aToom13/ProjectHub'
+license=('MIT')
+provides=('projecthub' 'phub' 'phub-mcp')
+conflicts=('projecthub')
+depends=('podman' 'crun' 'tmux' 'passt' 'shadow' 'jq')
+optdepends=(
+    'python-gobject: embedded VNC viewer for private GUI sessions'
+    'gtk-vnc: embedded VNC viewer for private GUI sessions'
+)
+source=(
+    "https://github.com/aToom13/ProjectHub/releases/download/v${pkgver}/projecthub-${pkgver}-linux-x86_64.tar.gz"
+)
+sha256sums=('SKIP')
+
+package() {
+    cd "${srcdir}/projecthub-${pkgver}-linux-x86_64"
+    install -Dm755 phub "${pkgdir}/usr/bin/phub"
+    install -Dm755 phub-mcp "${pkgdir}/usr/bin/phub-mcp"
+    install -Dm644 LICENSE "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
+    install -Dm644 README.md "${pkgdir}/usr/share/doc/${pkgname}/README.md"
+}

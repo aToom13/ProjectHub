@@ -10,6 +10,7 @@ pub use lifecycle::ide;
 pub use lifecycle::terminal;
 pub mod config;
 pub mod error;
+pub mod import_config;
 pub mod lifecycle;
 pub mod podman_spec;
 pub mod probe;

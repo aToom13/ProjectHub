@@ -37,9 +37,11 @@ setup:
 | `image` or `build` | Exactly one OCI image reference or workspace Containerfile definition. |
 | `template` | Optional template metadata. Use `phub templates` to discover available templates for creating projects. |
 | `workspace.container_path` | Absolute normalized mount point, default `/workspace`. System paths such as `/etc`, `/home`, and `/opt/ros` are reserved. |
-| `capabilities` | Host device, socket, network, and IPC access. Defaults enable GPU, GUI, audio, host networking, and host IPC. Raw USB bus access defaults to off. |
+| `capabilities` | Host device, socket, network, IPC, group, and SELinux confinement settings. Defaults to `isolated` (`network: isolated`, `ipc: private`, `gpu/gui/virtual_gui/audio/usb_bus/keep_groups/selinux_confinement: false`). Edit via `phub security`, the TUI `[x] Security` modal, or YAML directly. |
 | `capabilities.ports` | Optional map of host TCP ports to guest ports. Requires `network: isolated` and binds only to `127.0.0.1`. |
-| `capabilities.virtual_gui` | Starts an isolated graphical session when requested. Requires `network: isolated`. The private GUI preset also uses `ipc: private`. |
+| `capabilities.virtual_gui` | Starts an isolated graphical session when requested. Requires `network: isolated` and cannot be enabled alongside `capabilities.gui`. |
+| `capabilities.keep_groups` | Passes `--group-add=keep-groups` when true (also implied when `gpu`, `usb_bus`, or `devices` are configured). |
+| `capabilities.selinux_confinement` | When `false` (default), passes `--security-opt label=disable` for rootless host bind mounts; set `true` to retain SELinux container confinement labels. |
 | `devices` | Explicit host device paths. Use stable device paths where available. |
 | `env` | String-valued environment variables applied in the guest. Quote YAML values that could otherwise be interpreted as numbers or booleans. ProjectHub reserves `HOME`, `USER`, and `PHUB_PROJECT`. |
 | `provision` | Catalog base and package list. Catalog packages install before project setup steps. |

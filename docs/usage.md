@@ -4,7 +4,7 @@
 
 ## Setup and maintenance
 
-The installer supports Arch Linux and CachyOS on x86-64. On other Linux distributions, use the source build after setting up rootless Podman with crun and the documented host dependencies.
+The installer detects Arch/CachyOS (`pacman`), Ubuntu/Debian (`apt-get`), Fedora/RHEL (`dnf`), and openSUSE (`zypper`) on x86-64, with a generic Linux fallback, `--static` musl binaries (and automatic glibc fallback), `--skip-deps`, `--no-modify-path`, `--no-codex`, and `--mcp-profile`. Native `.deb`, `.rpm`, `.tar.gz`, and Arch `PKGBUILD` packaging templates live under [`packaging/`](../packaging).
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/aToom13/ProjectHub/main/setup.sh | bash
@@ -25,13 +25,14 @@ Run host commands from your regular Linux account. Host commands that accept a p
 | Command | Behavior |
 | --- | --- |
 | `phub create NAME [--path DIR]` | Creates a new directory, writes its configuration, registers it, and starts its runtime. The default path is `./NAME`. Use `--no-start` to defer setup. |
-| `phub init [--path DIR] [--name NAME]` | Registers an existing directory. It reads existing YAML when present. Use `--start` to start immediately, or `--refresh-identity` (with confirmation / `--yes`) after a verified filesystem identity change. |
+| `phub init [--path DIR] [--name NAME]` | Registers an existing directory. Reads existing `projecthub.yaml`, imports `--from-compose [FILE] [--service NAME]` or `--from-devcontainer [FILE]`, or provisions a new config. Use `--start` to start immediately, or `--refresh-identity` (with confirmation / `--yes`) after a verified filesystem identity change. |
+| `phub security [NAME] [FLAGS]` | Inspects or updates isolation and capability settings (`--access`, `--network`, `--ipc`, `--gpu`/`--no-gpu`, `--gui`, `--virtual-gui`, `--audio`, `--usb-bus`, `--keep-groups`, `--selinux-confinement`, `--json`). |
 | `phub templates` | Lists built-in and local templates with their descriptions. |
 | `phub catalog [--os PROFILE]` | Lists OS profiles or the packages available for a selected profile on this host. |
 | `phub images` | Lists locally available Podman image references. |
 | `phub help COMMAND` | Displays the options and positional arguments for the current binary. |
 
-For a new configuration, select `--access isolated` to disable host network and desktop sharing or `--access private-gui` to enable a private screen. The default comes from the selected template. Stock defaults share the host network, IPC, GPU, display, and audio. The dashboard creation wizard has the same choices.
+New configurations default to `isolated` security (`network: isolated`, `ipc: private`, GPU/GUI/audio/USB/keep-groups/SELinux-confinement flags disabled) unless the chosen template or flags specify otherwise. Use `--access private-gui` for a private virtual screen, `--access host` to share host network/IPC/GPU/desktop/audio sockets, or toggle individual flags with `phub security`. The dashboard setup wizard provides the same controls on its **Security** page and auto-detects `compose.yaml` / `devcontainer.json` files when registering existing folders.
 
 New configurations generated from stock OS profiles and supported built-in templates preselect Git, Nano, curl, wget, ripgrep, jq, zip, and unzip. On the wizard's Software page, press Space to toggle any package, including defaults. In the CLI, repeat `--skip-package` to omit defaults, for example `--skip-package nano --skip-package wget`. The resulting selection is recorded in `projecthub.yaml`. Existing YAML and explicitly selected OCI images follow their declared package configuration.
 
@@ -91,7 +92,8 @@ The password prompt hides input and asks for confirmation. Clear the policy with
 | `F4` / `F8` | In a guest tab, switch to the next project tab or close the current tab. |
 | `a` | List and launch the selected project's exported applications. |
 | `b` | Start the selected project without opening a shell. |
-| `v` | Open live runtime details. See sidecar states, listening sockets with their owning process, and published ports. Tab switches to the task list. |
+| `x` | Open the interactive security and isolation capability editor for the selected project (`Enter` saves to `projecthub.yaml`). |
+| `v` | Open live runtime details. See sidecar states, listening sockets with their owning process, and published ports. `x` opens security, and `Tab` switches to the task list. |
 | `q` | Detach from the dashboard. Live tabs remain open when tmux is installed. |
 | `s`, `c`, `d` | Stop (with confirmation), clean, or permanently remove the selected project. |
 | `r` | Refresh the project list. |

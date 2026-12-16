@@ -157,15 +157,15 @@ impl Picker {
     }
 }
 
-pub(super) fn base() -> Style {
+pub(in crate::tui) fn base() -> Style {
     Style::default().fg(TEXT)
 }
 
-pub(super) fn muted() -> Style {
+pub(in crate::tui) fn muted() -> Style {
     base().fg(SECONDARY)
 }
 
-pub(super) fn active() -> Style {
+pub(in crate::tui) fn active() -> Style {
     base().fg(SELECTION).add_modifier(Modifier::BOLD)
 }
 
@@ -260,7 +260,7 @@ pub(super) fn picker_header(
     frame.render_widget(Paragraph::new(count).style(muted()), status);
 }
 
-pub(super) fn picker_body(body: Rect) -> [Rect; 2] {
+pub(in crate::tui) fn picker_body(body: Rect) -> [Rect; 2] {
     if body.width >= 80 {
         let [list, _, detail] = Layout::horizontal([
             Constraint::Percentage(53),
@@ -311,7 +311,7 @@ pub(super) fn render_picker<'a>(
     }
 }
 
-pub(super) fn picker_detail<'a>(
+pub(in crate::tui) fn picker_detail<'a>(
     frame: &mut Frame<'_>,
     area: Rect,
     mut lines: Vec<Line<'a>>,
@@ -326,7 +326,7 @@ pub(super) fn picker_detail<'a>(
     frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), area);
 }
 
-pub(super) fn footer(frame: &mut Frame<'_>, area: Rect, action: &str, hint: &str) {
+pub(in crate::tui) fn footer(frame: &mut Frame<'_>, area: Rect, action: &str, hint: &str) {
     frame.render_widget(
         Paragraph::new(Line::from(vec![
             Span::styled(action, active()),

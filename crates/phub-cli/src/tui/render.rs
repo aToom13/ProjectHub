@@ -140,6 +140,10 @@ pub(super) fn render(
         form.render(frame, area);
         return;
     }
+    if let Some(security) = &mut state.security {
+        security.render(frame, area);
+        return;
+    }
     if let Some(form) = &state.task_form
         && let Some(runtime) = &state.runtime
     {
@@ -470,6 +474,7 @@ fn action_rows(area: Rect, has_project: bool, persistent: bool) -> Vec<Line<'sta
         ("t", "New tab", true),
         ("a", "Apps", true),
         ("v", "Runtime", true),
+        ("x", "Security", true),
         ("b", "Start", true),
         ("s", "Stop project", true),
         ("c", "Clean", true),

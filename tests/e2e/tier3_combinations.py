@@ -109,13 +109,13 @@ class Tier3CombinationTests(E2ETestCase):
                 # Run status via command palette and check clean Exit 0 without BrokenPipe (R2.16)
                 offset_open = len(pty.buffer)
                 pty.write(":")
-                pty.read_until("Tab Complete", timeout=3.0, from_offset=offset_open, strip_ansi=True)
+                pty.read_until("Enter Run", timeout=3.0, from_offset=offset_open, strip_ansi=True)
                 offset = len(pty.buffer)
                 pty.write("status tui-combo\r")
                 out = pty.read_until("Exit 0", timeout=5.0, from_offset=offset, strip_ansi=True)
                 self.assertNotIn(b"Broken pipe", out)
                 pty.write("\r")  # back to palette
-                pty.read_until("Tab Complete", timeout=3.0, from_offset=len(pty.buffer), strip_ansi=True)
+                pty.read_until("Enter Run", timeout=3.0, from_offset=len(pty.buffer), strip_ansi=True)
                 offset_esc = len(pty.buffer)
                 pty.write("\x1b")  # close palette back to dashboard
                 pty.read_until("[s] Stop", timeout=3.0, from_offset=offset_esc, strip_ansi=True)

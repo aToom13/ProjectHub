@@ -4,7 +4,7 @@ use std::{net::SocketAddr, path::PathBuf};
 
 use anyhow::Result;
 use projecthub_core::{
-    config::Access,
+    config::{Access, IpcMode, NetworkMode},
     lifecycle::{Hub, RegisterOptions},
     provisioning::{Base, Package, Provisioning},
     registry::ProjectEntry,
@@ -73,6 +73,7 @@ impl SetupOptions {
             template,
             image,
             access: self.access,
+            capabilities: None,
             start: false,
             refresh_identity: false,
         }
@@ -343,4 +344,60 @@ pub(super) struct GuiFocusParams {
     pub(super) project: String,
     /// Window ID returned by gui_list_windows.
     pub(super) window_id: u64,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(super) struct SecurityUpdateParams {
+    pub(super) project: String,
+    /// Optional capability preset (isolated, private-gui, host) applied before individual overrides.
+    pub(super) access: Option<Access>,
+    /// Network mode override (isolated or host).
+    pub(super) network: Option<NetworkMode>,
+    /// IPC mode override (private or host).
+    pub(super) ipc: Option<IpcMode>,
+    /// Enable or disable host GPU passthrough.
+    pub(super) gpu: Option<bool>,
+    /// Enable or disable host GUI (X11/Wayland) forwarding.
+    pub(super) gui: Option<bool>,
+    /// Enable or disable isolated virtual GUI (Xvfb/Wayland + VNC).
+    pub(super) virtual_gui: Option<bool>,
+    /// Enable or disable host audio forwarding.
+    pub(super) audio: Option<bool>,
+    /// Enable or disable /dev/bus/usb passthrough.
+    pub(super) usb_bus: Option<bool>,
+    /// Enable or disable --group-add=keep-groups.
+    pub(super) keep_groups: Option<bool>,
+    /// Enable or disable SELinux container confinement.
+    pub(super) selinux_confinement: Option<bool>,
+}
+
+#[derive(Clone, Copy, Default, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub(super) enum ImportExternalSource {
+    #[default]
+    Auto,
+    Compose,
+    Devcontainer,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ImportExternalParams {
+    /// Absolute path to an existing local workspace directory.
+    pub(super) path: PathBuf,
+    /// External format to import: auto (default), compose, or devcontainer.
+    #[serde(default)]
+    pub(super) source: ImportExternalSource,
+    /// Optional registered project name override.
+    pub(super) name: Option<String>,
+    /// Optional Compose or Dev Container config file path.
+    pub(super) file: Option<PathBuf>,
+    /// Primary Compose service name when importing multi-service Compose stacks.
+    pub(super) service: Option<String>,
+    /// Optional security preset override applied on top of imported settings.
+    pub(super) access: Option<Access>,
+    /// Start the container immediately after importing.
+    #[serde(default)]
+    pub(super) start: bool,
 }

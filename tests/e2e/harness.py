@@ -42,6 +42,9 @@ EXPECTED_MCP_TOOLS: frozenset[str] = frozenset({
     "register_project",
     "get_project_config",
     "update_project_config",
+    "get_project_security",
+    "update_project_security",
+    "import_external_config",
     "get_project_settings",
     "set_project_settings",
     "list_tasks",
@@ -542,7 +545,7 @@ class McpClient:
             {
                 "protocolVersion": "2025-11-25",
                 "capabilities": {},
-                "clientInfo": {"name": "phub-e2e", "version": "0.3.3"},
+                "clientInfo": {"name": "phub-e2e", "version": "0.4.0"},
             },
             timeout=timeout,
         )
@@ -817,12 +820,14 @@ class Sandbox:
         self,
         *,
         use_phub_subcommand: bool = False,
+        extra_args: Iterable[str] = (),
         env_extra: dict[str, str] | None = None,
         env_unset: Iterable[str] = (),
         cwd: Path | None = None,
     ) -> McpClient:
         env = self.make_env(extra=env_extra, unset=env_unset)
         argv = [str(self.binaries.phub), "mcp"] if use_phub_subcommand else [str(self.binaries.phub_mcp)]
+        argv.extend(extra_args)
         client = McpClient(argv, env=env, cwd=cwd or self.work_dir)
         self._mcp_clients.append(client)
         return client

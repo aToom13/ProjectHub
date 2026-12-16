@@ -3,8 +3,11 @@
 mod exec;
 mod gui;
 mod params;
+mod profile;
 mod projects;
 mod sessions;
+
+pub(crate) use self::profile::McpProfile;
 
 use std::{
     env,
@@ -21,17 +24,20 @@ use projecthub_core::{
     registry::ProjectEntry,
 };
 use rmcp::{
-    ErrorData, ServerHandler, ServiceExt, handler::server::wrapper::Parameters,
-    model::CallToolResult, tool, tool_handler, tool_router, transport::stdio,
+    ErrorData, ServerHandler, ServiceExt,
+    handler::server::{router::tool::ToolRouter, wrapper::Parameters},
+    model::CallToolResult,
+    tool, tool_handler, tool_router,
+    transport::stdio,
 };
 use serde_json::{Value, json};
 
 use self::params::{
     AppParams, CatalogParams, CleanParams, ClickParams, ConfigPatch, ConfirmParams, CreateParams,
     DeviceParams, EditorParams, ExportAppParams, ExportParams, GuiFocusParams, GuiKeyParams,
-    ImportParams, LspParams, NamedTask, OpenPortParams, OpenShellParams, PathParams, ProjectParams,
-    RunParams, SetTaskParams, SettingsParams, ShellInput, ShellParams, ShellResize, SnapshotParams,
-    TypeParams,
+    ImportExternalParams, ImportParams, LspParams, NamedTask, OpenPortParams, OpenShellParams,
+    PathParams, ProjectParams, RunParams, SecurityUpdateParams, SetTaskParams, SettingsParams,
+    ShellInput, ShellParams, ShellResize, SnapshotParams, TypeParams,
 };
 
 pub(super) const OUTPUT_LIMIT: usize = 64 * 1024;
@@ -42,19 +48,30 @@ const STARTUP_PROBE_INTERVAL: Duration = Duration::from_millis(25);
 type ReaperHandle = Arc<(Mutex<Vec<std::process::Child>>, Condvar)>;
 static REAPER: OnceLock<ReaperHandle> = OnceLock::new();
 
-pub(crate) fn run() -> Result<()> {
+pub(crate) fn run(profile: Option<McpProfile>, tools: Option<Vec<String>>) -> Result<()> {
+    let server = ProjectHub::new(profile, tools)?;
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?
         .block_on(async {
-            let service = ProjectHub.serve(stdio()).await?;
+            let service = server.serve(stdio()).await?;
             service.waiting().await?;
             Ok(())
         })
 }
 
 #[derive(Clone)]
-struct ProjectHub;
+struct ProjectHub {
+    tool_router: ToolRouter<Self>,
+}
+
+impl ProjectHub {
+    fn new(profile: Option<McpProfile>, tools: Option<Vec<String>>) -> Result<Self> {
+        let mut tool_router = Self::tool_router();
+        profile::filter_router(&mut tool_router, profile, tools)?;
+        Ok(Self { tool_router })
+    }
+}
 
 #[tool_router]
 impl ProjectHub {
@@ -530,9 +547,40 @@ impl ProjectHub {
     ) -> Result<CallToolResult, ErrorData> {
         exec::run_command_tool(args).await
     }
+
+    #[tool(
+        description = "Inspect a project's isolation and capability settings (network, IPC, GPU, GUI, audio, USB, groups, SELinux)"
+    )]
+    async fn get_project_security(
+        &self,
+        Parameters(args): Parameters<ProjectParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        projects::get_project_security(args).await
+    }
+
+    #[tool(
+        description = "Update a project's isolation preset or individual security capabilities without overwriting unrelated YAML"
+    )]
+    async fn update_project_security(
+        &self,
+        Parameters(args): Parameters<SecurityUpdateParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        projects::update_project_security(args).await
+    }
+
+    #[tool(
+        description = "Import a Docker/Podman Compose or Dev Container workspace configuration into projecthub.yaml and register it"
+    )]
+    async fn import_external_config(
+        &self,
+        Parameters(args): Parameters<ImportExternalParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        projects::import_external_config(args).await
+    }
 }
 
 #[tool_handler(
+    router = self.tool_router,
     name = "projecthub",
     instructions = "Use list_projects to find an explicit project name. Only run commands in trusted local ProjectHub workspaces."
 )]
@@ -710,5 +758,51 @@ mod tests {
             .expect("spawn fail");
         let err = wait_for_startup(fail, "test").expect_err("exit 7 must fail");
         assert!(format!("{err:#}").contains("failed to start"), "{err:#}");
+    }
+
+    #[test]
+    fn mcp_profiles_reference_only_registered_tools_with_expected_counts() {
+        let all_router = ProjectHub::tool_router();
+        let all_names: std::collections::BTreeSet<String> = all_router
+            .list_all()
+            .into_iter()
+            .map(|t| t.name.into_owned())
+            .collect();
+        assert_eq!(all_names.len(), 56);
+
+        for (profile, expected_len) in [
+            (McpProfile::All, 56),
+            (McpProfile::Core, 12),
+            (McpProfile::Agent, 19),
+            (McpProfile::Web, 29),
+            (McpProfile::Gui, 35),
+            (McpProfile::Robotics, 29),
+        ] {
+            if let Some(allowed) = profile.allowed_tools() {
+                for name in &allowed {
+                    assert!(
+                        all_names.contains(*name),
+                        "profile {profile:?} references unknown tool {name}"
+                    );
+                }
+            }
+            let hub = ProjectHub::new(Some(profile), None).expect("build filtered router");
+            assert_eq!(
+                hub.tool_router.list_all().len(),
+                expected_len,
+                "unexpected count for {profile:?}"
+            );
+        }
+
+        let explicit = ProjectHub::new(
+            Some(McpProfile::Core),
+            Some(vec!["list_projects".into(), "get_project_security".into()]),
+        )
+        .expect("explicit tools should filter cleanly");
+        assert_eq!(explicit.tool_router.list_all().len(), 2);
+        assert!(
+            ProjectHub::new(None, Some(vec!["does_not_exist".into()])).is_err(),
+            "unknown tool name must fail fast"
+        );
     }
 }

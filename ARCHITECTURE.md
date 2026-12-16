@@ -12,7 +12,7 @@ ProjectHub is a local Linux environment manager. A project joins a host workspac
 | Host interfaces | Clap commands, Ratatui and Crossterm dashboard, portable PTY and VT screen parsing | [CLI dependencies](crates/phub-cli/Cargo.toml#L14) · [Terminal session](crates/phub-cli/src/terminal_session.rs) |
 | Engine | Rootless Podman with `crun`, OCI images and Containerfile builds, optional Podman pods (`--network=pasta` when isolated) | [Command runner](crates/projecthub-core/src/runner.rs) · [Podman arguments](crates/projecthub-core/src/podman_spec.rs) · [Services](crates/projecthub-core/src/services.rs) |
 | Local state | YAML project definition, JSON registry and runtime records (`statvfs` fsid + inode), private host directories | [YAML schema](crates/projecthub-core/src/config.rs) · [Registry](crates/projecthub-core/src/registry.rs) |
-| Agent interface | rmcp with Tokio over stdio, 53 typed tools and bounded guest command capture | [Dependencies](crates/phub-cli/Cargo.toml#L14) · [MCP entry point](crates/phub-cli/src/mcp/mod.rs) · [Guest command runner](crates/phub-cli/src/mcp/exec.rs) |
+| Agent interface | rmcp with Tokio over stdio, 56 typed tools with `--profile`/`--tools` filtering and bounded guest command capture | [Dependencies](crates/phub-cli/Cargo.toml#L14) · [MCP entry point](crates/phub-cli/src/mcp/mod.rs) · [Profile filter](crates/phub-cli/src/mcp/profile.rs) |
 | Graphical integration | Direct host sockets or a private Sway/XWayland screen with an optional GTK-VNC viewer (`press-key`, `focus-window` parity) | [Container mounts](crates/projecthub-core/src/podman_spec.rs) · [Private screen](crates/phub-cli/src/gui.rs) · [Preview](crates/phub-cli/src/gui-view.py) |
 | Portability | Versioned Zstandard tar archive with image, PAX/GNU tar validation, and filesystem members | [Snapshot and archive engine](crates/projecthub-core/src/snapshot/mod.rs) |
 
@@ -21,13 +21,13 @@ ProjectHub is a local Linux environment manager. A project joins a host workspac
 | Location | Ownership |
 | --- | --- |
 | [`crates/phub-cli/src/lib.rs`](crates/phub-cli/src/lib.rs), [`cli/`](crates/phub-cli/src/cli/mod.rs) | Entrypoint, Clap command tree (`args.rs`), host dispatch (`dispatch.rs`), embedded updater (`maintenance.rs`). |
-| [`tui/`](crates/phub-cli/src/tui/mod.rs), [`tui/form/`](crates/phub-cli/src/tui/form/mod.rs), [`tui/terminal_form.rs`](crates/phub-cli/src/tui/terminal_form.rs) | Dashboard event loop, state/overview/rendering submodules, project/terminal setup, and keyboard navigation. |
+| [`tui/`](crates/phub-cli/src/tui/mod.rs), [`tui/form/`](crates/phub-cli/src/tui/form/mod.rs), [`tui/security_form.rs`](crates/phub-cli/src/tui/security_form.rs), [`tui/terminal_form.rs`](crates/phub-cli/src/tui/terminal_form.rs) | Dashboard event loop, state/overview/rendering submodules, project/security/terminal setup, and keyboard navigation. |
 | [`tui/runtime.rs`](crates/phub-cli/src/tui/runtime.rs), [`tui/task_form.rs`](crates/phub-cli/src/tui/task_form.rs), [`tui/jobs.rs`](crates/phub-cli/src/tui/jobs.rs) | Live ports, task editor, and background state/progress workers. |
 | [`tui/commands.rs`](crates/phub-cli/src/tui/commands.rs), [`setup_progress.rs`](crates/phub-cli/src/setup_progress.rs), [`terminal_session.rs`](crates/phub-cli/src/terminal_session.rs) | Clap command palette, rendered startup progress, and authenticated PTY/OSC 777 terminal I/O. |
 | [`workspace.rs`](crates/phub-cli/src/workspace.rs), [`project_options.rs`](crates/phub-cli/src/project_options.rs) | Shared tmux shell/app sessions, typed catalog options, and local terminal settings. |
-| [`mcp/`](crates/phub-cli/src/mcp/mod.rs), [`MCP/`](MCP/README.md) | Shared stdio 53-tool router (`params.rs`, `exec.rs`, `projects.rs`, `sessions.rs`, `gui.rs`), standalone entry point, and installer. |
+| [`mcp/`](crates/phub-cli/src/mcp/mod.rs), [`MCP/`](MCP/README.md) | Shared stdio 56-tool router (`profile.rs`, `params.rs`, `exec.rs`, `projects.rs`, `sessions.rs`, `gui.rs`), standalone entry point, and installer. |
 | [`gui.rs`](crates/phub-cli/src/gui.rs), [`gui.sh`](crates/phub-cli/src/gui.sh), [`gui-view.py`](crates/phub-cli/src/gui-view.py), [`lsp.rs`](crates/phub-cli/src/lsp.rs) | Private screen control (`press-key`, `focus-window`, click, screenshot) and preview, plus LSP URI relay. |
-| [`config.rs`](crates/projecthub-core/src/config.rs), [`registry.rs`](crates/projecthub-core/src/registry.rs) | YAML validation/edits, filesystem fsid/inode identity (`--refresh-identity`), and atomic state writes. |
+| [`config.rs`](crates/projecthub-core/src/config.rs), [`import_config.rs`](crates/projecthub-core/src/import_config.rs), [`registry.rs`](crates/projecthub-core/src/registry.rs) | YAML validation/edits (isolated defaults, `SecurityPatch`), Compose/DevContainer JSONC import, filesystem fsid/inode identity (`--refresh-identity`), and atomic state writes. |
 | [`lifecycle/`](crates/projecthub-core/src/lifecycle/mod.rs), [`podman_spec.rs`](crates/projecthub-core/src/podman_spec.rs), [`services.rs`](crates/projecthub-core/src/services.rs) | Registration, Podman lifecycle (`types.rs`, `register.rs`, `runtime.rs`, `inspect.rs`, `delete.rs`), guest arguments, and sidecar pods. |
 | [`build.rs`](crates/projecthub-core/src/build.rs), [`provisioning.rs`](crates/projecthub-core/src/provisioning.rs), [`templates.rs`](crates/projecthub-core/src/templates.rs) | Build fingerprints, OS/package catalog, stock image reuse, and templates. |
 | [`tasks.rs`](crates/projecthub-core/src/tasks.rs), [`task-supervisor.sh`](crates/projecthub-core/src/task-supervisor.sh), [`activity.rs`](crates/projecthub-core/src/activity.rs) | Task validation and scheduling, lifecycle hooks, port mappings, and socket ownership. |
@@ -62,7 +62,7 @@ CI runs on pushes to `main` and pull requests. The release job runs on `v*` tags
 
 | Surface | Version or selection | Evidence |
 | --- | --- | --- |
-| Host and CI | Linux and rootless Podman. CLI installer for Arch/CachyOS-family x86-64. CI uses `ubuntu-latest`. Release uses `ubuntu-24.04` and Rust 1.100.0. | [Host setup checks](setup.sh#L181) · [CI](.github/workflows/ci.yml) · [Release](.github/workflows/release.yml) |
+| Host and CI | Linux and rootless Podman. Multi-distro CLI installer (`pacman`, `apt-get`, `dnf`, `zypper`, generic fallback) plus static musl, `.deb`, `.rpm`, and Arch `PKGBUILD` packaging. CI uses `ubuntu-latest`. Release uses `ubuntu-24.04` and Rust 1.100.0. | [Host setup checks](setup.sh#L181) · [Packaging](packaging) · [CI](.github/workflows/ci.yml) · [Release](.github/workflows/release.yml) |
 | Stock guest images | Ubuntu 24.04/22.04, Debian 13/12, Alpine 3.23/3.22, Arch `latest` on x86-64. Raspberry Pi OS uses a user-supplied native ARM image. | [Stock image selection](crates/projecthub-core/src/provisioning.rs#L93) |
 | Language and robotics templates | Node uses `22-bookworm-slim`. ROS 2 uses Jazzy Desktop Full. ROS 1 templates use Noetic on Focal. | [Built-in templates](crates/projecthub-core/src/templates.rs#L29) |
 | Databases and caches | The workspace selects sidecar images. Redis 7 Alpine is a documentation example. Application data upgrade procedures belong to the selected service. | [Service schema](crates/projecthub-core/src/config.rs#L137) · [Service example](docs/configuration.md#services) |
@@ -74,8 +74,8 @@ CI runs on pushes to `main` and pull requests. The release job runs on `v*` tags
 | --- | --- |
 | Remote | [`aToom13/ProjectHub`](https://github.com/aToom13/ProjectHub) |
 | Branch | `main` |
-| Base commit | [`5f4ba9f`](https://github.com/aToom13/ProjectHub/commit/5f4ba9f), plus local changes for `0.3.3` |
-| Workspace version | `0.3.3`, from [Cargo.toml](Cargo.toml#L6) |
+| Base commit | [`5f4ba9f`](https://github.com/aToom13/ProjectHub/commit/5f4ba9f), plus local changes for `0.4.0` |
+| Workspace version | `0.4.0`, from [Cargo.toml](Cargo.toml#L6) |
 | License | MIT ([LICENSE](LICENSE)) and `license = "MIT"` across all workspace [Cargo manifests](Cargo.toml#L7) |
 
 The README is the entry point for users. The developer guide owns build and test instructions. This document follows the checked-out source, including local changes pending publication. Runtime dependencies such as Podman, tmux, optional editors, and display tools run as local host processes. The MCP server uses stdio from the client and needs no service port. [Dependency and integration guide](docs/integrations.md) · [MCP startup](crates/phub-cli/src/mcp/mod.rs)

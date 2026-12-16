@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     RuntimeActivity,
     activity::PortMapping,
-    config::Access,
+    config::{Access, Capabilities},
     error::{CoreError, invalid},
     podman_spec::VIRTUAL_GUI_DIR,
 };
@@ -112,6 +112,8 @@ pub struct RegisterOptions<'a> {
     pub start: bool,
     /// Optionally override the template's network and desktop access on creation.
     pub access: Option<Access>,
+    /// Optional fine-grained capabilities applied over the template/access preset.
+    pub capabilities: Option<Capabilities>,
     /// Explicitly refresh stored workspace filesystem identity for an already-registered project.
     pub refresh_identity: bool,
 }

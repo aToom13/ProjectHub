@@ -9,9 +9,10 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use projecthub_core::{
-    config::{ProjectConfig, validate_name},
+    config::{CONFIG_FILE, Capabilities, ProjectConfig, validate_name},
     desktop_export::{AppIcon, AppOptions},
     devices,
+    import_config::{import_compose, import_devcontainer},
     lifecycle::{Hub, ProjectSummary},
     probe::doctor,
     provisioning::{Base, Package},
@@ -36,8 +37,8 @@ pub(super) fn dispatch(
         Command::Remove { yes } => return maintenance(standalone_mcp, "--remove", yes),
         _ => {}
     }
-    if matches!(cli.command, Command::Mcp) {
-        crate::mcp::run()?;
+    if let Command::Mcp { profile, tools } = cli.command {
+        crate::mcp::run(profile, tools)?;
         return Ok(0);
     }
     let stdout = io::stdout();
@@ -134,6 +135,9 @@ pub(super) fn dispatch(
         Command::Init {
             name,
             source,
+            from_compose,
+            service,
+            from_devcontainer,
             start,
             path,
             refresh_identity,
@@ -146,16 +150,74 @@ pub(super) fn dispatch(
             }
             let mut options = source.options();
             let provisioning = source.provisioning();
-            if path.join(projecthub_core::config::CONFIG_FILE).exists() {
+            if from_compose.is_some() || from_devcontainer.is_some() {
+                if refresh_identity {
+                    bail!("--refresh-identity cannot be combined with external config import");
+                }
+                if path.join(CONFIG_FILE).exists() {
+                    bail!(
+                        "Cannot import external config because {} already exists; remove or move it first",
+                        path.join(CONFIG_FILE).display()
+                    );
+                }
                 if options.image.is_some()
                     || options.template.is_some()
-                    || options.access.is_some()
                     || provisioning.base.is_some()
                     || !provisioning.packages.is_empty()
                     || !provisioning.excluded_defaults.is_empty()
                 {
                     bail!(
-                        "Edit the existing projecthub.yaml to change its template, image, access or applications"
+                        "--template, --image, --os, --package, and --skip-package cannot be combined with --from-compose or --from-devcontainer"
+                    );
+                }
+                let mut report = if let Some(file) = from_compose {
+                    let file_path = (!file.is_empty()).then(|| PathBuf::from(&file));
+                    import_compose(
+                        &path,
+                        file_path.as_deref(),
+                        name.as_deref(),
+                        service.as_deref(),
+                    )?
+                } else {
+                    let file = from_devcontainer.unwrap_or_default();
+                    let file_path = (!file.is_empty()).then(|| PathBuf::from(&file));
+                    import_devcontainer(&path, file_path.as_deref(), name.as_deref())?
+                };
+                for warning in &report.warnings {
+                    eprintln!("Warning: {warning}");
+                }
+                if !source.security.is_empty() {
+                    report
+                        .config
+                        .capabilities
+                        .apply_patch(&source.security.to_patch());
+                    options.access = None;
+                    options.capabilities = None;
+                }
+                options.start = start;
+                let password = settings.password()?;
+                let entry = hub.init_imported(&path, &report, &options, output)?;
+                settings.save(&hub, &entry, password.as_ref().map(|p| p.as_str()))?;
+                writeln!(
+                    out,
+                    "Imported and registered {} at {} (from {})",
+                    entry.name,
+                    entry.workspace_path.display(),
+                    report.source_path.display()
+                )?;
+                return Ok(0);
+            }
+            if path.join(CONFIG_FILE).exists() {
+                if options.image.is_some()
+                    || options.template.is_some()
+                    || options.access.is_some()
+                    || options.capabilities.is_some()
+                    || provisioning.base.is_some()
+                    || !provisioning.packages.is_empty()
+                    || !provisioning.excluded_defaults.is_empty()
+                {
+                    bail!(
+                        "Edit the existing projecthub.yaml to change its template, image, access, security or applications"
                     );
                 }
                 let config = ProjectConfig::load(&path)?;
@@ -645,9 +707,45 @@ pub(super) fn dispatch(
                 if protected { "Enabled" } else { "Disabled" }
             )?;
         }
+        Command::Security {
+            target,
+            patch,
+            json,
+        } => {
+            let entry = resolve(target.name.as_deref())?;
+            let mutated = !patch.is_empty();
+            if mutated {
+                hub.update_security(&entry, &patch.to_patch(), output)?;
+            }
+            let config = ProjectConfig::load(&entry.workspace_path)?;
+            let apply_needed = hub
+                .status(&entry)
+                .map(|status| status.drift)
+                .unwrap_or(false);
+            if json {
+                writeln!(
+                    out,
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "project": entry.name,
+                        "preset": config.capabilities.preset_label(),
+                        "capabilities": config.capabilities,
+                        "apply_needed": apply_needed,
+                    }))?
+                )?;
+            } else {
+                write_security_summary(&mut out, &entry.name, &config.capabilities, apply_needed)?;
+                if mutated && apply_needed {
+                    eprintln!(
+                        "Saved security settings. Run `phub apply {}` to recreate the runtime with updated capabilities.",
+                        entry.name
+                    );
+                }
+            }
+        }
         Command::Doctor
         | Command::Tui { .. }
-        | Command::Mcp
+        | Command::Mcp { .. }
         | Command::Update { .. }
         | Command::Remove { .. } => {}
     }
@@ -910,4 +1008,44 @@ fn human_bytes(bytes: u64) -> String {
         let tenths = (bytes % scale) * 10 / scale;
         format!("{}.{tenths} {unit}", bytes / scale)
     }
+}
+
+fn write_security_summary(
+    out: &mut impl Write,
+    project: &str,
+    caps: &Capabilities,
+    apply_needed: bool,
+) -> Result<()> {
+    let on_off = |value: bool| if value { "Enabled" } else { "Disabled" };
+    writeln!(out, "Project              {project}")?;
+    writeln!(out, "Preset               {}", caps.preset_label())?;
+    writeln!(out, "Network              {}", value_name(caps.network)?)?;
+    writeln!(out, "IPC                  {}", value_name(caps.ipc)?)?;
+    writeln!(out, "GPU passthrough      {}", on_off(caps.gpu))?;
+    writeln!(out, "Host GUI (X11/Wayl.) {}", on_off(caps.gui))?;
+    writeln!(out, "Virtual GUI (VNC)    {}", on_off(caps.virtual_gui))?;
+    writeln!(out, "Host audio           {}", on_off(caps.audio))?;
+    writeln!(out, "USB bus (/dev/bus)   {}", on_off(caps.usb_bus))?;
+    writeln!(out, "Keep host groups     {}", on_off(caps.keep_groups))?;
+    writeln!(
+        out,
+        "SELinux confinement  {}",
+        on_off(caps.selinux_confinement)
+    )?;
+    if caps.ports.is_empty() {
+        writeln!(out, "Published ports      None")?;
+    } else {
+        let list: Vec<String> = caps
+            .ports
+            .iter()
+            .map(|(host, guest)| format!("127.0.0.1:{host}->{guest}"))
+            .collect();
+        writeln!(out, "Published ports      {}", list.join(", "))?;
+    }
+    writeln!(
+        out,
+        "Apply needed         {}",
+        if apply_needed { "Yes" } else { "No" }
+    )?;
+    Ok(())
 }

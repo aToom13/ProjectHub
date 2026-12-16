@@ -10,24 +10,40 @@ bin_dir="${HOME:?}/.local/bin"
 source_dir=
 mode=
 register=false
+use_static=false
+profile=
 while (($#)); do
     case "$1" in
         --source) mode=source ;;
         --release) mode=release ;;
         --codex) register=true ;;
+        --static) use_static=true ;;
+        --profile)
+            shift
+            (($#)) || fail 'Provide a profile after --profile.'
+            profile=$1
+            ;;
+        --profile=*) profile=${1#*=} ;;
         --bin-dir)
             shift
             (($#)) || fail 'Provide a directory after --bin-dir.'
             bin_dir=$1
             ;;
         -h|--help)
-            printf 'Usage: install.sh [--source | --release] [--bin-dir DIRECTORY] [--codex]\n'
+            printf 'Usage: install.sh [--source | --release] [--static] [--profile PROFILE] [--bin-dir DIRECTORY] [--codex]\n'
             exit 0
             ;;
         *) fail "Unknown option $1." ;;
     esac
     shift
 done
+
+if [[ -n "$profile" ]]; then
+    case "$profile" in
+        all|core|agent|web|gui|robotics) ;;
+        *) fail "Invalid --profile '$profile' (expected all, core, agent, web, gui, robotics)." ;;
+    esac
+fi
 
 if [[ -n ${BASH_SOURCE[0]:-} ]]; then
     script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
@@ -58,30 +74,52 @@ if [[ "$mode" == source ]]; then
 else
     [[ $(uname -m) == x86_64 ]] || fail 'The release supports x86-64 Linux. Use --source on this architecture.'
     command -v curl >/dev/null || fail 'Install curl to download the release.'
-    asset=phub-mcp-linux-x86_64
     release=https://github.com/aToom13/ProjectHub/releases/latest/download
-    for item in "$asset" "$asset.sha256"; do
+    download_verified_mcp() {
+        local target_asset=$1
         curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
-            --connect-timeout 10 --max-time 120 --output "$stage/$item" "$release/$item"
-    done
-    read -r checksum _ <"$stage/$asset.sha256"
-    [[ "$checksum" =~ ^[0-9a-fA-F]{64}$ ]] || fail 'Invalid release checksum.'
-    printf '%s  %s\n' "$checksum" "$stage/$asset" | sha256sum --check --status ||
-        fail 'Release checksum verification failed.'
-    install -m 755 -- "$stage/$asset" "$stage/phub-mcp"
+            --connect-timeout 10 --max-time 120 --max-filesize 4096 \
+            --output "$stage/$target_asset.sha256" "$release/$target_asset.sha256"
+        curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+            --connect-timeout 10 --max-time 120 --max-filesize 67108864 \
+            --output "$stage/$target_asset" "$release/$target_asset"
+        local checksum
+        read -r checksum _ <"$stage/$target_asset.sha256"
+        [[ "$checksum" =~ ^[0-9a-fA-F]{64}$ ]] || fail 'Invalid release checksum.'
+        printf '%s  %s\n' "$checksum" "$stage/$target_asset" | sha256sum --check --status ||
+            fail 'Release checksum verification failed.'
+        install -m 755 -- "$stage/$target_asset" "$stage/phub-mcp"
+    }
+    if "$use_static"; then
+        download_verified_mcp phub-mcp-linux-x86_64-musl
+        version=$("$stage/phub-mcp" --version) || fail 'The static release binary cannot run on this host.'
+    else
+        download_verified_mcp phub-mcp-linux-x86_64
+        if ! version=$("$stage/phub-mcp" --version 2>/dev/null); then
+            printf 'Host glibc is incompatible with phub-mcp-linux-x86_64; falling back to static musl build…\n'
+            download_verified_mcp phub-mcp-linux-x86_64-musl
+            version=$("$stage/phub-mcp" --version) || fail 'The static release binary cannot run on this host.'
+        fi
+    fi
 fi
 
-version=$("$stage/phub-mcp" --version)
+if [[ -z "${version:-}" ]]; then
+    version=$("$stage/phub-mcp" --version)
+fi
 [[ "$version" == 'phub '* ]] || fail 'The standalone binary did not identify itself as ProjectHub.'
 mv -fT -- "$stage/phub-mcp" "$destination"
 printf 'Installed %s at %s\n' "$version" "$destination"
 
 if "$register"; then
     command -v codex >/dev/null || fail 'Install Codex or add the standalone executable to your MCP client.'
+    local_args=("$destination")
+    if [[ -n "$profile" && "$profile" != all ]]; then
+        local_args+=(--profile "$profile")
+    fi
     if codex mcp get projecthub --json >/dev/null 2>&1; then
         printf 'The Codex entry projecthub already exists. Review it with codex mcp get projecthub.\n'
     else
-        codex mcp add projecthub -- "$destination"
+        codex mcp add projecthub -- "${local_args[@]}"
         printf 'Open a new Codex session to load ProjectHub.\n'
     fi
 fi

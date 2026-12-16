@@ -5,6 +5,7 @@ use std::{path::Path, time::Instant};
 use anyhow::{Context, Result, bail};
 use crossterm::event::{self, KeyCode, KeyModifiers};
 use projecthub_core::{
+    config::ProjectConfig,
     desktop_export::ExportedApp,
     error::CoreError,
     lifecycle::{Hub, ProjectSummary},
@@ -18,6 +19,7 @@ use super::{
     jobs::{Job, Jobs},
     overview::Overview,
     runtime::RuntimePanel,
+    security_form::SecurityModal,
     task_form::TaskForm,
 };
 use crate::{terminal_session::Session, workspace::Item};
@@ -124,6 +126,7 @@ pub(super) struct Dashboard {
     pub(super) confirm: Option<Confirmation>,
     pub(super) form: Option<Form>,
     pub(super) runtime: Option<RuntimePanel>,
+    pub(super) security: Option<SecurityModal>,
     pub(super) task_form: Option<TaskForm>,
     pub(super) message: Option<(bool, String)>,
     pub(super) refresh_error: Option<String>,
@@ -272,6 +275,16 @@ impl Dashboard {
                 Ok(entry) => self.submit(jobs, Job::Apps(entry)),
                 Err(err) => self.report(err),
             },
+            KeyCode::Char('x') if self.selected().is_some() => match self.resolve_selected(hub) {
+                Ok(entry) => match ProjectConfig::load(&entry.workspace_path) {
+                    Ok(config) => {
+                        self.security = Some(SecurityModal::open(entry, config.capabilities));
+                        self.message = None;
+                    }
+                    Err(err) => self.report(err),
+                },
+                Err(err) => self.report(err),
+            },
             KeyCode::Char('t') if self.selected().is_some() => match self.resolve_selected(hub) {
                 Ok(entry) => return MainKeyEffect::OpenTab(entry),
                 Err(err) => self.report(err),
@@ -365,6 +378,18 @@ impl Dashboard {
             }
             KeyCode::Char('s') if !panel.tasks => {
                 self.confirm = Some(Confirmation::new(Action::Stop, panel.entry.clone()))
+            }
+            KeyCode::Char('x') if !panel.tasks => {
+                match ProjectConfig::load(&panel.entry.workspace_path) {
+                    Ok(config) => {
+                        self.security = Some(SecurityModal::open(
+                            panel.entry.clone(),
+                            config.capabilities,
+                        ));
+                        self.message = None;
+                    }
+                    Err(err) => self.report(err),
+                }
             }
             _ => {}
         }

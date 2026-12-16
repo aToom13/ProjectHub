@@ -14,25 +14,82 @@ jobs:
       - uses: actions/checkout@v5
         with:
           persist-credentials: false
-      - run: rustup toolchain install 1.100.0 --profile minimal
-      - run: bash -n setup.sh MCP/install.sh crates/projecthub-core/src/*.sh crates/phub-cli/src/gui.sh
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools rpm
+      - run: |
+          rustup toolchain install 1.100.0 --profile minimal
+          rustup target add --toolchain 1.100.0 x86_64-unknown-linux-musl
+      - run: bash -n setup.sh MCP/install.sh packaging/deb/build-deb.sh crates/projecthub-core/src/*.sh crates/phub-cli/src/gui.sh
       - run: cargo +1.100.0 test --workspace --all-targets --locked
       - run: cargo +1.100.0 build --release --locked -p phub-cli -p phub-mcp
-      - name: Verify version and prepare release assets
+      - env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
+        run: cargo +1.100.0 build --release --locked --target x86_64-unknown-linux-musl -p phub-cli -p phub-mcp
+      - name: Verify versions and prepare release assets
         run: |
           set -euo pipefail
-          test "$(target/release/phub --version)" = "phub ${GITHUB_REF_NAME#v}"
-          test "$(target/release/phub -v)" = "phub ${GITHUB_REF_NAME#v}"
-          test "$(target/release/phub-mcp --version)" = "phub ${GITHUB_REF_NAME#v}"
+          version="${GITHUB_REF_NAME#v}"
+          test "$(target/release/phub --version)" = "phub ${version}"
+          test "$(target/release/phub -v)" = "phub ${version}"
+          test "$(target/release/phub-mcp --version)" = "phub ${version}"
+          test "$(target/x86_64-unknown-linux-musl/release/phub --version)" = "phub ${version}"
+          test "$(target/x86_64-unknown-linux-musl/release/phub-mcp --version)" = "phub ${version}"
+
+          mkdir -p dist
           install -Dm755 target/release/phub dist/phub-linux-x86_64
           install -Dm755 target/release/phub-mcp dist/phub-mcp-linux-x86_64
+          install -Dm755 target/x86_64-unknown-linux-musl/release/phub dist/phub-linux-x86_64-musl
+          install -Dm755 target/x86_64-unknown-linux-musl/release/phub-mcp dist/phub-mcp-linux-x86_64-musl
           cp setup.sh dist/setup.sh
           cp MCP/install.sh dist/setup-mcp.sh
-          cd dist
-          sha256sum phub-linux-x86_64 > phub-linux-x86_64.sha256
-          sha256sum phub-mcp-linux-x86_64 > phub-mcp-linux-x86_64.sha256
-          sha256sum --check phub-linux-x86_64.sha256
-          sha256sum --check phub-mcp-linux-x86_64.sha256
+
+          # Tarballs (glibc and static musl)
+          for variant in linux-x86_64 linux-x86_64-musl; do
+            pkg_dir="dist/projecthub-${version}-${variant}"
+            mkdir -p "$pkg_dir"
+            if [[ "$variant" == "linux-x86_64" ]]; then
+              install -Dm755 target/release/phub "$pkg_dir/phub"
+              install -Dm755 target/release/phub-mcp "$pkg_dir/phub-mcp"
+            else
+              install -Dm755 target/x86_64-unknown-linux-musl/release/phub "$pkg_dir/phub"
+              install -Dm755 target/x86_64-unknown-linux-musl/release/phub-mcp "$pkg_dir/phub-mcp"
+            fi
+            cp LICENSE README.md "$pkg_dir/"
+            tar -C dist -czf "dist/projecthub-${version}-${variant}.tar.gz" "projecthub-${version}-${variant}"
+            rm -rf "$pkg_dir"
+          done
+
+          # Debian .deb package
+          bash packaging/deb/build-deb.sh "${version}" amd64 \
+            target/release/phub target/release/phub-mcp \
+            "dist/projecthub_${version}_amd64.deb"
+
+          # Fedora/RHEL/openSUSE .rpm package
+          rpm_top=$(mktemp -d)
+          mkdir -p "$rpm_top"/{BUILD,RPMS,SOURCES,SPECS,SRPMS}
+          install -Dm755 target/x86_64-unknown-linux-musl/release/phub "$rpm_top/SOURCES/phub"
+          install -Dm755 target/x86_64-unknown-linux-musl/release/phub-mcp "$rpm_top/SOURCES/phub-mcp"
+          cp LICENSE README.md "$rpm_top/SOURCES/"
+          rpmbuild -bb --define "_topdir $rpm_top" --define "_version ${version}" packaging/rpm/projecthub.spec
+          cp "$rpm_top/RPMS/x86_64/"*.rpm "dist/projecthub-${version}-1.x86_64.rpm"
+          rm -rf "$rpm_top"
+
+          (
+            cd dist
+            for asset in \
+              phub-linux-x86_64 \
+              phub-mcp-linux-x86_64 \
+              phub-linux-x86_64-musl \
+              phub-mcp-linux-x86_64-musl \
+              "projecthub-${version}-linux-x86_64.tar.gz" \
+              "projecthub-${version}-linux-x86_64-musl.tar.gz" \
+              "projecthub_${version}_amd64.deb" \
+              "projecthub-${version}-1.x86_64.rpm"; do
+              sha256sum "$asset" > "${asset}.sha256"
+              sha256sum --check "${asset}.sha256"
+            done
+          )
       - name: Publish GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -41,6 +98,4 @@ jobs:
           if [[ "$GITHUB_REF_NAME" == *-* ]]; then
             options+=(--prerelease)
           fi
-          gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes "${options[@]}" \
-            dist/phub-linux-x86_64 dist/phub-linux-x86_64.sha256 dist/setup.sh \
-            dist/phub-mcp-linux-x86_64 dist/phub-mcp-linux-x86_64.sha256 dist/setup-mcp.sh
+          gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes "${options[@]}" dist/*

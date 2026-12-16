@@ -1,4 +1,4 @@
-//! Verify MCP initialization, tool discovery, and all 53 tools/call handlers over stdio.
+//! Verify MCP initialization, tool discovery, profile filtering, and all 56 tools/call handlers over stdio.
 
 use std::{
     collections::BTreeSet,
@@ -74,8 +74,17 @@ struct McpClient {
 
 impl McpClient {
     fn spawn(sandbox: &TempSandbox, wayland_display: &str) -> Self {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_phub"))
-            .arg("mcp")
+        Self::spawn_with(sandbox, wayland_display, &["mcp"], &[])
+    }
+
+    fn spawn_with(
+        sandbox: &TempSandbox,
+        wayland_display: &str,
+        args: &[&str],
+        extra_env: &[(&str, &str)],
+    ) -> Self {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_phub"));
+        cmd.args(args)
             .env_clear()
             .env("HOME", &sandbox.home)
             .env("PROJECTHUB_DATA_DIR", &sandbox.data)
@@ -87,9 +96,11 @@ impl McpClient {
             .kill_on_drop(true)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("spawn phub mcp");
+            .stderr(Stdio::null());
+        for (key, value) in extra_env {
+            cmd.env(key, value);
+        }
+        let mut child = cmd.spawn().expect("spawn phub mcp");
         let stdin = child.stdin.take().expect("take mcp stdin");
         let stdout = BufReader::new(child.stdout.take().expect("take mcp stdout")).lines();
         Self {
@@ -223,13 +234,20 @@ fn write_stub(dir: &Path, name: &str, body: &str) {
 }
 
 #[tokio::test]
-async fn discovers_and_calls_all_53_projecthub_tools_over_stdio() {
+async fn discovers_and_calls_all_56_projecthub_tools_over_stdio() {
     tokio::time::timeout(Duration::from_secs(20), async {
         let sandbox = TempSandbox::new();
         write_stub(&sandbox.bin_dir, "id", "echo phubtest");
         let ws_alpha = sandbox.root.join("ws-alpha");
         let ws_beta = sandbox.root.join("ws-beta");
+        let ws_gamma = sandbox.root.join("ws-gamma");
         fs::create_dir_all(&ws_beta).expect("create beta workspace");
+        fs::create_dir_all(ws_gamma.join(".devcontainer")).expect("create gamma devcontainer");
+        fs::write(
+            ws_gamma.join(".devcontainer/devcontainer.json"),
+            "// test\n{ \"name\": \"GammaStack\", \"image\": \"docker.io/library/ubuntu:24.04\", \"forwardPorts\": [18080] }\n",
+        )
+        .expect("write devcontainer");
 
         let pw_file = sandbox.root.join("root-password.txt");
         fs::write(&pw_file, "secret-pass\n").expect("write password file");
@@ -239,12 +257,12 @@ async fn discovers_and_calls_all_53_projecthub_tools_over_stdio() {
         client.initialize().await;
 
         let tools = client.list_tools().await;
-        assert_eq!(tools.len(), 53, "expected exactly 53 MCP tools");
+        assert_eq!(tools.len(), 56, "expected exactly 56 MCP tools");
         let listed: BTreeSet<String> = tools
             .iter()
             .map(|tool| tool["name"].as_str().expect("tool name").to_owned())
             .collect();
-        assert_eq!(listed.len(), 53);
+        assert_eq!(listed.len(), 56);
 
         let mut called = BTreeSet::new();
 
@@ -726,7 +744,50 @@ async fn discovers_and_calls_all_53_projecthub_tools_over_stdio() {
             .await;
         assert_invalid_params(&bad_gui_proj, "gui_start");
 
-        // 52-53: Clean & delete confirmation guards
+        // 52-54: Security controls & external config import
+        let res = client
+            .call_tool(
+                "get_project_security",
+                json!({"project": "beta"}),
+                &mut called,
+            )
+            .await;
+        assert_tool_ok(&res, "get_project_security");
+        assert_eq!(res["result"]["structuredContent"]["preset"], "isolated");
+        assert_eq!(
+            res["result"]["structuredContent"]["capabilities"]["network"],
+            "isolated"
+        );
+
+        let res = client
+            .call_tool(
+                "update_project_security",
+                json!({"project": "beta", "gpu": true, "network": "host"}),
+                &mut called,
+            )
+            .await;
+        assert_tool_ok(&res, "update_project_security");
+        assert_eq!(
+            res["result"]["structuredContent"]["capabilities"]["gpu"],
+            true
+        );
+        assert_eq!(
+            res["result"]["structuredContent"]["capabilities"]["network"],
+            "host"
+        );
+
+        let res = client
+            .call_tool(
+                "import_external_config",
+                json!({"path": ws_gamma, "source": "auto", "name": "gamma"}),
+                &mut called,
+            )
+            .await;
+        assert_tool_ok(&res, "import_external_config");
+        assert_eq!(res["result"]["structuredContent"]["project"], "gamma");
+        assert_eq!(res["result"]["structuredContent"]["source"], "devcontainer");
+
+        // 55-56: Clean & delete confirmation guards
         let res = client
             .call_tool(
                 "clean_project",
@@ -751,7 +812,65 @@ async fn discovers_and_calls_all_53_projecthub_tools_over_stdio() {
         client.close().await;
     })
     .await
-    .expect("53-tool MCP stdio suite must finish");
+    .expect("56-tool MCP stdio suite must finish");
+}
+
+#[tokio::test]
+async fn mcp_profiles_and_tools_allowlist_reduce_exposed_tools_over_stdio() {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let sandbox = TempSandbox::new();
+
+        // --profile core => 12 tools, rejects disallowed tools
+        let mut core = McpClient::spawn_with(&sandbox, "", &["mcp", "--profile", "core"], &[]);
+        core.initialize().await;
+        let core_tools = core.list_tools().await;
+        assert_eq!(core_tools.len(), 12, "core profile must expose 12 tools");
+        let mut dummy = BTreeSet::new();
+        let blocked = core
+            .call_tool("gui_screenshot", json!({"project": "missing"}), &mut dummy)
+            .await;
+        assert!(
+            blocked.get("error").is_some(),
+            "disallowed tool should return JSON-RPC error: {blocked}"
+        );
+        core.close().await;
+
+        // --profile agent => 19 tools
+        let mut agent = McpClient::spawn_with(&sandbox, "", &["mcp", "--profile", "agent"], &[]);
+        agent.initialize().await;
+        assert_eq!(agent.list_tools().await.len(), 19);
+        agent.close().await;
+
+        // PROJECTHUB_MCP_PROFILE=core env fallback => 12 tools
+        let mut env_core = McpClient::spawn_with(
+            &sandbox,
+            "",
+            &["mcp"],
+            &[("PROJECTHUB_MCP_PROFILE", "core")],
+        );
+        env_core.initialize().await;
+        assert_eq!(env_core.list_tools().await.len(), 12);
+        env_core.close().await;
+
+        // --tools explicit allowlist => exact 2 tools
+        let mut allow = McpClient::spawn_with(
+            &sandbox,
+            "",
+            &["mcp", "--tools", "list_projects,get_project_security"],
+            &[],
+        );
+        allow.initialize().await;
+        let names: Vec<String> = allow
+            .list_tools()
+            .await
+            .into_iter()
+            .map(|t| t["name"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(names, vec!["get_project_security", "list_projects"]);
+        allow.close().await;
+    })
+    .await
+    .expect("MCP profile filtering stdio suite must finish");
 }
 
 #[tokio::test]

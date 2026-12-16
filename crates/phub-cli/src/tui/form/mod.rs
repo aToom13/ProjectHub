@@ -1,7 +1,7 @@
 //! Project registration, software selection, and terminal preferences.
 
 mod sources;
-mod widgets;
+pub(super) mod widgets;
 
 use std::{
     env, fs, io,
@@ -13,7 +13,10 @@ use std::{
 use anyhow::{Context, Result, bail};
 use crossterm::event::{KeyCode, KeyEvent};
 use projecthub_core::{
-    config::{Access, CONFIG_FILE, ProjectConfig, validate_name},
+    config::{CONFIG_FILE, Capabilities, ProjectConfig, validate_name},
+    import_config::{
+        detect_compose_file, detect_devcontainer_file, import_compose, import_devcontainer,
+    },
     lifecycle::{Hub, RegisterOptions},
     provisioning::{Base, Package, Provisioning},
     registry::ProjectEntry,
@@ -28,19 +31,20 @@ use zeroize::Zeroizing;
 
 pub(super) use self::widgets::Field;
 use self::{
-    sources::{ACCESS, IMAGE_FILTERS, PACKAGE_FILTERS, Source, selectable_local_image},
+    sources::{IMAGE_FILTERS, PACKAGE_FILTERS, Source, selectable_local_image},
     widgets::{
         Picker, active, base, footer, muted, picker_body, picker_detail, picker_header,
         render_field, render_picker,
     },
 };
-use super::{SURFACE, WARNING, terminal_form::TerminalForm};
+use super::{SURFACE, WARNING, security_form::SecurityForm, terminal_form::TerminalForm};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
     Workspace,
     Image,
     Packages,
+    Security,
     Terminal,
 }
 
@@ -50,6 +54,7 @@ impl Page {
             Self::Workspace => "Workspace",
             Self::Image => "Image",
             Self::Packages => "Software",
+            Self::Security => "Security",
             Self::Terminal => "Terminal",
         }
     }
@@ -66,7 +71,6 @@ enum WorkspaceKind {
 enum ImageFocus {
     List,
     Reference,
-    Access,
 }
 
 pub(super) struct Form {
@@ -78,7 +82,7 @@ pub(super) struct Form {
     sources: Vec<Source>,
     local_images_rx: Option<Receiver<Result<Vec<String>>>>,
     source: usize,
-    access: usize,
+    security: SecurityForm,
     folder_focused: bool,
     image_focus: ImageFocus,
     page: Page,
@@ -125,7 +129,7 @@ impl Form {
             sources,
             local_images_rx,
             source: 0,
-            access: 0,
+            security: SecurityForm::new(Capabilities::default()),
             folder_focused: register,
             image_focus: ImageFocus::List,
             page: Page::Workspace,
@@ -200,15 +204,20 @@ impl Form {
             Page::Workspace => return true,
             Page::Image => Page::Workspace,
             Page::Packages => Page::Image,
+            Page::Security => {
+                if self.source().software_base().is_some() {
+                    Page::Packages
+                } else {
+                    Page::Image
+                }
+            }
             Page::Terminal if self.saved.is_some() => return true,
             Page::Terminal => {
                 self.terminal = None;
                 if self.kind == WorkspaceKind::Configured {
                     Page::Workspace
-                } else if self.source().software_base().is_some() {
-                    Page::Packages
                 } else {
-                    Page::Image
+                    Page::Security
                 }
             }
         };
@@ -265,8 +274,14 @@ impl Form {
                     _ => self.workspace_field().key(key),
                 }
             }
-            Page::Image => self.image_key(hub, key)?,
-            Page::Packages => self.package_key(hub, key)?,
+            Page::Image => self.image_key(key)?,
+            Page::Packages => self.package_key(key)?,
+            Page::Security => {
+                self.error = None;
+                if self.security.key(key) {
+                    self.open_terminal(hub)?;
+                }
+            }
             Page::Terminal => {
                 self.error = None;
                 if self
@@ -347,7 +362,49 @@ impl Form {
         }
         self.name = Field::default();
         self.name.insert(&name);
+        self.refresh_detected_imports(&path);
         Ok(())
+    }
+
+    fn refresh_detected_imports(&mut self, path: &Path) {
+        self.sources.retain(|source| {
+            !matches!(
+                source,
+                Source::ImportCompose { .. } | Source::ImportDevContainer { .. }
+            )
+        });
+        self.source = 0;
+        if self.kind != WorkspaceKind::Existing {
+            return;
+        }
+        let mut detected = Vec::new();
+        if let Some(compose) = detect_compose_file(path) {
+            let file_name = compose
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("compose.yaml");
+            detected.push(Source::ImportCompose {
+                label: format!("Import Compose ({file_name})"),
+                path: compose,
+            });
+        }
+        if let Some(devcontainer) = detect_devcontainer_file(path) {
+            let file_name = devcontainer
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("devcontainer.json");
+            detected.push(Source::ImportDevContainer {
+                label: format!("Import Dev Container ({file_name})"),
+                path: devcontainer,
+            });
+        }
+        if !detected.is_empty() {
+            for (offset, item) in detected.into_iter().enumerate() {
+                self.sources.insert(offset, item);
+            }
+            self.image_picker.filter = 0;
+            self.image_picker.select(0);
+        }
     }
 
     fn source(&self) -> &Source {
@@ -372,7 +429,7 @@ impl Form {
             .collect()
     }
 
-    fn image_key(&mut self, hub: &Hub, key: KeyEvent) -> Result<()> {
+    fn image_key(&mut self, key: KeyEvent) -> Result<()> {
         self.error = None;
         let rows = self.image_rows();
         if self.image_focus == ImageFocus::List
@@ -383,22 +440,11 @@ impl Form {
         let candidate = rows.get(self.image_picker.selected()).copied();
         let needs_reference = candidate.is_some_and(|index| self.sources[index].asks_for_image());
         match key.code {
-            KeyCode::Tab | KeyCode::BackTab => {
-                let fields: &[ImageFocus] = if needs_reference {
-                    &[ImageFocus::List, ImageFocus::Reference, ImageFocus::Access]
-                } else {
-                    &[ImageFocus::List, ImageFocus::Access]
+            KeyCode::Tab | KeyCode::BackTab if needs_reference => {
+                self.image_focus = match self.image_focus {
+                    ImageFocus::List => ImageFocus::Reference,
+                    ImageFocus::Reference => ImageFocus::List,
                 };
-                let index = fields
-                    .iter()
-                    .position(|&field| field == self.image_focus)
-                    .unwrap_or(0);
-                let direction = if key.code == KeyCode::Tab {
-                    1
-                } else {
-                    fields.len() - 1
-                };
-                self.image_focus = fields[(index + direction) % fields.len()];
             }
             KeyCode::Enter => {
                 let index = candidate.context("Select an image or change the filter.")?;
@@ -417,17 +463,39 @@ impl Form {
                     self.excluded_defaults.clear();
                     self.package_picker = Picker::default();
                 }
-                if self.source().software_base().is_some() {
-                    self.page = Page::Packages;
-                } else {
-                    self.open_terminal(hub)?;
+                match self.source() {
+                    Source::ImportCompose { path: file, .. } => {
+                        let ws = self.workspace();
+                        let name = self.name.value.trim();
+                        let report = import_compose(
+                            &ws,
+                            Some(file.as_path()),
+                            (!name.is_empty()).then_some(name),
+                            None,
+                        )?;
+                        self.security = SecurityForm::new(report.config.capabilities);
+                        self.page = Page::Security;
+                    }
+                    Source::ImportDevContainer { path: file, .. } => {
+                        let ws = self.workspace();
+                        let name = self.name.value.trim();
+                        let report = import_devcontainer(
+                            &ws,
+                            Some(file.as_path()),
+                            (!name.is_empty()).then_some(name),
+                        )?;
+                        self.security = SecurityForm::new(report.config.capabilities);
+                        self.page = Page::Security;
+                    }
+                    _ if self.source().software_base().is_some() => {
+                        self.security = SecurityForm::new(Capabilities::default());
+                        self.page = Page::Packages;
+                    }
+                    _ => {
+                        self.security = SecurityForm::new(Capabilities::default());
+                        self.page = Page::Security;
+                    }
                 }
-            }
-            KeyCode::Left if self.image_focus == ImageFocus::Access => {
-                self.access = (self.access + ACCESS.len() - 1) % ACCESS.len()
-            }
-            KeyCode::Right if self.image_focus == ImageFocus::Access => {
-                self.access = (self.access + 1) % ACCESS.len()
             }
             _ if self.image_focus == ImageFocus::Reference => self.image.key(key),
             _ => {}
@@ -463,7 +531,7 @@ impl Form {
         package.unavailable_reason(self.source().software_base(), &self.software)
     }
 
-    fn package_key(&mut self, hub: &Hub, key: KeyEvent) -> Result<()> {
+    fn package_key(&mut self, key: KeyEvent) -> Result<()> {
         self.error = None;
         let rows = self.package_rows();
         let navigation = if self.package_picker.searching {
@@ -482,7 +550,7 @@ impl Form {
             return Ok(());
         }
         match key.code {
-            KeyCode::Enter => self.open_terminal(hub)?,
+            KeyCode::Enter => self.page = Page::Security,
             KeyCode::Char(' ') => {
                 let index = self.package_picker.selected();
                 if let Some(&package) = rows.get(index) {
@@ -535,10 +603,27 @@ impl Form {
         }
         let name = self.name.value.trim();
         let mut options = RegisterOptions {
-            access: [None, Some(Access::Isolated), Some(Access::PrivateGui)][self.access],
+            capabilities: Some(self.security.capabilities().clone()),
             ..RegisterOptions::default()
         };
         match self.source() {
+            Source::ImportCompose { path: file, .. } => {
+                let report = import_compose(
+                    &path,
+                    Some(file.as_path()),
+                    (!name.is_empty()).then_some(name),
+                    None,
+                )?;
+                return Ok(hub.init_imported(&path, &report, &options, notify)?);
+            }
+            Source::ImportDevContainer { path: file, .. } => {
+                let report = import_devcontainer(
+                    &path,
+                    Some(file.as_path()),
+                    (!name.is_empty()).then_some(name),
+                )?;
+                return Ok(hub.init_imported(&path, &report, &options, notify)?);
+            }
             Source::Template { name, .. } => options.template = Some(name),
             Source::Local(image) => options.image = Some(image),
             source if source.asks_for_image() => options.image = Some(self.image.value.trim()),
@@ -617,10 +702,18 @@ impl Form {
         };
         let pages: &[Page] = if kind == Some(WorkspaceKind::Configured) {
             &[Page::Workspace, Page::Terminal]
-        } else if self.page == Page::Terminal && self.source().software_base().is_none() {
-            &[Page::Workspace, Page::Image, Page::Terminal]
+        } else if self.source().software_base().is_none()
+            && !matches!(self.page, Page::Workspace | Page::Image)
+        {
+            &[Page::Workspace, Page::Image, Page::Security, Page::Terminal]
         } else {
-            &[Page::Workspace, Page::Image, Page::Packages, Page::Terminal]
+            &[
+                Page::Workspace,
+                Page::Image,
+                Page::Packages,
+                Page::Security,
+                Page::Terminal,
+            ]
         };
         let [heading, steps, body] = Layout::vertical([
             Constraint::Length(1),
@@ -665,6 +758,10 @@ impl Form {
             Page::Workspace => self.render_workspace(frame, body, kind),
             Page::Image => self.render_images(frame, body),
             Page::Packages => self.render_packages(frame, body),
+            Page::Security => {
+                self.security
+                    .render(frame, body, "Enter Continue", self.error.as_deref());
+            }
             Page::Terminal => {
                 if let Some(terminal) = &self.terminal {
                     let detail = if kind == Some(WorkspaceKind::Configured) {
@@ -754,12 +851,11 @@ impl Form {
             .get(self.image_picker.selected())
             .map(|&index| &self.sources[index]);
         let custom = source.is_some_and(Source::asks_for_image);
-        let [filters, search, body, reference, access, controls] = Layout::vertical([
+        let [filters, search, body, reference, controls] = Layout::vertical([
             Constraint::Length(1),
             Constraint::Length(1),
             Constraint::Min(1),
             Constraint::Length(u16::from(custom)),
-            Constraint::Length(1),
             Constraint::Length(if area.width >= 70 || area.height <= 6 {
                 1
             } else {
@@ -789,15 +885,7 @@ impl Form {
             ]))
         });
         let mut lines = Vec::new();
-        if self.image_focus == ImageFocus::Access {
-            let description = [
-                "Use the template's defaults. Stock images share the host network and desktop.",
-                "Use private networking and IPC. Run without host desktop or device forwarding.",
-                "Use private networking and a separate screen for graphical apps.",
-            ][self.access];
-            lines.push(Line::styled(ACCESS[self.access], active()));
-            lines.push(Line::styled(description, muted()));
-        } else if let Some(source) = source {
+        if let Some(source) = source {
             lines.push(Line::styled(source.display(), active()));
             lines.push(Line::styled(source.description(), muted()));
             if let Some(reference) = source.reference() {
@@ -816,16 +904,6 @@ impl Form {
                 "Registry/name:tag",
             );
         }
-        frame.render_widget(
-            Paragraph::new(format!("Access  ‹ {} ›", ACCESS[self.access])).style(
-                if self.image_focus == ImageFocus::Access {
-                    active().bg(SURFACE)
-                } else {
-                    base()
-                },
-            ),
-            access,
-        );
         if self.image_picker.searching {
             footer(frame, controls, "Enter Finish search", "Esc Return to list");
         } else if catalog_focused {
@@ -1008,11 +1086,41 @@ mod tests {
         .unwrap();
         let mut form = Form::new(&hub, false, None);
         let mut terminal = Terminal::new(TestBackend::new(24, 8)).unwrap();
-        for page in [Page::Workspace, Page::Image, Page::Packages] {
+        for page in [Page::Workspace, Page::Image, Page::Packages, Page::Security] {
             form.page = page;
             terminal
                 .draw(|frame| form.render(frame, frame.area()))
                 .unwrap();
         }
+    }
+
+    #[test]
+    fn wizard_defaults_to_isolated_and_detects_compose_and_devcontainer() {
+        let dir = crate::tui::tests::TestDir::new("wizard-import");
+        let ws = dir.path().join("ws");
+        fs::create_dir_all(ws.join(".devcontainer")).unwrap();
+        fs::write(
+            ws.join("compose.yaml"),
+            "services:\n  app:\n    image: alpine\n",
+        )
+        .unwrap();
+        fs::write(
+            ws.join(".devcontainer/devcontainer.json"),
+            "{ \"image\": \"ubuntu:24.04\" }\n",
+        )
+        .unwrap();
+
+        let hub = Hub::with_runner(
+            projecthub_core::runner::SystemRunner,
+            dir.path(),
+            &dir.path().join("data"),
+        )
+        .unwrap();
+        let mut form = Form::new(&hub, true, None);
+        assert_eq!(form.security.capabilities().preset_label(), "isolated");
+        form.path.insert(&ws.to_string_lossy());
+        form.prepare_workspace().unwrap();
+        assert!(matches!(form.sources[0], Source::ImportCompose { .. }));
+        assert!(matches!(form.sources[1], Source::ImportDevContainer { .. }));
     }
 }

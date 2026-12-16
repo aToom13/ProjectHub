@@ -2,9 +2,9 @@
 
 use std::path::{Path, PathBuf};
 
-use clap::{Args, Parser, Subcommand, ValueEnum};
+use clap::{ArgAction, Args, Parser, Subcommand, ValueEnum};
 use projecthub_core::{
-    config::Access,
+    config::{Access, IpcMode, NetworkMode, SecurityPatch},
     ide::Editor,
     lifecycle::RegisterOptions,
     provisioning::{Base, Package, Provisioning},
@@ -13,6 +13,7 @@ use rmcp::schemars;
 
 use crate::{
     DASHBOARD_APP, DASHBOARD_SHELL,
+    mcp::McpProfile,
     project_options::{
         LocalOptions, ShellOptions, base_parser, default_package_parser, package_parser,
     },
@@ -60,6 +61,27 @@ pub(crate) enum Command {
         name: Option<String>,
         #[command(flatten)]
         source: Source,
+        /// Import an existing Docker/Podman Compose file into projecthub.yaml
+        #[arg(
+            long,
+            num_args = 0..=1,
+            default_missing_value = "",
+            value_name = "FILE",
+            conflicts_with = "from_devcontainer"
+        )]
+        from_compose: Option<String>,
+        /// Primary Compose service to map to the main project environment
+        #[arg(long, requires = "from_compose")]
+        service: Option<String>,
+        /// Import an existing .devcontainer/devcontainer.json into projecthub.yaml
+        #[arg(
+            long,
+            num_args = 0..=1,
+            default_missing_value = "",
+            value_name = "FILE",
+            conflicts_with = "from_compose"
+        )]
+        from_devcontainer: Option<String>,
         /// Start the container and run setup immediately
         #[arg(long)]
         start: bool,
@@ -238,6 +260,16 @@ pub(crate) enum Command {
         #[command(flatten)]
         settings: LocalOptions,
     },
+    /// Inspect or update the project's container isolation and security capabilities
+    Security {
+        #[command(flatten)]
+        target: Target,
+        #[command(flatten)]
+        patch: SecurityPatchArgs,
+        /// Print JSON instead of a formatted summary
+        #[arg(long)]
+        json: bool,
+    },
     /// Manage the project's background applications
     App {
         #[command(subcommand)]
@@ -265,7 +297,14 @@ pub(crate) enum Command {
         yes: bool,
     },
     /// Serve ProjectHub tools to a local MCP client over standard input and output
-    Mcp,
+    Mcp {
+        /// Predefined tool profile to expose (or set PROJECTHUB_MCP_PROFILE)
+        #[arg(long, value_enum)]
+        profile: Option<McpProfile>,
+        /// Comma-separated list of exact MCP tool names to expose
+        #[arg(long, value_delimiter = ',', value_name = "TOOL,...")]
+        tools: Option<Vec<String>>,
+    },
     /// Manage projects in the interactive dashboard
     Tui {
         /// Open a project shell immediately in this terminal
@@ -406,29 +445,173 @@ pub(crate) struct Source {
     /// Omit a default catalog package (repeatable)
     #[arg(long = "skip-package", value_parser = default_package_parser())]
     excluded_defaults: Vec<Package>,
-    /// Host network/desktop, isolated network, or a private GUI (for new YAML)
+    #[command(flatten)]
+    pub(crate) security: SecurityPatchArgs,
+}
+
+#[derive(Args, Default, Clone)]
+pub(crate) struct SecurityPatchArgs {
+    /// Preset access mode (isolated, private-gui, host)
     #[arg(long, value_enum)]
-    access: Option<ProjectAccess>,
+    pub(crate) access: Option<ProjectAccess>,
+    /// Container network namespace mode
+    #[arg(long, value_enum)]
+    pub(crate) network: Option<CliNetworkMode>,
+    /// Container IPC namespace mode
+    #[arg(long, value_enum)]
+    pub(crate) ipc: Option<CliIpcMode>,
+    /// Enable host GPU device passthrough (/dev/dri / Nvidia)
+    #[arg(long, action = ArgAction::SetTrue, conflicts_with = "no_gpu")]
+    pub(crate) gpu: bool,
+    /// Disable host GPU device passthrough
+    #[arg(long = "no-gpu", action = ArgAction::SetTrue, conflicts_with = "gpu")]
+    pub(crate) no_gpu: bool,
+    /// Enable host GUI (X11/Wayland) socket forwarding
+    #[arg(long, action = ArgAction::SetTrue, conflicts_with = "no_gui")]
+    pub(crate) gui: bool,
+    /// Disable host GUI socket forwarding
+    #[arg(long = "no-gui", action = ArgAction::SetTrue, conflicts_with = "gui")]
+    pub(crate) no_gui: bool,
+    /// Enable isolated virtual display (Xvfb/Wayland + VNC)
+    #[arg(long = "virtual-gui", action = ArgAction::SetTrue, conflicts_with = "no_virtual_gui")]
+    pub(crate) virtual_gui: bool,
+    /// Disable isolated virtual display
+    #[arg(long = "no-virtual-gui", action = ArgAction::SetTrue, conflicts_with = "virtual_gui")]
+    pub(crate) no_virtual_gui: bool,
+    /// Enable host PipeWire/PulseAudio socket forwarding
+    #[arg(long, action = ArgAction::SetTrue, conflicts_with = "no_audio")]
+    pub(crate) audio: bool,
+    /// Disable host audio socket forwarding
+    #[arg(long = "no-audio", action = ArgAction::SetTrue, conflicts_with = "audio")]
+    pub(crate) no_audio: bool,
+    /// Enable /dev/bus/usb passthrough for USB discovery
+    #[arg(long = "usb-bus", action = ArgAction::SetTrue, conflicts_with = "no_usb_bus")]
+    pub(crate) usb_bus: bool,
+    /// Disable /dev/bus/usb passthrough
+    #[arg(long = "no-usb-bus", action = ArgAction::SetTrue, conflicts_with = "usb_bus")]
+    pub(crate) no_usb_bus: bool,
+    /// Retain host supplementary groups (--group-add=keep-groups)
+    #[arg(long = "keep-groups", action = ArgAction::SetTrue, conflicts_with = "no_keep_groups")]
+    pub(crate) keep_groups: bool,
+    /// Drop unnecessary host supplementary groups
+    #[arg(long = "no-keep-groups", action = ArgAction::SetTrue, conflicts_with = "keep_groups")]
+    pub(crate) no_keep_groups: bool,
+    /// Keep SELinux/AppArmor container confinement enabled
+    #[arg(long = "selinux-confinement", action = ArgAction::SetTrue, conflicts_with = "no_selinux_confinement")]
+    pub(crate) selinux_confinement: bool,
+    /// Disable SELinux label confinement (--security-opt label=disable)
+    #[arg(long = "no-selinux-confinement", action = ArgAction::SetTrue, conflicts_with = "selinux_confinement")]
+    pub(crate) no_selinux_confinement: bool,
+}
+
+fn opt_bool(on: bool, off: bool) -> Option<bool> {
+    match (on, off) {
+        (true, false) => Some(true),
+        (false, true) => Some(false),
+        _ => None,
+    }
+}
+
+impl SecurityPatchArgs {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.access.is_none()
+            && self.network.is_none()
+            && self.ipc.is_none()
+            && !self.gpu
+            && !self.no_gpu
+            && !self.gui
+            && !self.no_gui
+            && !self.virtual_gui
+            && !self.no_virtual_gui
+            && !self.audio
+            && !self.no_audio
+            && !self.usb_bus
+            && !self.no_usb_bus
+            && !self.keep_groups
+            && !self.no_keep_groups
+            && !self.selinux_confinement
+            && !self.no_selinux_confinement
+    }
+
+    pub(crate) fn to_patch(&self) -> SecurityPatch {
+        SecurityPatch {
+            access: self.access.map(Access::from),
+            network: self.network.map(NetworkMode::from),
+            ipc: self.ipc.map(IpcMode::from),
+            gpu: opt_bool(self.gpu, self.no_gpu),
+            gui: opt_bool(self.gui, self.no_gui),
+            virtual_gui: opt_bool(self.virtual_gui, self.no_virtual_gui),
+            audio: opt_bool(self.audio, self.no_audio),
+            usb_bus: opt_bool(self.usb_bus, self.no_usb_bus),
+            keep_groups: opt_bool(self.keep_groups, self.no_keep_groups),
+            selinux_confinement: opt_bool(self.selinux_confinement, self.no_selinux_confinement),
+        }
+    }
 }
 
 #[derive(Clone, Copy, ValueEnum)]
 pub(crate) enum ProjectAccess {
-    Host,
     Isolated,
     PrivateGui,
+    Host,
+}
+
+impl From<ProjectAccess> for Access {
+    fn from(value: ProjectAccess) -> Self {
+        match value {
+            ProjectAccess::Host => Self::Host,
+            ProjectAccess::Isolated => Self::Isolated,
+            ProjectAccess::PrivateGui => Self::PrivateGui,
+        }
+    }
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+pub(crate) enum CliNetworkMode {
+    Isolated,
+    Host,
+}
+
+impl From<CliNetworkMode> for NetworkMode {
+    fn from(value: CliNetworkMode) -> Self {
+        match value {
+            CliNetworkMode::Isolated => Self::Isolated,
+            CliNetworkMode::Host => Self::Host,
+        }
+    }
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+pub(crate) enum CliIpcMode {
+    Private,
+    Host,
+}
+
+impl From<CliIpcMode> for IpcMode {
+    fn from(value: CliIpcMode) -> Self {
+        match value {
+            CliIpcMode::Private => Self::Private,
+            CliIpcMode::Host => Self::Host,
+        }
+    }
 }
 
 impl Source {
     pub(crate) fn options(&self) -> RegisterOptions<'_> {
+        let access = self.security.access.map(Access::from);
+        let capabilities = if self.security.is_empty() {
+            None
+        } else {
+            let mut caps = access.map(Access::capabilities).unwrap_or_default();
+            caps.apply_patch(&self.security.to_patch());
+            Some(caps)
+        };
         RegisterOptions {
             template: self.template.as_deref(),
             image: self.image.as_deref(),
             start: false,
-            access: self.access.map(|access| match access {
-                ProjectAccess::Host => Access::Host,
-                ProjectAccess::Isolated => Access::Isolated,
-                ProjectAccess::PrivateGui => Access::PrivateGui,
-            }),
+            access,
+            capabilities,
             refresh_identity: false,
         }
     }

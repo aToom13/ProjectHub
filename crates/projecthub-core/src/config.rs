@@ -77,7 +77,7 @@ pub(crate) fn edit_config(
 }
 
 /// Declarative environment configuration.
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProjectConfig {
     /// Configuration schema version.
@@ -119,7 +119,7 @@ pub struct ProjectConfig {
 }
 
 /// A Containerfile build rooted in the project workspace.
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Build {
     /// Build context relative to the project directory.
@@ -132,7 +132,7 @@ pub struct Build {
 }
 
 /// Configuration for one Podman sidecar.
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Service {
     /// OCI image reference.
@@ -155,7 +155,7 @@ pub struct Service {
 }
 
 /// Workspace mount options.
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Workspace {
     /// Absolute mount target inside the container.
@@ -170,8 +170,8 @@ impl Default for Workspace {
     }
 }
 
-/// Optional host integrations.
-#[derive(Debug, Deserialize, Serialize)]
+/// Optional host integrations and container confinement settings.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
 pub struct Capabilities {
     /// Pass through graphics devices.
@@ -193,35 +193,45 @@ pub struct Capabilities {
     pub ports: BTreeMap<u16, u16>,
     /// Select the container IPC namespace.
     pub ipc: IpcMode,
+    /// Inherit host supplementary groups (automatically enabled when GPU/devices/USB bus are requested).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub keep_groups: bool,
+    /// Keep SELinux container labeling active instead of passing `--security-opt label=disable`.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub selinux_confinement: bool,
 }
 
 /// Network namespace selection.
-#[derive(Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(
+    Debug, Default, Clone, Copy, Deserialize, Serialize, PartialEq, Eq, schemars::JsonSchema,
+)]
 #[serde(rename_all = "lowercase")]
 pub enum NetworkMode {
     /// Share the host network namespace.
-    #[default]
     Host,
     /// Use Podman's isolated rootless network.
+    #[default]
     Isolated,
 }
 
 /// IPC namespace selection.
-#[derive(Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(
+    Debug, Default, Clone, Copy, Deserialize, Serialize, PartialEq, Eq, schemars::JsonSchema,
+)]
 #[serde(rename_all = "lowercase")]
 pub enum IpcMode {
     /// Share the host IPC namespace.
-    #[default]
     Host,
     /// Provision a separate IPC namespace.
+    #[default]
     Private,
 }
 
 /// Network and desktop access for a new workspace.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 pub enum Access {
-    /// Share the host network, IPC, GPU, display and audio.
+    /// Share the host network, IPC, GPU, display, audio and supplementary groups.
     Host,
     /// Isolate networking and IPC and disable desktop and device forwarding.
     Isolated,
@@ -229,34 +239,167 @@ pub enum Access {
     PrivateGui,
 }
 
+/// Partial security and capability update applied to an existing workspace configuration.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct SecurityPatch {
+    /// Optional base preset applied before any explicit field overrides.
+    pub access: Option<Access>,
+    /// Override the container network namespace.
+    pub network: Option<NetworkMode>,
+    /// Override the container IPC namespace.
+    pub ipc: Option<IpcMode>,
+    /// Override host graphics device passthrough.
+    pub gpu: Option<bool>,
+    /// Override host X11 and Wayland socket forwarding.
+    pub gui: Option<bool>,
+    /// Override private headless GUI enablement.
+    pub virtual_gui: Option<bool>,
+    /// Override host PipeWire and PulseAudio socket forwarding.
+    pub audio: Option<bool>,
+    /// Override raw `/dev/bus/usb` binding.
+    pub usb_bus: Option<bool>,
+    /// Override `--group-add=keep-groups`.
+    pub keep_groups: Option<bool>,
+    /// Override SELinux container labeling confinement (`--security-opt label=disable` when false).
+    pub selinux_confinement: Option<bool>,
+}
+
 impl Access {
-    pub(crate) fn capabilities(self) -> Capabilities {
+    /// Expand an access preset into concrete capabilities.
+    pub fn capabilities(self) -> Capabilities {
         match self {
-            Self::Host => Capabilities::default(),
-            Self::Isolated | Self::PrivateGui => Capabilities {
-                gpu: false,
-                gui: false,
-                audio: false,
-                virtual_gui: self == Self::PrivateGui,
-                network: NetworkMode::Isolated,
-                ipc: IpcMode::Private,
+            Self::Isolated => Capabilities::default(),
+            Self::PrivateGui => Capabilities {
+                virtual_gui: true,
+                ..Capabilities::default()
+            },
+            Self::Host => Capabilities {
+                gpu: true,
+                gui: true,
+                audio: true,
+                network: NetworkMode::Host,
+                ipc: IpcMode::Host,
+                keep_groups: true,
                 ..Capabilities::default()
             },
         }
     }
 }
 
+impl Capabilities {
+    /// Apply a partial security update, preserving configured ports.
+    pub fn apply_patch(&mut self, patch: &SecurityPatch) {
+        if let Some(access) = patch.access {
+            let ports = std::mem::take(&mut self.ports);
+            *self = access.capabilities();
+            self.ports = ports;
+        }
+        if let Some(network) = patch.network {
+            self.network = network;
+        }
+        if let Some(ipc) = patch.ipc {
+            self.ipc = ipc;
+        }
+        if let Some(gpu) = patch.gpu {
+            self.gpu = gpu;
+        }
+        if let Some(gui) = patch.gui {
+            self.gui = gui;
+        }
+        if let Some(virtual_gui) = patch.virtual_gui {
+            self.virtual_gui = virtual_gui;
+        }
+        if let Some(audio) = patch.audio {
+            self.audio = audio;
+        }
+        if let Some(usb_bus) = patch.usb_bus {
+            self.usb_bus = usb_bus;
+        }
+        if let Some(keep_groups) = patch.keep_groups {
+            self.keep_groups = keep_groups;
+        }
+        if let Some(selinux_confinement) = patch.selinux_confinement {
+            self.selinux_confinement = selinux_confinement;
+        }
+    }
+
+    /// Return the preset name matching these capabilities (ignoring `ports`), or `"custom"`.
+    pub fn preset_label(&self) -> &'static str {
+        let mut normalized = self.clone();
+        normalized.ports.clear();
+        if normalized == Access::Isolated.capabilities() {
+            "isolated"
+        } else if normalized == Access::PrivateGui.capabilities() {
+            "private-gui"
+        } else if normalized == Access::Host.capabilities() {
+            "host"
+        } else {
+            "custom"
+        }
+    }
+
+    pub(crate) fn sync_to_yaml(&self, mapping: &yaml_edit::Mapping) -> Result<(), CoreError> {
+        if mapping.get("capabilities").is_none() {
+            mapping.set("capabilities", yaml_edit::YamlValue::mapping());
+        }
+        let capabilities = mapping
+            .get_mapping("capabilities")
+            .ok_or_else(|| invalid("capabilities must be an editable mapping"))?;
+        capabilities.set("gpu", self.gpu);
+        capabilities.set("gui", self.gui);
+        if self.virtual_gui {
+            capabilities.set("virtual_gui", true);
+        } else {
+            let _ = capabilities.remove("virtual_gui");
+        }
+        capabilities.set("audio", self.audio);
+        if self.usb_bus {
+            capabilities.set("usb_bus", true);
+        } else {
+            let _ = capabilities.remove("usb_bus");
+        }
+        capabilities.set(
+            "network",
+            match self.network {
+                NetworkMode::Host => "host",
+                NetworkMode::Isolated => "isolated",
+            },
+        );
+        capabilities.set(
+            "ipc",
+            match self.ipc {
+                IpcMode::Host => "host",
+                IpcMode::Private => "private",
+            },
+        );
+        if self.keep_groups {
+            capabilities.set("keep_groups", true);
+        } else {
+            let _ = capabilities.remove("keep_groups");
+        }
+        if self.selinux_confinement {
+            capabilities.set("selinux_confinement", true);
+        } else {
+            let _ = capabilities.remove("selinux_confinement");
+        }
+        Ok(())
+    }
+}
+
 impl Default for Capabilities {
     fn default() -> Self {
         Self {
-            gpu: true,
-            gui: true,
+            gpu: false,
+            gui: false,
             virtual_gui: false,
-            audio: true,
+            audio: false,
             usb_bus: false,
-            network: NetworkMode::Host,
+            network: NetworkMode::Isolated,
             ports: BTreeMap::new(),
-            ipc: IpcMode::Host,
+            ipc: IpcMode::Private,
+            keep_groups: false,
+            selinux_confinement: false,
         }
     }
 }
@@ -483,7 +626,7 @@ pub(crate) fn validate_image(image: &str) -> Result<(), CoreError> {
     Ok(())
 }
 
-fn is_valid_variable_name(key: &str) -> bool {
+pub(crate) fn is_valid_variable_name(key: &str) -> bool {
     let mut bytes = key.bytes();
     bytes
         .next()
@@ -557,16 +700,41 @@ mod tests {
     #[test]
     fn yaml_defaults_optional_fields_and_keeps_explicit_settings() {
         let config: ProjectConfig = serde_yaml_ng::from_str(
-            "version: 1\nname: drone\nimage: ubuntu\ncapabilities: {gpu: false}\n",
+            "version: 1\nname: drone\nimage: ubuntu\ncapabilities: {gui: true}\n",
         )
         .unwrap();
         config.validate().unwrap();
         assert_eq!(config.workspace.container_path, Path::new("/workspace"));
         assert!(!config.capabilities.gpu);
-        assert!(config.capabilities.gui && config.capabilities.audio);
-        assert_eq!(config.capabilities.network, NetworkMode::Host);
-        assert_eq!(config.capabilities.ipc, IpcMode::Host);
+        assert!(config.capabilities.gui && !config.capabilities.audio);
+        assert_eq!(config.capabilities.network, NetworkMode::Isolated);
+        assert_eq!(config.capabilities.ipc, IpcMode::Private);
+        assert!(!config.capabilities.keep_groups && !config.capabilities.selinux_confinement);
         assert!(config.env.is_empty() && config.setup.is_empty() && config.devices.is_empty());
+    }
+
+    #[test]
+    fn security_patch_and_presets_preserve_ports_and_labels() {
+        let mut cap = Capabilities::default();
+        assert_eq!(cap.preset_label(), "isolated");
+        cap.ports.insert(18080, 80);
+        cap.apply_patch(&SecurityPatch {
+            access: Some(Access::PrivateGui),
+            selinux_confinement: Some(true),
+            ..SecurityPatch::default()
+        });
+        assert!(cap.virtual_gui);
+        assert!(cap.selinux_confinement);
+        assert_eq!(cap.ports.get(&18080), Some(&80));
+        assert_eq!(cap.preset_label(), "custom");
+
+        cap.apply_patch(&SecurityPatch {
+            access: Some(Access::Host),
+            ..SecurityPatch::default()
+        });
+        assert_eq!(cap.network, NetworkMode::Host);
+        assert!(cap.keep_groups && cap.gpu && cap.gui && cap.audio);
+        assert_eq!(cap.preset_label(), "host");
     }
 
     #[test]

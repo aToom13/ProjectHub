@@ -662,7 +662,7 @@ class Tier2BoundaryTests(E2ETestCase):
                 for bad_cmd in ("phub", "tui", "mcp", "lsp-stdio pal-guard -- cat", "dashboard-shell pal-guard 12345678"):
                     offset_open = len(pty.buffer)
                     pty.write(":")
-                    pty.read_until("Tab Complete", timeout=3.0, from_offset=offset_open, strip_ansi=True)
+                    pty.read_until("Enter Run", timeout=3.0, from_offset=offset_open, strip_ansi=True)
                     offset_cmd = len(pty.buffer)
                     pty.write(bad_cmd + "\r")
                     # Must reject inline inside palette (staying in palette, NOT spawning command screen/nested TUI)
@@ -700,13 +700,13 @@ class Tier2BoundaryTests(E2ETestCase):
                 pty.read_until("cmd-pty", timeout=5.0, strip_ansi=True)
                 offset_open = len(pty.buffer)
                 pty.write(":")
-                pty.read_until("Tab Complete", timeout=3.0, from_offset=offset_open, strip_ansi=True)
+                pty.read_until("Enter Run", timeout=3.0, from_offset=offset_open, strip_ansi=True)
                 offset = len(pty.buffer)
                 pty.write("list\r")
                 out = pty.read_until("Exit 0", timeout=5.0, from_offset=offset, strip_ansi=True)
                 self.assertNotIn(b"Broken pipe", out)
                 pty.write("\r")  # back to palette
-                pty.read_until("Tab Complete", timeout=3.0, from_offset=len(pty.buffer), strip_ansi=True)
+                pty.read_until("Enter Run", timeout=3.0, from_offset=len(pty.buffer), strip_ansi=True)
                 pty.write("\x1b")  # close palette back to dashboard
                 pty.read_for(0.2)
                 pty.write("q")

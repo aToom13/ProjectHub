@@ -78,7 +78,7 @@ async fn serves_mcp_over_stdio_without_the_phub_command_on_path() {
         let response: Value =
             serde_json::from_str(&output.next_line().await.unwrap().unwrap()).unwrap();
         let tools = response["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 53);
+        assert_eq!(tools.len(), 56);
         assert!(tools.iter().any(|tool| tool["name"] == "runtime_activity"));
 
         let call = json!({

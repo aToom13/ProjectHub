@@ -14,12 +14,13 @@ ProjectHub runs Linux development environments in rootless Podman. Keep your cod
 
 ProjectHub runs on Linux as a regular user with rootless Podman and `crun`. Use tmux 3.3 or later for persistent shell tabs and background applications. Host device and graphics integrations depend on the Linux session and its permissions.
 
-### Arch Linux and CachyOS on x86-64
+### Linux x86-64 (Arch/CachyOS, Ubuntu/Debian, Fedora/RHEL, openSUSE, or static musl)
 
-The setup script downloads the latest published CLI release, verifies its SHA-256 checksum, and installs `~/.local/bin/phub`. It prompts before installing missing system packages. Use `phub --update` to update the managed installation. [Releases](https://github.com/aToom13/ProjectHub/releases) · [Setup and maintenance](docs/usage.md#setup-and-maintenance)
+The setup script detects your distribution (`pacman`, `apt-get`, `dnf`, or `zypper`), installs missing host dependencies with confirmation, verifies the release SHA-256 checksum, and installs `~/.local/bin/phub`. It also supports `--static` (musl binary with automatic fallback on older glibc), `--skip-deps`, `--no-modify-path`, `--no-codex`, and `--mcp-profile`. Native `.deb`, `.rpm`, `.tar.gz`, and Arch `PKGBUILD` templates are also available under [Releases](https://github.com/aToom13/ProjectHub/releases) and [`packaging/`](packaging). Use `phub --update` to update the managed installation. [Setup and maintenance](docs/usage.md#setup-and-maintenance)
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/aToom13/ProjectHub/main/setup.sh | bash
+# Optional flags: bash -s -- --static --mcp-profile core
 phub -v
 phub doctor
 ```
@@ -39,15 +40,18 @@ For an MCP-only installation, run `bash MCP/install.sh --source` from the checko
 
 Create an isolated Ubuntu development project and install Python from the catalog. The first start prepares the image and runs the project setup. [Registration and software selection](docs/usage.md#registration-and-provisioning)
 
+New projects default to `isolated` security (`network: isolated`, `ipc: private`, host GPU/GUI/audio/USB/keep-groups disabled). Adjust presets or individual capabilities at creation time, with `phub security`, or in the TUI (`Security` wizard page or `[x] Security` from the dashboard).
+
 ```sh
-phub create demo --os ubuntu-24.04 --package python-3.12 --access isolated --no-start
+phub create demo --os ubuntu-24.04 --package python-3.12 --no-start
+phub security demo --network host --gpu
 phub run demo -- python3 --version
 phub tui
 ```
 
-To register an existing directory in place, run `phub init --path ./my-project`. If it already has a `projecthub.yaml`, ProjectHub uses that file. If a directory's filesystem identity changes (for example after restoring or changing filesystems), recover explicitly with `phub init --path ./my-project --refresh-identity`. Run `phub shell` from the registered directory to work inside it. [Configuration reference](docs/configuration.md)
+To register an existing directory in place, run `phub init --path ./my-project`. Use `--from-compose` or `--from-devcontainer` to import existing `compose.yaml` / `docker-compose.yml` or `.devcontainer/devcontainer.json` projects directly (the TUI wizard also auto-detects both). If a directory's filesystem identity changes (for example after restoring or changing filesystems), recover explicitly with `phub init --path ./my-project --refresh-identity`. Run `phub shell` from the registered directory to work inside it. [Configuration reference](docs/configuration.md)
 
-In the dashboard, press `Enter` to open a shell and `F2` to return to the project list. Press `v` for ports and services, `Tab` for scheduled tasks, and `s` to stop the selected project with confirmation. [Dashboard controls](docs/usage.md#dashboard-and-guest-controls)
+In the dashboard, press `Enter` to open a shell and `F2` to return to the project list. Press `x` to inspect or edit security capabilities, `v` for ports and services, `Tab` for scheduled tasks, and `s` to stop the selected project with confirmation. [Dashboard controls](docs/usage.md#dashboard-and-guest-controls)
 
 ![ProjectHub TUI showcase](docs/assets/tui-demo.gif)
 
@@ -59,6 +63,8 @@ In the dashboard, press `Enter` to open a shell and `F2` to return to the projec
 | Start or stop a project | `phub start demo` or `phub stop demo` |
 | Open a managed shell | `phub shell demo --workspace` |
 | List saved tasks | `phub task list demo` |
+| Import Compose / Dev Container | `phub init --path ./app --from-compose` or `--from-devcontainer` |
+| Configure security capabilities | `phub security demo --gpu --network host` |
 | Apply configuration changes | `phub apply demo` |
 | Attach VS Code | `phub code demo --attach-podman` |
 | Snapshot the container layer | `phub snapshot demo --tag baseline` |
@@ -68,7 +74,7 @@ In the dashboard, press `Enter` to open a shell and `F2` to return to the projec
 
 ## Agent integration
 
-Run `phub mcp` or start the standalone `phub-mcp` executable over stdio. Both use the same local registry and support project lifecycle, live ports, tasks, terminal sessions, apps, private GUI, and archive transfer. Configure the client under the same regular user as the CLI. [MCP installation, client configuration, and tools](MCP/README.md)
+Run `phub mcp` or start the standalone `phub-mcp` executable over stdio. Both use the same local registry and support project lifecycle, security controls, Compose/Dev Container import, live ports, tasks, terminal sessions, apps, private GUI, and archive transfer. Use `--profile core|agent|web|gui|robotics|all` (or `--tools`) to reduce client token overhead. Configure the client under the same regular user as the CLI. [MCP installation, client configuration, and tools](MCP/README.md)
 
 ## Documentation
 

@@ -1,6 +1,6 @@
 # ProjectHub MCP
 
-`phub-mcp` is a standalone stdio server for ProjectHub. It exposes the same 53 tools as `phub mcp` and shares the local registry, Podman containers, and tmux sessions. Run it as a regular Linux user with rootless Podman and `crun`. Use tmux for persistent shell tabs and background apps. [Architecture](../ARCHITECTURE.md)
+`phub-mcp` is a standalone stdio server for ProjectHub. It exposes the same 56 tools as `phub mcp` (or filtered subsets via `--profile` / `--tools` to reduce client token costs) and shares the local registry, Podman containers, and tmux sessions. Run it as a regular Linux user with rootless Podman and `crun`. Use tmux for persistent shell tabs and background apps. [Architecture](../ARCHITECTURE.md)
 
 ## Install
 
@@ -10,14 +10,27 @@ Build from a ProjectHub checkout with Rust 1.100 or later. The installer writes 
 bash MCP/install.sh --source
 ```
 
-For a GitHub release with a standalone asset, download its `setup-mcp.sh` and run `bash setup-mcp.sh --release`. Release downloads support x86-64 Linux and are verified against the published SHA-256 checksum. [Releases](https://github.com/aToom13/ProjectHub/releases)
+For a GitHub release with a standalone asset, download `MCP/install.sh` (`setup-mcp.sh`) and run `bash setup-mcp.sh --release` (add `--static` for the statically linked musl binary, or `--profile core` when combined with `--codex`). Release downloads support x86-64 Linux, automatically fall back to static musl on incompatible glibc hosts, and verify SHA-256 checksums. [Releases](https://github.com/aToom13/ProjectHub/releases)
 
-## Client configuration
+## Client configuration & profiles
 
-Add `--codex` to the installer to register the binary when `projecthub` is available. The installer preserves an existing Codex entry. For manual registration in Codex, use either the standalone executable or the bundled server.
+Use `--profile` (or `PROJECTHUB_MCP_PROFILE`) to reduce the number of advertised tool schemas in the agent context:
+
+| Profile | Tool count | Intended workflow |
+| --- | --- | --- |
+| `core` | 12 | Lifecycle, inspection, `run_command`, config, and security controls |
+| `agent` | 19 | `core` plus `import_external_config` and persistent shell sessions |
+| `web` | 29 | `agent` plus ports, runtime activity, apps, and tasks |
+| `gui` | 35 | `agent` plus private X11/Wayland GUI inspection/input and app launchers |
+| `robotics` | 29 | `agent` plus USB/serial/video devices, ports, and private GUI preview/screenshots |
+| `all` (default) | 56 | Full tool surface |
+
+Use `--tools tool_a,tool_b` to expose an explicit allowlist of tool names. Both `phub mcp --profile core` and `phub-mcp --profile core` accept the same flags.
+
+Add `--codex` to the installer to register the binary when `codex` is available. The installer preserves an existing Codex entry. For manual registration in Codex, use either the standalone executable or the bundled server.
 
 ```sh
-codex mcp add projecthub -- "$HOME/.local/bin/phub-mcp"
+codex mcp add projecthub -- "$HOME/.local/bin/phub-mcp" --profile agent
 ```
 
 The bundled equivalent takes the argument `mcp` after the path to `phub`. Run `codex mcp get projecthub` to inspect the launcher. Start a new client session to load updated tools. Cold image pulls, GUI provisioning, and portable exports can run longer than the client's default timeout. In Codex, set `tool_timeout_sec = 600` in the `[mcp_servers.projecthub]` table when needed.
@@ -40,7 +53,7 @@ A generic stdio client can use an absolute executable path as in this example. S
 | Area | Tools |
 | --- | --- |
 | Discovery and live ports | `list_projects`, `project_status`, `runtime_activity`, `open_http_port`, `doctor` |
-| Create and configure | `create_project`, `register_project`, `get_project_config`, `update_project_config`, `get_project_settings`, `set_project_settings` |
+| Create, import, and security | `create_project`, `register_project`, `import_external_config`, `get_project_config`, `update_project_config`, `get_project_security`, `update_project_security`, `get_project_settings`, `set_project_settings` |
 | Catalog | `list_templates`, `list_images`, `environment_catalog` |
 | Lifecycle | `start_project`, `stop_project`, `apply_project`, `clean_project`, `delete_project` |
 | Tasks | `list_tasks`, `set_task`, `remove_task` |

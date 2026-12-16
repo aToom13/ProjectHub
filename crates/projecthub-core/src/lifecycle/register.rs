@@ -7,8 +7,9 @@ use std::{
 
 use super::{Hub, RegisterOptions, canonical, exists};
 use crate::{
-    config::{CONFIG_FILE, ProjectConfig, edit_config, validate_name},
+    config::{CONFIG_FILE, Capabilities, ProjectConfig, SecurityPatch, edit_config, validate_name},
     error::{CoreError, after_recovery, invalid, io_error},
+    import_config::{ImportReport, check_import_target},
     provisioning::{Provisioning, configure},
     registry::{ProjectEntry, Registry, find_workspace, lock_registry, private_dir},
     runner::CommandRunner,
@@ -48,6 +49,10 @@ impl<R: CommandRunner> Hub<R> {
         )?;
         if let Some(access) = options.access {
             config.capabilities = access.capabilities();
+        }
+        if let Some(capabilities) = &options.capabilities {
+            config.capabilities = capabilities.clone();
+            config.validate()?;
         }
         let lock = lock_registry(&self.data)?;
         let registry = Registry::load(&self.data)?;
@@ -158,6 +163,10 @@ impl<R: CommandRunner> Hub<R> {
             if let Some(access) = options.access {
                 config.capabilities = access.capabilities();
             }
+            if let Some(capabilities) = &options.capabilities {
+                config.capabilities = capabilities.clone();
+                config.validate()?;
+            }
             self.check_registration(&registry, name, &workspace)?;
             config.write_new(&workspace)?;
             created_config = true;
@@ -174,7 +183,72 @@ impl<R: CommandRunner> Hub<R> {
         };
         drop(lock);
         self.start_if_requested(&entry, options.start, notify)?;
+        let _ = (config_path, created_config);
         Ok(entry)
+    }
+
+    /// Register a workspace using an imported Compose or Dev Container configuration.
+    pub fn init_imported(
+        &self,
+        workspace: &Path,
+        report: &ImportReport,
+        options: &RegisterOptions<'_>,
+        notify: impl Fn(&str),
+    ) -> Result<ProjectEntry, CoreError> {
+        let lock = lock_registry(&self.data)?;
+        let registry = Registry::load(&self.data)?;
+        let workspace = canonical(workspace)?;
+        self.check_workspace_path(&workspace)?;
+        check_import_target(&workspace)?;
+
+        let mut config = report.config.clone();
+        if let Some(access) = options.access {
+            let ports = std::mem::take(&mut config.capabilities.ports);
+            config.capabilities = access.capabilities();
+            config.capabilities.ports = ports;
+        }
+        if let Some(capabilities) = &options.capabilities {
+            let mut next = capabilities.clone();
+            if next.ports.is_empty() && !config.capabilities.ports.is_empty() {
+                next.ports = config.capabilities.ports.clone();
+            }
+            config.capabilities = next;
+        }
+        config.validate()?;
+        self.check_registration(&registry, &config.name, &workspace)?;
+        config.write_new(&workspace)?;
+        let config_path = workspace.join(CONFIG_FILE);
+        let entry = match self.register(registry, workspace, &config) {
+            Ok(entry) => entry,
+            Err(err) => {
+                if !matches!(err, CoreError::StateSync { .. }) {
+                    let _ = fs::remove_file(&config_path);
+                }
+                return Err(err);
+            }
+        };
+        drop(lock);
+        self.start_if_requested(&entry, options.start, notify)?;
+        Ok(entry)
+    }
+
+    /// Update a workspace's security and capability settings without overwriting other YAML fields.
+    pub fn update_security(
+        &self,
+        entry: &ProjectEntry,
+        patch: &SecurityPatch,
+        notify: impl Fn(&str),
+    ) -> Result<Capabilities, CoreError> {
+        let _lock = self.lock_project(entry)?;
+        let mut updated = Capabilities::default();
+        edit_config(entry, notify, |config, mapping| {
+            config.capabilities.apply_patch(patch);
+            config.validate()?;
+            config.capabilities.sync_to_yaml(mapping)?;
+            updated = config.capabilities.clone();
+            Ok(())
+        })?;
+        Ok(updated)
     }
 
     fn register(

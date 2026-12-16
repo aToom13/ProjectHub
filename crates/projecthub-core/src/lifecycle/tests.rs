@@ -322,6 +322,7 @@ fn create_bootstraps_and_runs_setup_in_order() {
                 image: Some("docker.io/library/ubuntu:24.04"),
                 start: true,
                 access: None,
+                capabilities: None,
                 refresh_identity: false,
             },
             |_| {},

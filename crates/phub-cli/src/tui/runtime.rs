@@ -111,6 +111,7 @@ impl RuntimePanel {
                 ("Ctrl+Click", "Open HTTP"),
                 ("Tab", "Switch"),
                 ("↑↓", "Scroll"),
+                ("x", "Security"),
                 ("b", "Start"),
                 ("s", "Stop"),
                 ("Esc", "Back"),
@@ -119,6 +120,7 @@ impl RuntimePanel {
             &[
                 ("Tab", "Switch"),
                 ("↑↓", "Scroll"),
+                ("x", "Security"),
                 ("b", "Start"),
                 ("s", "Stop"),
                 ("Esc", "Back"),

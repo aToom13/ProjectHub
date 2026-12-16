@@ -1,13 +1,14 @@
 //! Image and package source definitions for project creation and registration.
 
+use std::path::PathBuf;
+
 use projecthub_core::{
     provisioning::{Base, Package},
     templates::TEMPLATES,
 };
 
-pub(super) const IMAGE_FILTERS: &[&str] = &["All", "Systems", "Templates", "Local"];
+pub(super) const IMAGE_FILTERS: &[&str] = &["All", "Systems", "Templates", "Local", "Import"];
 pub(super) const PACKAGE_FILTERS: &[&str] = &["All", "Selected", "Defaults", "Available"];
-pub(super) const ACCESS: &[&str] = &["Default access", "Isolated network", "Private GUI"];
 
 pub(super) enum Source {
     System(Base),
@@ -17,6 +18,14 @@ pub(super) enum Source {
         description: String,
     },
     Local(String),
+    ImportCompose {
+        label: String,
+        path: PathBuf,
+    },
+    ImportDevContainer {
+        label: String,
+        path: PathBuf,
+    },
     Custom,
 }
 
@@ -35,7 +44,10 @@ impl Source {
     pub(super) fn display(&self) -> &str {
         match self {
             Self::System(base) => base.label(),
-            Self::Template { name, .. } | Self::Local(name) => name,
+            Self::Template { name, .. }
+            | Self::Local(name)
+            | Self::ImportCompose { label: name, .. }
+            | Self::ImportDevContainer { label: name, .. } => name,
             Self::Custom => "Custom OCI image",
         }
     }
@@ -45,6 +57,7 @@ impl Source {
             Self::System(_) => 1,
             Self::Template { .. } => 2,
             Self::Local(_) => 3,
+            Self::ImportCompose { .. } | Self::ImportDevContainer { .. } => 4,
             Self::Custom => 0,
         }
     }
@@ -53,6 +66,9 @@ impl Source {
         match self {
             Self::System(base) => base.image(),
             Self::Template { image, .. } | Self::Local(image) => Some(image),
+            Self::ImportCompose { path, .. } | Self::ImportDevContainer { path, .. } => {
+                path.to_str()
+            }
             Self::Custom => None,
         }
     }
@@ -68,6 +84,12 @@ impl Source {
                 .unwrap_or_else(|| base.description()),
             Self::Template { description, .. } => description,
             Self::Local(_) => "Use an OCI image already in the local Podman store.",
+            Self::ImportCompose { .. } => {
+                "Import services, build/image, ports and env from this Compose file."
+            }
+            Self::ImportDevContainer { .. } => {
+                "Import image, build, mounts, ports and capabilities from devcontainer.json."
+            }
             Self::Custom => "Enter the full OCI image reference, including its tag.",
         }
     }

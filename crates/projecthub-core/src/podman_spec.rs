@@ -73,14 +73,23 @@ pub(crate) fn create_args(
         &format!("projecthub.id={}", entry.id),
         "--label",
         &format!("projecthub.name={}", config.name),
-        "--group-add=keep-groups",
-        "--security-opt",
-        "label=disable",
+    ])
+    .to_vec();
+    if config.capabilities.keep_groups
+        || !config.devices.is_empty()
+        || config.capabilities.gpu
+        || config.capabilities.usb_bus
+    {
+        args.push("--group-add=keep-groups".into());
+    }
+    if !config.capabilities.selinux_confinement {
+        args.extend(strings(["--security-opt", "label=disable"]));
+    }
+    args.extend(strings([
         "--image-volume=ignore",
         "--pull=never",
         "--stop-signal=TERM",
-    ])
-    .to_vec();
+    ]));
     // An explicit hostname maps to the container's identity even with host networking.
     if let Some(pod) = pod {
         args.extend(strings(["--pod", pod]));
@@ -461,6 +470,7 @@ mod tests {
     fn virtual_gui_uses_only_the_project_display_with_an_isolated_network() {
         let dir = tempfile::tempdir().unwrap();
         let mut config = configure("sample", None, None).unwrap();
+        config.capabilities.network = NetworkMode::Host;
         config.capabilities.virtual_gui = true;
         assert!(config.validate().is_err());
         config.capabilities.network = NetworkMode::Isolated;
@@ -468,6 +478,7 @@ mod tests {
         let args =
             build_create_args(&config, &entry, &host(), Path::new("/isolated/home")).unwrap();
         assert!(args.contains(&"--network=pasta".into()));
+        assert!(!args.contains(&"--group-add=keep-groups".into()));
         assert!(args.contains(&"/isolated/gui:/run/phub-gui".into()));
         assert!(args.contains(&"WAYLAND_DISPLAY=/run/phub-gui/wayland-1".into()));
         assert!(!args.iter().any(|arg| arg.contains(".X11-unix")
@@ -476,9 +487,24 @@ mod tests {
     }
 
     #[test]
+    fn isolated_default_and_selinux_confinement_omit_relaxing_flags() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = configure("sample", None, None).unwrap();
+        config.capabilities.selinux_confinement = true;
+        let entry = ProjectEntry::new(&config, dir.path().into(), &[]).unwrap();
+        let args =
+            build_create_args(&config, &entry, &host(), Path::new("/isolated/home")).unwrap();
+        assert!(args.contains(&"--network=pasta".into()));
+        assert!(args.contains(&"--ipc=private".into()));
+        assert!(!args.contains(&"--group-add=keep-groups".into()));
+        assert!(!args.iter().any(|arg| arg == "label=disable"));
+    }
+
+    #[test]
     fn mesa_and_desktop_args_mount_only_project_home_and_sockets() {
         let dir = tempfile::tempdir().unwrap();
         let mut config = configure("sample", None, None).unwrap();
+        config.capabilities = crate::config::Access::Host.capabilities();
         config.devices.push("/dev/ttyUSB0".into());
         let serial_alias = dir.path().join("serial-by-id");
         std::os::unix::fs::symlink("/dev/null", &serial_alias).unwrap();
@@ -592,6 +618,7 @@ mod tests {
     fn nvidia_cdi_and_disabled_capabilities_change_only_requested_flags() {
         let dir = tempfile::tempdir().unwrap();
         let mut config = configure("sample", None, None).unwrap();
+        config.capabilities = crate::config::Access::Host.capabilities();
         let entry = ProjectEntry::new(&config, dir.path().into(), &[]).unwrap();
         let host = HostEnvironment {
             dri_available: false,
@@ -673,6 +700,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut config = configure("sample", None, None).unwrap();
         config.capabilities.network = NetworkMode::Isolated;
+        config.capabilities.gui = true;
+        config.capabilities.audio = true;
         config.capabilities.ports.insert(18080, 80);
         let entry = ProjectEntry::new(&config, dir.path().into(), &[]).unwrap();
         let mut host_env = host();

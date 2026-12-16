@@ -9,7 +9,11 @@ use std::{
 
 use anyhow::{Context, Result, anyhow};
 use projecthub_core::{
-    desktop_export::ExportedApp, lifecycle::Hub, registry::ProjectEntry, tasks::Task,
+    config::{Capabilities, SecurityPatch},
+    desktop_export::ExportedApp,
+    lifecycle::Hub,
+    registry::ProjectEntry,
+    tasks::Task,
 };
 
 use super::{Action, form::Form, shell_pty_size};
@@ -28,6 +32,7 @@ pub(super) enum Job {
     Apps(ProjectEntry),
     OpenApp(ProjectEntry, String),
     Task(ProjectEntry, String, Option<Task>),
+    Security(ProjectEntry, SecurityPatch),
     OpenShell {
         entry: ProjectEntry,
         size: (u16, u16),
@@ -43,6 +48,7 @@ pub(super) enum Finished {
     Apps(ProjectEntry, Result<BTreeMap<String, ExportedApp>>),
     OpenApp(String, Result<bool>),
     Task(Result<()>),
+    Security(ProjectEntry, Result<(Capabilities, bool)>),
     OpenShell(ProjectEntry, Result<OpenedSessions>),
 }
 
@@ -63,6 +69,7 @@ impl Job {
             Self::Apps(entry) => format!("Loading applications for {}", entry.name),
             Self::OpenApp(_, name) => format!("Launching {name}"),
             Self::Task(..) => "Saving task settings".into(),
+            Self::Security(entry, _) => format!("Updating security for {}", entry.name),
             Self::OpenShell { entry, .. } => format!("Opening shell for {}", entry.name),
         }
     }
@@ -108,6 +115,14 @@ impl Job {
                 }?;
                 Ok(())
             })),
+            Self::Security(entry, patch) => {
+                let result = hub.and_then(|hub| {
+                    let caps = hub.update_security(&entry, &patch, notify)?;
+                    let drift = hub.status(&entry)?.drift;
+                    Ok((caps, drift))
+                });
+                Finished::Security(entry, result)
+            }
             Self::Register(mut form) => {
                 let result = hub.and_then(|hub| form.save(&hub, &notify));
                 Finished::Register(form, result)

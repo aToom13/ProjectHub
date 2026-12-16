@@ -4,8 +4,13 @@ use std::{fs, io::Read, os::unix::fs::MetadataExt, path::Path};
 
 use anyhow::{Context, Result, bail, ensure};
 use projecthub_core::{
+    config::{ProjectConfig, SecurityPatch},
     devices,
-    lifecycle::Hub,
+    import_config::{
+        ImportSource, detect_compose_file, detect_devcontainer_file, import_compose,
+        import_devcontainer,
+    },
+    lifecycle::{Hub, RegisterOptions},
     probe::doctor as run_doctor,
     provisioning::{Base, Package},
     runner::SystemRunner,
@@ -21,8 +26,9 @@ use zeroize::Zeroizing;
 use super::{
     params::{
         CatalogParams, CleanParams, ConfigPatch, ConfirmParams, CreateParams, DeviceParams,
-        ExportParams, ImportParams, NamedTask, PathParams, ProjectParams, SetTaskParams,
-        SettingsParams, SnapshotParams,
+        ExportParams, ImportExternalParams, ImportExternalSource, ImportParams, NamedTask,
+        PathParams, ProjectParams, SecurityUpdateParams, SetTaskParams, SettingsParams,
+        SnapshotParams,
     },
     pending_config, project_query, query, runtime_summary, settings,
 };
@@ -158,6 +164,124 @@ pub(super) async fn update_project_config(args: ConfigPatch) -> Result<CallToolR
     project_query(args.project, move |hub, entry| {
         hub.update_project_config(&entry, args.patch)?;
         pending_config(&hub, &entry)
+    })
+    .await
+}
+
+pub(super) async fn get_project_security(args: ProjectParams) -> Result<CallToolResult, ErrorData> {
+    project_query(args.project, |hub, entry| {
+        let config = ProjectConfig::load(&entry.workspace_path)?;
+        let apply_needed = hub
+            .status(&entry)
+            .map(|status| status.drift)
+            .unwrap_or(false);
+        Ok(json!({
+            "project": entry.name,
+            "preset": config.capabilities.preset_label(),
+            "capabilities": config.capabilities,
+            "apply_needed": apply_needed,
+        }))
+    })
+    .await
+}
+
+pub(super) async fn update_project_security(
+    args: SecurityUpdateParams,
+) -> Result<CallToolResult, ErrorData> {
+    project_query(args.project, move |hub, entry| {
+        let patch = SecurityPatch {
+            access: args.access,
+            network: args.network,
+            ipc: args.ipc,
+            gpu: args.gpu,
+            gui: args.gui,
+            virtual_gui: args.virtual_gui,
+            audio: args.audio,
+            usb_bus: args.usb_bus,
+            keep_groups: args.keep_groups,
+            selinux_confinement: args.selinux_confinement,
+        };
+        let caps = hub.update_security(&entry, &patch, |_| {})?;
+        let apply_needed = hub
+            .status(&entry)
+            .map(|status| status.drift)
+            .unwrap_or(false);
+        Ok(json!({
+            "project": entry.name,
+            "saved": true,
+            "preset": caps.preset_label(),
+            "capabilities": caps,
+            "apply_needed": apply_needed,
+        }))
+    })
+    .await
+}
+
+pub(super) async fn import_external_config(
+    args: ImportExternalParams,
+) -> Result<CallToolResult, ErrorData> {
+    query(move || {
+        ensure!(args.path.is_absolute(), "Use an absolute workspace path");
+        let hub = Hub::open()?;
+        let source = match args.source {
+            ImportExternalSource::Compose => ImportExternalSource::Compose,
+            ImportExternalSource::Devcontainer => ImportExternalSource::Devcontainer,
+            ImportExternalSource::Auto => {
+                if let Some(file) = &args.file {
+                    let name = file.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                    if name.contains("devcontainer")
+                        || matches!(
+                            file.extension().and_then(|e| e.to_str()),
+                            Some("json" | "jsonc")
+                        )
+                    {
+                        ImportExternalSource::Devcontainer
+                    } else {
+                        ImportExternalSource::Compose
+                    }
+                } else if detect_compose_file(&args.path).is_some() {
+                    ImportExternalSource::Compose
+                } else if detect_devcontainer_file(&args.path).is_some() {
+                    ImportExternalSource::Devcontainer
+                } else {
+                    bail!(
+                        "No Compose or Dev Container configuration found in {}",
+                        args.path.display()
+                    );
+                }
+            }
+        };
+        let report = match source {
+            ImportExternalSource::Compose => import_compose(
+                &args.path,
+                args.file.as_deref(),
+                args.name.as_deref(),
+                args.service.as_deref(),
+            )?,
+            ImportExternalSource::Devcontainer => {
+                import_devcontainer(&args.path, args.file.as_deref(), args.name.as_deref())?
+            }
+            ImportExternalSource::Auto => unreachable!(),
+        };
+        let options = RegisterOptions {
+            access: args.access,
+            start: args.start,
+            ..RegisterOptions::default()
+        };
+        let entry = hub.init_imported(&args.path, &report, &options, |_| {})?;
+        let source_label = match report.source_kind {
+            ImportSource::Compose => "compose",
+            ImportSource::DevContainer => "devcontainer",
+        };
+        Ok(json!({
+            "project": entry.name,
+            "workspace": entry.workspace_path,
+            "source": source_label,
+            "source_path": report.source_path,
+            "primary_service": report.primary_service,
+            "warnings": report.warnings,
+            "started": args.start,
+        }))
     })
     .await
 }

@@ -1,6 +1,6 @@
 # ProjectHub Opaque-Box E2E Test Suite (`tests/e2e/`)
 
-Pure Python 3 standard library (`Python 3.10+`, zero external `pip`/`pytest`/`expect` dependencies) end-to-end test suite verifying `phub` and `phub-mcp` against ProjectHub v0.3.3 requirements (`R1.1`–`R3.6`) and baseline contracts.
+Pure Python 3 standard library (`Python 3.10+`, zero external `pip`/`pytest`/`expect` dependencies) end-to-end test suite verifying `phub` and `phub-mcp` against ProjectHub v0.4.0 requirements (`R1.1`–`R3.6`) and baseline contracts.
 
 ## Directory Layout
 

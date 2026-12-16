@@ -52,8 +52,7 @@ pub fn entry(standalone_mcp: bool) -> ExitCode {
     }
 }
 
-fn run(standalone_mcp: bool) -> Result<i32> {
-    let mut argv: Vec<OsString> = env::args_os().collect();
+fn normalize_argv(standalone_mcp: bool, mut argv: Vec<OsString>) -> Vec<OsString> {
     if argv.len() == 1 {
         argv.push(if standalone_mcp {
             "mcp".into()
@@ -62,7 +61,21 @@ fn run(standalone_mcp: bool) -> Result<i32> {
         } else {
             "--help".into()
         });
+    } else if standalone_mcp
+        && argv.get(1).and_then(|arg| arg.to_str()).is_some_and(|arg| {
+            arg == "--profile"
+                || arg.starts_with("--profile=")
+                || arg == "--tools"
+                || arg.starts_with("--tools=")
+        })
+    {
+        argv.insert(1, "mcp".into());
     }
+    argv
+}
+
+fn run(standalone_mcp: bool) -> Result<i32> {
+    let argv = normalize_argv(standalone_mcp, env::args_os().collect());
     let sep_word_index = run_separator_index(&argv);
     let cli = Cli::parse_from(argv);
     dispatch::dispatch(standalone_mcp, sep_word_index, cli)
@@ -98,7 +111,7 @@ mod tests {
         args::{Cli, Command, DeviceCommand, TaskCommand, Trigger},
         dispatch::{build_task, print_list, run_target},
         maintenance::maintenance,
-        run_separator_index,
+        normalize_argv, run_separator_index,
     };
 
     #[test]
@@ -348,5 +361,74 @@ mod tests {
             panic!("expected task set");
         };
         assert_eq!(timezone, None);
+    }
+
+    #[test]
+    fn parses_security_import_and_mcp_profile_commands() {
+        let sec = Cli::try_parse_from([
+            "phub",
+            "security",
+            "demo",
+            "--network",
+            "host",
+            "--gpu",
+            "--no-gui",
+            "--json",
+        ])
+        .unwrap();
+        assert!(matches!(sec.command, Command::Security { json: true, .. }));
+        assert!(Cli::try_parse_from(["phub", "security", "--gpu", "--no-gpu"]).is_err());
+
+        let compose = Cli::try_parse_from([
+            "phub",
+            "init",
+            "--from-compose",
+            "docker-compose.yml",
+            "--service",
+            "api",
+        ])
+        .unwrap();
+        assert!(matches!(
+            compose.command,
+            Command::Init {
+                from_compose: Some(_),
+                service: Some(_),
+                ..
+            }
+        ));
+        assert!(
+            Cli::try_parse_from(["phub", "init", "--from-compose", "--from-devcontainer"]).is_err()
+        );
+        assert!(Cli::try_parse_from(["phub", "init", "--service", "api"]).is_err());
+
+        let mcp = Cli::try_parse_from([
+            "phub",
+            "mcp",
+            "--profile",
+            "core",
+            "--tools",
+            "list_projects,run_command",
+        ])
+        .unwrap();
+        assert!(matches!(
+            mcp.command,
+            Command::Mcp {
+                profile: Some(crate::mcp::McpProfile::Core),
+                tools: Some(_),
+            }
+        ));
+
+        let normalized = normalize_argv(
+            true,
+            vec!["phub-mcp".into(), "--profile".into(), "agent".into()],
+        );
+        let standalone = Cli::try_parse_from(normalized).unwrap();
+        assert!(matches!(
+            standalone.command,
+            Command::Mcp {
+                profile: Some(crate::mcp::McpProfile::Agent),
+                ..
+            }
+        ));
     }
 }

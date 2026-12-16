@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import stat
+import subprocess
 from pathlib import Path
 
 from fixtures import minimal_projecthub_yaml, read_registry
@@ -16,6 +17,8 @@ from harness import (
     host_has_image,
     podman_available,
 )
+
+ALPINE_IMAGE = "docker.io/library/alpine:latest"
 
 
 class Tier1FeatureTests(E2ETestCase):
@@ -31,7 +34,7 @@ class Tier1FeatureTests(E2ETestCase):
             for flag in ("--version", "-v", "-V"):
                 res = sb.run_phub([flag])
                 self.assertEqual(res.returncode, 0, res.stderr)
-                self.assertEqual(res.stdout.strip(), "phub 0.3.3")
+                self.assertEqual(res.stdout.strip(), "phub 0.4.0")
 
     @e2e_meta(tier=1, feature_area="FA1", requirement="baseline")
     def test_fa1_phub_non_tty_no_args_prints_help(self) -> None:
@@ -47,7 +50,7 @@ class Tier1FeatureTests(E2ETestCase):
         with self.sandbox() as sb:
             ver = sb.run_phub_mcp_cli(["--version"])
             self.assertEqual(ver.returncode, 0, ver.stderr)
-            self.assertEqual(ver.stdout.strip(), "phub 0.3.3")
+            self.assertEqual(ver.stdout.strip(), "phub 0.4.0")
 
             hlp = sb.run_phub_mcp_cli(["--help"])
             self.assertEqual(hlp.returncode, 0, hlp.stderr)
@@ -494,21 +497,21 @@ class Tier1FeatureTests(E2ETestCase):
             self.assertNotEqual(res.returncode, 0)
 
     # =========================================================================
-    # FA6: MCP JSON-RPC 2.0 Server & All 53 Tools
+    # FA6: MCP JSON-RPC 2.0 Server & All 56 Tools
     # =========================================================================
 
     @e2e_meta(tier=1, feature_area="FA6", requirement="R3.2")
-    def test_fa6_mcp_initialize_and_all_53_tools_list(self) -> None:
+    def test_fa6_mcp_initialize_and_all_56_tools_list(self) -> None:
         with self.sandbox() as sb:
             with sb.start_mcp() as mcp:
                 init_res = mcp.initialize()
                 self.assertEqual(init_res["protocolVersion"], "2025-11-25")
                 self.assertEqual(init_res["serverInfo"]["name"], "projecthub")
-                self.assertEqual(init_res["serverInfo"]["version"], "0.3.3")
+                self.assertEqual(init_res["serverInfo"]["version"], "0.4.0")
 
                 tools = mcp.list_tools()
                 names = {t["name"] for t in tools}
-                self.assertEqual(len(tools), 53, f"Expected 53 MCP tools, got {len(tools)}")
+                self.assertEqual(len(tools), 56, f"Expected 56 MCP tools, got {len(tools)}")
                 self.assertEqual(names, EXPECTED_MCP_TOOLS)
 
     @e2e_meta(tier=1, feature_area="FA6", requirement="baseline")
@@ -631,7 +634,7 @@ class Tier1FeatureTests(E2ETestCase):
             with sb.start_mcp(env_extra={"PATH": ""}) as mcp:
                 mcp.initialize()
                 tools = mcp.list_tools()
-                self.assertEqual(len(tools), 53)
+                self.assertEqual(len(tools), 56)
                 lt = mcp.call_tool("list_templates")
                 self.assertFalse(lt["result"]["isError"], lt)
 
@@ -762,15 +765,15 @@ class Tier1FeatureTests(E2ETestCase):
             self.assertRegex(text, r'license(?:\.workspace\s*=\s*true|\s*=\s*"MIT")', str(manifest))
 
     @e2e_meta(tier=1, feature_area="FA8", requirement="R3.2")
-    def test_fa8_version_0_3_3_across_cargo_and_docs(self) -> None:
+    def test_fa8_version_0_4_0_across_cargo_and_docs(self) -> None:
         root_toml = (REPO_ROOT / "Cargo.toml").read_text(encoding="utf-8")
-        self.assertIn('version = "0.3.3"', root_toml)
+        self.assertIn('version = "0.4.0"', root_toml)
 
         arch = (REPO_ROOT / "ARCHITECTURE.md").read_text(encoding="utf-8")
-        self.assertIn("0.3.3", arch)
+        self.assertIn("0.4.0", arch)
 
         audit = (REPO_ROOT / "docs" / "current-state-audit.tr.md").read_text(encoding="utf-8")
-        self.assertIn("0.3.3", audit)
+        self.assertIn("0.4.0", audit)
 
     @e2e_meta(tier=1, feature_area="FA8", requirement="R3.3")
     def test_fa8_architecture_doc_reflects_mit_and_submodules(self) -> None:
@@ -778,3 +781,192 @@ class Tier1FeatureTests(E2ETestCase):
         self.assertIn("MIT", arch)
         self.assertIn("lifecycle/", arch)
         self.assertIn("snapshot/", arch)
+
+    @e2e_meta(tier=1, feature_area="FA3", requirement="v0.4-security")
+    def test_fa3_default_isolated_and_phub_security_cli_updates(self) -> None:
+        with self.sandbox() as sb:
+            ws = sb.work_dir / "sec-ws"
+            res = sb.run_phub(["create", "sec-proj", "--path", str(ws), "--image", ALPINE_IMAGE, "--no-start"])
+            self.assertEqual(res.returncode, 0, res.stderr)
+
+            sec = sb.run_phub(["security", "sec-proj", "--json"])
+            self.assertEqual(sec.returncode, 0, sec.stderr)
+            payload = json.loads(sec.stdout)
+            self.assertEqual(payload["preset"], "isolated")
+            self.assertEqual(payload["capabilities"]["network"], "isolated")
+            self.assertEqual(payload["capabilities"]["ipc"], "private")
+            self.assertFalse(payload["capabilities"]["gpu"])
+            self.assertFalse(payload["capabilities"]["gui"])
+            self.assertFalse(payload["capabilities"].get("keep_groups", False))
+            self.assertFalse(payload["capabilities"].get("selinux_confinement", False))
+
+            upd = sb.run_phub([
+                "security",
+                "sec-proj",
+                "--network",
+                "host",
+                "--gpu",
+                "--selinux-confinement",
+                "--json",
+            ])
+            self.assertEqual(upd.returncode, 0, upd.stderr)
+            updated = json.loads(upd.stdout)
+            self.assertEqual(updated["preset"], "custom")
+            self.assertEqual(updated["capabilities"]["network"], "host")
+            self.assertTrue(updated["capabilities"]["gpu"])
+            self.assertTrue(updated["capabilities"]["selinux_confinement"])
+
+            # Switching back via --access isolated resets toggles cleanly
+            rst = sb.run_phub(["security", "sec-proj", "--access", "isolated", "--json"])
+            self.assertEqual(rst.returncode, 0, rst.stderr)
+            reset = json.loads(rst.stdout)
+            self.assertEqual(reset["preset"], "isolated")
+            self.assertFalse(reset["capabilities"]["gpu"])
+
+    @e2e_meta(tier=1, feature_area="FA3", requirement="v0.4-import")
+    def test_fa3_init_from_compose_and_devcontainer(self) -> None:
+        with self.sandbox() as sb:
+            ws_compose = sb.work_dir / "compose-ws"
+            ws_compose.mkdir()
+            (ws_compose / "compose.yaml").write_text(
+                "name: ComposeDemo\n"
+                "services:\n"
+                "  app:\n"
+                f"    image: {ALPINE_IMAGE}\n"
+                "    working_dir: /workspace\n"
+                "    ports:\n"
+                "      - '18080:8080'\n"
+                "  redis:\n"
+                "    image: docker.io/library/redis:7-alpine\n",
+                encoding="utf-8",
+            )
+            rc = sb.run_phub(["init", "--path", str(ws_compose), "--from-compose", "--name", "comp-app"])
+            self.assertEqual(rc.returncode, 0, rc.stderr)
+            sec = json.loads(sb.run_phub(["security", "comp-app", "--json"]).stdout)
+            self.assertEqual(sec["capabilities"]["network"], "isolated")
+            self.assertEqual(sec["capabilities"]["ports"], {"18080": 8080})
+            yaml_text = (ws_compose / "projecthub.yaml").read_text(encoding="utf-8")
+            self.assertIn("redis:", yaml_text)
+
+            ws_dc = sb.work_dir / "dc-ws"
+            (ws_dc / ".devcontainer").mkdir(parents=True)
+            (ws_dc / ".devcontainer" / "devcontainer.json").write_text(
+                "// JSONC comment\n"
+                "{\n"
+                '  "name": "DevCont",\n'
+                f'  "image": "{ALPINE_IMAGE}",\n'
+                '  "forwardPorts": [13000],\n'
+                '  "containerEnv": { "DC_ENV": "yes" },\n'
+                '  "postCreateCommand": "echo setup",\n'
+                "}\n",
+                encoding="utf-8",
+            )
+            rd = sb.run_phub([
+                "init",
+                "--path",
+                str(ws_dc),
+                "--from-devcontainer",
+                "--name",
+                "dc-app",
+                "--gpu",
+            ])
+            self.assertEqual(rd.returncode, 0, rd.stderr)
+            sec_dc = json.loads(sb.run_phub(["security", "dc-app", "--json"]).stdout)
+            self.assertTrue(sec_dc["capabilities"]["gpu"])
+            self.assertEqual(sec_dc["capabilities"]["network"], "isolated")
+            self.assertEqual(sec_dc["capabilities"]["ports"], {"13000": 13000})
+            dc_yaml = (ws_dc / "projecthub.yaml").read_text(encoding="utf-8")
+            self.assertIn("DC_ENV", dc_yaml)
+            self.assertIn("echo setup", dc_yaml)
+
+    @e2e_meta(tier=1, feature_area="FA6", requirement="v0.4-mcp-profiles")
+    def test_fa6_mcp_profiles_tools_and_security_import_tools(self) -> None:
+        with self.sandbox() as sb:
+            with sb.start_mcp(extra_args=["--profile", "core"]) as mcp_core:
+                mcp_core.initialize()
+                tools = mcp_core.list_tools()
+                self.assertEqual(len(tools), 12, f"Expected 12 core tools: {tools}")
+
+            with sb.start_mcp(use_phub_subcommand=True, extra_args=["--profile", "agent"]) as mcp_agent:
+                mcp_agent.initialize()
+                self.assertEqual(len(mcp_agent.list_tools()), 19)
+
+            with sb.start_mcp(env_extra={"PROJECTHUB_MCP_PROFILE": "core"}) as mcp_env:
+                mcp_env.initialize()
+                self.assertEqual(len(mcp_env.list_tools()), 12)
+
+            with sb.start_mcp(extra_args=["--tools", "list_projects,get_project_security"]) as mcp_only:
+                mcp_only.initialize()
+                names = [t["name"] for t in mcp_only.list_tools()]
+                self.assertEqual(names, ["get_project_security", "list_projects"])
+
+            ws_imp = sb.work_dir / "mcp-imp"
+            ws_imp.mkdir()
+            (ws_imp / "compose.yaml").write_text(
+                f"services:\n  api:\n    image: {ALPINE_IMAGE}\n",
+                encoding="utf-8",
+            )
+            with sb.start_mcp(extra_args=["--profile", "agent"]) as mcp:
+                mcp.initialize()
+                imp = mcp.call_tool("import_external_config", {"path": str(ws_imp), "name": "mcp-comp"})
+                self.assertFalse(imp["result"]["isError"], imp)
+                self.assertEqual(imp["result"]["structuredContent"]["project"], "mcp-comp")
+                sec = mcp.call_tool("get_project_security", {"project": "mcp-comp"})
+                self.assertEqual(sec["result"]["structuredContent"]["preset"], "isolated")
+                upd = mcp.call_tool("update_project_security", {"project": "mcp-comp", "access": "host"})
+                self.assertEqual(upd["result"]["structuredContent"]["preset"], "host")
+
+    @e2e_meta(tier=1, feature_area="FA7", requirement="v0.4-tui-security")
+    def test_fa7_tui_security_modal_updates_yaml(self) -> None:
+        with self.sandbox() as sb:
+            ws = sb.work_dir / "tui-sec"
+            self.assertEqual(
+                sb.run_phub(["create", "tui-sec", "--path", str(ws), "--image", ALPINE_IMAGE, "--no-start"]).returncode,
+                0,
+            )
+            with sb.start_pty(["tui"], cols=90, rows=28) as pty:
+                pty.read_until("tui-sec", timeout=5.0, strip_ansi=True)
+                offset = len(pty.buffer)
+                pty.write("x")
+                pty.read_until("Security & isolation", timeout=3.0, from_offset=offset, strip_ansi=True)
+                # Switch preset to Host (3) and press Enter to save
+                pty.write("3")
+                pty.read_for(0.1)
+                offset2 = len(pty.buffer)
+                pty.write("\r")
+                pty.read_until("Saved host security", timeout=3.0, from_offset=offset2, strip_ansi=True)
+                pty.write("q")
+                self.assertEqual(pty.wait(timeout=5.0), 0)
+
+            sec = json.loads(sb.run_phub(["security", "tui-sec", "--json"]).stdout)
+            self.assertEqual(sec["preset"], "host")
+            self.assertTrue(sec["capabilities"]["gui"])
+
+    @e2e_meta(tier=1, feature_area="FA8", requirement="v0.4-packaging")
+    def test_fa8_packaging_and_installer_scripts(self) -> None:
+        setup_help = subprocess.run(
+            ["bash", str(REPO_ROOT / "setup.sh"), "--help"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(setup_help.returncode, 0, setup_help.stderr)
+        for flag in ("--static", "--skip-deps", "--no-modify-path", "--no-codex", "--mcp-profile"):
+            self.assertIn(flag, setup_help.stdout)
+
+        mcp_help = subprocess.run(
+            ["bash", str(REPO_ROOT / "MCP" / "install.sh"), "--help"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(mcp_help.returncode, 0, mcp_help.stderr)
+        for flag in ("--static", "--profile"):
+            self.assertIn(flag, mcp_help.stdout)
+
+        for rel in (
+            "packaging/arch/PKGBUILD",
+            "packaging/deb/build-deb.sh",
+            "packaging/rpm/projecthub.spec",
+        ):
+            self.assertTrue((REPO_ROOT / rel).is_file(), f"Missing packaging asset {rel}")
