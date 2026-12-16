@@ -13,6 +13,7 @@ from harness import (
     REPO_ROOT,
     E2ETestCase,
     e2e_meta,
+    host_has_image,
     podman_available,
 )
 
@@ -100,7 +101,8 @@ class Tier1FeatureTests(E2ETestCase):
             if podman_available():
                 imgs = sb.run_phub(["images"])
                 self.assertEqual(imgs.returncode, 0, imgs.stderr)
-                self.assertIn("alpine", imgs.stdout)
+                if host_has_image("docker.io/library/alpine:latest"):
+                    self.assertIn("alpine", imgs.stdout)
 
     # =========================================================================
     # FA2: Project Lifecycle, Registry, Workspace Identity & Recovery
