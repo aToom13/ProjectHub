@@ -14,7 +14,7 @@ phub --update
 phub --remove
 ```
 
-The installer owns the launcher at `~/.local/bin/phub` and its stable target at `~/.local/lib/projecthub/phub`. Update uses the installer published with the latest release and verifies the binary before swapping the executable. To upgrade from a release that embeds the old installer, run the setup command above and choose **Install or update**. Use `phub --update --yes` to install missing dependencies without a prompt. A failed download or checksum leaves the installed program available. Remove prompts for confirmation and keeps the ProjectHub registry, workspace files, Podman state, and installed system packages. It removes the Codex MCP entry created by setup if that entry still matches the installer record. Use `phub --remove --yes` to confirm from automation. Existing desktop launchers and editor shims share the stable installed target.
+The installer owns the launcher at `~/.local/bin/phub` and its stable target at `~/.local/lib/projecthub/phub`. `phub --update` runs the embedded installer script directly without fetching a remote setup script and verifies the downloaded release binary's SHA-256 checksum before swapping the executable (`phub-mcp` rejects `--update` and `--remove`). To upgrade from a release that embeds an older installer, run the setup command above and choose **Install or update**. Use `phub --update --yes` to install missing dependencies without a prompt. A failed download or checksum leaves the installed program available. Remove prompts for confirmation and keeps the ProjectHub registry, workspace files, Podman state, and installed system packages. It removes the Codex MCP entry created by setup if that entry still matches the installer record. Use `phub --remove --yes` to confirm from automation. Existing desktop launchers and editor shims share the stable installed target.
 
 The release installer follows the published release. To use code from the current checkout, run `cargo run --locked -p phub-cli -- tui` from the repository root. Check the PATH executable with `phub -v` when testing features from source. [Source build and checks](development.md)
 
@@ -25,7 +25,7 @@ Run host commands from your regular Linux account. Host commands that accept a p
 | Command | Behavior |
 | --- | --- |
 | `phub create NAME [--path DIR]` | Creates a new directory, writes its configuration, registers it, and starts its runtime. The default path is `./NAME`. Use `--no-start` to defer setup. |
-| `phub init [--path DIR] [--name NAME]` | Registers an existing directory. It reads existing YAML when present. Use `--start` to start immediately. |
+| `phub init [--path DIR] [--name NAME]` | Registers an existing directory. It reads existing YAML when present. Use `--start` to start immediately, or `--refresh-identity` (with confirmation / `--yes`) after a verified filesystem identity change. |
 | `phub templates` | Lists built-in and local templates with their descriptions. |
 | `phub catalog [--os PROFILE]` | Lists OS profiles or the packages available for a selected profile on this host. |
 | `phub images` | Lists locally available Podman image references. |
@@ -93,7 +93,7 @@ The password prompt hides input and asks for confirmation. Clear the policy with
 | `b` | Start the selected project without opening a shell. |
 | `v` | Open live runtime details. See sidecar states, listening sockets with their owning process, and published ports. Tab switches to the task list. |
 | `q` | Detach from the dashboard. Live tabs remain open when tmux is installed. |
-| `s`, `c`, `d` | Stop, clean, or permanently remove the selected project. |
+| `s`, `c`, `d` | Stop (with confirmation), clean, or permanently remove the selected project. |
 | `r` | Refresh the project list. |
 | `:` | Open the host command menu. |
 | `Esc` | Close the current form or leave the dashboard. |

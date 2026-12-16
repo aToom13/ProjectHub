@@ -1,6 +1,6 @@
 # ProjectHub durum özeti
 
-Bu belge, çalışma ağacındaki **0.3.2** sürümünü anlatır. Uygulanan işlevler için kod ve kullanım kılavuzları esas alınır. GitHub’daki son yayımla yerel derleme ayrı ayrı sürüm kontrolü gerektirir. [Mimari](../ARCHITECTURE.md) · [CLI sürüm kontrolü](usage.md#setup-and-maintenance)
+Bu belge, çalışma ağacındaki **0.3.3** sürümünü anlatır. Uygulanan işlevler için kod ve kullanım kılavuzları esas alınır. GitHub’daki son yayımla yerel derleme ayrı ayrı sürüm kontrolü gerektirir. Depo MIT lisansı altındadır ([LICENSE](../LICENSE)). [Mimari](../ARCHITECTURE.md) · [CLI sürüm kontrolü](usage.md#setup-and-maintenance)
 
 | Alan | Mevcut davranış |
 | --- | --- |

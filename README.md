@@ -45,9 +45,11 @@ phub run demo -- python3 --version
 phub tui
 ```
 
-To register an existing directory in place, run `phub init --path ./my-project`. If it already has a `projecthub.yaml`, ProjectHub uses that file. Run `phub shell` from the registered directory to work inside it. [Configuration reference](docs/configuration.md)
+To register an existing directory in place, run `phub init --path ./my-project`. If it already has a `projecthub.yaml`, ProjectHub uses that file. If a directory's filesystem identity changes (for example after restoring or changing filesystems), recover explicitly with `phub init --path ./my-project --refresh-identity`. Run `phub shell` from the registered directory to work inside it. [Configuration reference](docs/configuration.md)
 
-In the dashboard, press `Enter` to open a shell and `F2` to return to the project list. Press `v` for ports and services, then `Tab` for scheduled tasks. [Dashboard controls](docs/usage.md#dashboard-and-guest-controls)
+In the dashboard, press `Enter` to open a shell and `F2` to return to the project list. Press `v` for ports and services, `Tab` for scheduled tasks, and `s` to stop the selected project with confirmation. [Dashboard controls](docs/usage.md#dashboard-and-guest-controls)
+
+![ProjectHub v0.3.3 TUI live demo](docs/assets/tui-demo.gif)
 
 ## Common commands
 
@@ -77,3 +79,7 @@ Run `phub mcp` or start the standalone `phub-mcp` executable over stdio. Both us
 - [Architecture and source map](ARCHITECTURE.md)
 - [Development, testing, and release workflow](docs/development.md)
 - [Türkçe durum özeti](docs/current-state-audit.tr.md)
+
+## License
+
+ProjectHub is released under the [MIT License](LICENSE).

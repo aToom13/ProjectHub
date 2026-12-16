@@ -42,7 +42,7 @@ phub app launch robot rviz2
 phub gui view robot
 ```
 
-ProjectHub setup installs PyGObject and GTK-VNC on the host for the read-only preview. Source-build users can install them separately. WayVNC starts when the preview opens. If it disconnects while the project screen is running, the preview retries once. Applications and MCP control keep running during the reconnect. From another terminal, use `phub gui windows robot` or `phub gui screenshot robot screen.png`. `phub gui stop robot` closes the private screen and its windows. `phub stop robot` also stops the project container and its services. Start the private screen before launching exported applications or running GUI programs via `phub run`.
+ProjectHub setup installs PyGObject and GTK-VNC on the host for the read-only preview. Source-build users can install them separately. WayVNC starts when the preview opens. If it disconnects while the project screen is running, the preview retries once. Applications and MCP control keep running during the reconnect. From another terminal, use `phub gui windows robot`, `phub gui focus-window robot WINDOW_ID`, `phub gui press-key robot Return`, or `phub gui screenshot robot screen.png`. `phub gui stop robot` closes the private screen and its windows. `phub stop robot` also stops the project container and its services. Start the private screen before launching exported applications or running GUI programs via `phub run`.
 
 MCP clients can list window IDs, focus a window, request a PNG, click within the screenshot, type UTF-8 text, and press keys with modifiers. `gui_view` requests an optional host preview. [Private GUI operations](../MCP/README.md#private-gui)
 
