@@ -33,6 +33,7 @@ pub(super) fn selectable_local_image(image: &str) -> bool {
     ![
         "localhost/phub-catalog:",
         "localhost/phub-build-",
+        "localhost/phub-svc-",
         "localhost/phub-snapshot-",
         "localhost/phub-transfer-",
     ]
@@ -88,7 +89,7 @@ impl Source {
                 "Import services, build/image, ports and env from this Compose file."
             }
             Self::ImportDevContainer { .. } => {
-                "Import image, build, mounts, ports and capabilities from devcontainer.json."
+                "Import image, build, ports, env and lifecycle commands from devcontainer.json."
             }
             Self::Custom => "Enter the full OCI image reference, including its tag.",
         }

@@ -63,10 +63,13 @@ fn normalize_argv(standalone_mcp: bool, mut argv: Vec<OsString>) -> Vec<OsString
         });
     } else if standalone_mcp
         && argv.get(1).and_then(|arg| arg.to_str()).is_some_and(|arg| {
-            arg == "--profile"
+            arg == "--help"
+                || arg == "-h"
+                || arg == "--profile"
                 || arg.starts_with("--profile=")
                 || arg == "--tools"
                 || arg.starts_with("--tools=")
+                || arg == "--allow-security-escalation"
         })
     {
         argv.insert(1, "mcp".into());
@@ -415,6 +418,7 @@ mod tests {
             Command::Mcp {
                 profile: Some(crate::mcp::McpProfile::Core),
                 tools: Some(_),
+                allow_security_escalation: false,
             }
         ));
 
@@ -427,8 +431,25 @@ mod tests {
             standalone.command,
             Command::Mcp {
                 profile: Some(crate::mcp::McpProfile::Agent),
+                allow_security_escalation: false,
                 ..
             }
         ));
+
+        assert_eq!(
+            normalize_argv(true, vec!["phub-mcp".into(), "--help".into()]),
+            vec![
+                std::ffi::OsString::from("phub-mcp"),
+                std::ffi::OsString::from("mcp"),
+                std::ffi::OsString::from("--help"),
+            ]
+        );
+        assert!(
+            Cli::try_parse_from(normalize_argv(
+                true,
+                vec!["phub-mcp".into(), "--allow-security-escalation".into()],
+            ))
+            .is_ok()
+        );
     }
 }

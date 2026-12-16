@@ -6,7 +6,7 @@ use std::{
 };
 
 use crate::{
-    config::{ProjectConfig, validate_name},
+    config::{Access, ProjectConfig, validate_name},
     error::{CoreError, invalid, io_error},
 };
 
@@ -21,6 +21,8 @@ pub struct Template {
     pub image: &'static str,
     /// Short purpose shown in the catalog.
     pub description: &'static str,
+    /// Default host integration and isolation preset for this template.
+    pub access: Access,
     env: &'static [(&'static str, &'static str)],
     setup: &'static [&'static str],
 }
@@ -31,6 +33,7 @@ pub const TEMPLATES: &[Template] = &[
         name: "ubuntu",
         image: "docker.io/library/ubuntu:24.04",
         description: "Ubuntu development",
+        access: Access::Isolated,
         env: &[],
         setup: &[],
     },
@@ -38,6 +41,7 @@ pub const TEMPLATES: &[Template] = &[
         name: "arch",
         image: "docker.io/library/archlinux:latest",
         description: "Arch Linux development",
+        access: Access::Isolated,
         env: &[],
         setup: &[],
     },
@@ -45,13 +49,23 @@ pub const TEMPLATES: &[Template] = &[
         name: "python",
         image: "docker.io/library/ubuntu:24.04",
         description: "Python, Tk and OpenGL",
+        access: Access::Isolated,
         env: &[("PYTHONUNBUFFERED", "1")],
         setup: &[PYTHON_SETUP],
     },
     Template {
         name: "ros2-jazzy",
         image: "docker.io/osrf/ros:jazzy-desktop-full",
-        description: "ROS 2, RViz and Gazebo",
+        description: "Ubuntu 24.04 with ROS 2 Jazzy, RViz and Gazebo (host network & GUI)",
+        access: Access::Host,
+        env: &[("ROS_DOMAIN_ID", "0")],
+        setup: &[],
+    },
+    Template {
+        name: "ros2-humble",
+        image: "docker.io/osrf/ros:humble-desktop-full",
+        description: "Ubuntu 22.04 with ROS 2 Humble, RViz and Gazebo (host network & GUI)",
+        access: Access::Host,
         env: &[("ROS_DOMAIN_ID", "0")],
         setup: &[],
     },
@@ -59,6 +73,7 @@ pub const TEMPLATES: &[Template] = &[
         name: "ros-noetic",
         image: "docker.io/library/ros:noetic-ros-base-focal",
         description: "ROS 1 Noetic Base · Ubuntu 20.04 · end of life",
+        access: Access::Isolated,
         env: &[],
         setup: &[],
     },
@@ -66,6 +81,7 @@ pub const TEMPLATES: &[Template] = &[
         name: "ros-noetic-full",
         image: "docker.io/osrf/ros:noetic-desktop-full-focal",
         description: "ROS 1 Noetic Desktop Full · x86-64 · end of life",
+        access: Access::Isolated,
         env: &[],
         setup: &[],
     },
@@ -73,6 +89,7 @@ pub const TEMPLATES: &[Template] = &[
         name: "node",
         image: "docker.io/library/node:22-bookworm-slim",
         description: "Node.js and web development",
+        access: Access::Isolated,
         env: &[],
         setup: &[],
     },
@@ -104,7 +121,7 @@ pub fn configure(
             .map(str::to_owned),
         build: None,
         workspace: Default::default(),
-        capabilities: Default::default(),
+        capabilities: selected.map_or_else(Default::default, |entry| entry.access.capabilities()),
         devices: Vec::new(),
         env: selected
             .into_iter()
@@ -315,5 +332,17 @@ mod tests {
             Some("1")
         );
         assert!(custom.setup.is_empty());
+    }
+
+    #[test]
+    fn ros2_templates_default_to_host_access_and_gui_gpu() {
+        for name in ["ros2-jazzy", "ros2-humble"] {
+            let cfg = configure("robot", Some(name), None).unwrap();
+            assert_eq!(cfg.capabilities.preset_label(), "host", "{name}");
+            assert!(cfg.capabilities.gui && cfg.capabilities.gpu && cfg.capabilities.audio);
+            assert_eq!(cfg.env.get("ROS_DOMAIN_ID").map(String::as_str), Some("0"));
+        }
+        let ubuntu = configure("plain", Some("ubuntu"), None).unwrap();
+        assert_eq!(ubuntu.capabilities.preset_label(), "isolated");
     }
 }

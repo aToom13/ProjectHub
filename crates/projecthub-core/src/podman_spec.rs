@@ -85,6 +85,17 @@ pub(crate) fn create_args(
     if !config.capabilities.selinux_confinement {
         args.extend(strings(["--security-opt", "label=disable"]));
     }
+    if config.capabilities.drop_capabilities {
+        args.push("--cap-drop=ALL".into());
+        if !config.capabilities.no_root {
+            for cap in ["SETUID", "SETGID", "CHOWN", "FOWNER", "DAC_OVERRIDE"] {
+                args.push(format!("--cap-add={cap}"));
+            }
+        }
+    }
+    if config.capabilities.no_root {
+        args.push("--security-opt=no-new-privileges".into());
+    }
     args.extend(strings([
         "--image-volume=ignore",
         "--pull=never",
@@ -111,8 +122,19 @@ pub(crate) fn create_args(
         args.extend(strings(["--ipc=private", "--shm-size=2g"]));
     }
     let target = mount_path(&config.workspace.container_path)?;
-    bind(&mut args, &entry.workspace_path, target, false)?;
-    bind(&mut args, isolated_home, &home, false)?;
+    let (workspace_relabel, private_relabel) = if config.capabilities.selinux_confinement {
+        (Relabel::Shared, Relabel::Private)
+    } else {
+        (Relabel::None, Relabel::None)
+    };
+    bind_with_relabel(
+        &mut args,
+        &entry.workspace_path,
+        target,
+        false,
+        workspace_relabel,
+    )?;
+    bind_with_relabel(&mut args, isolated_home, &home, false, private_relabel)?;
     args.extend(strings(["-w", target]));
 
     if config.capabilities.gpu {
@@ -121,10 +143,16 @@ pub(crate) fn create_args(
         }
         if host.nvidia_cdi_available {
             args.extend(strings(["--device", "nvidia.com/gpu=all"]));
+            if !config.env.contains_key("NVIDIA_DRIVER_CAPABILITIES") {
+                env_arg(&mut args, "NVIDIA_DRIVER_CAPABILITIES", "all");
+            }
         }
     }
     for device in &config.devices {
-        let path = mount_path(device)?;
+        if device.is_optional() && !device.path().exists() {
+            continue;
+        }
+        let path = mount_path(device.path())?;
         // Podman otherwise uses the resolved device node as the guest path.
         args.extend(["--device".into(), format!("{path}:{path}")]);
     }
@@ -149,7 +177,7 @@ pub(crate) fn create_args(
 
     if config.capabilities.virtual_gui {
         let state = isolated_home.with_file_name("gui");
-        bind(&mut args, &state, VIRTUAL_GUI_DIR, false)?;
+        bind_with_relabel(&mut args, &state, VIRTUAL_GUI_DIR, false, private_relabel)?;
         env_arg(&mut args, "DISPLAY", "");
         env_arg(&mut args, "XAUTHORITY", "");
         env_arg(&mut args, "WAYLAND_DISPLAY", "/run/phub-gui/wayland-1");
@@ -278,15 +306,45 @@ pub(crate) fn mount_path(path: &Path) -> Result<&str, CoreError> {
         })
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Relabel {
+    None,
+    Shared,
+    Private,
+}
+
 fn bind(
     args: &mut Vec<String>,
     source: &Path,
     target: &str,
     read_only: bool,
 ) -> Result<(), CoreError> {
+    bind_with_relabel(args, source, target, read_only, Relabel::None)
+}
+
+fn bind_with_relabel(
+    args: &mut Vec<String>,
+    source: &Path,
+    target: &str,
+    read_only: bool,
+    relabel: Relabel,
+) -> Result<(), CoreError> {
     let source = mount_path(source)?;
-    let options = if read_only { ":ro" } else { "" };
-    args.extend(strings(["-v", &format!("{source}:{target}{options}")]));
+    let mut opts = Vec::new();
+    if read_only {
+        opts.push("ro");
+    }
+    match relabel {
+        Relabel::None => {}
+        Relabel::Shared => opts.push("z"),
+        Relabel::Private => opts.push("Z"),
+    }
+    let spec = if opts.is_empty() {
+        format!("{source}:{target}")
+    } else {
+        format!("{source}:{target}:{}", opts.join(","))
+    };
+    args.extend(strings(["-v", &spec]));
     Ok(())
 }
 
@@ -487,17 +545,77 @@ mod tests {
     }
 
     #[test]
-    fn isolated_default_and_selinux_confinement_omit_relaxing_flags() {
+    fn isolated_default_and_selinux_confinement_relabel_only_managed_mounts() {
         let dir = tempfile::tempdir().unwrap();
         let mut config = configure("sample", None, None).unwrap();
         config.capabilities.selinux_confinement = true;
+        config.capabilities.gui = true;
+        config.capabilities.audio = true;
+        config.capabilities.usb_bus = true;
         let entry = ProjectEntry::new(&config, dir.path().into(), &[]).unwrap();
         let args =
             build_create_args(&config, &entry, &host(), Path::new("/isolated/home")).unwrap();
         assert!(args.contains(&"--network=pasta".into()));
         assert!(args.contains(&"--ipc=private".into()));
-        assert!(!args.contains(&"--group-add=keep-groups".into()));
         assert!(!args.iter().any(|arg| arg == "label=disable"));
+        assert!(args.contains(&format!("{}:/workspace:z", dir.path().display())));
+        assert!(args.contains(&"/isolated/home:/home/dev:Z".into()));
+        // Host sockets and /dev/bus/usb must NEVER be relabeled.
+        assert!(args.contains(&"/tmp/.X11-unix:/tmp/.X11-unix".into()));
+        assert!(args.contains(&"/dev/bus/usb:/dev/bus/usb".into()));
+        assert!(args.contains(&"/run/user/1000/wayland-1:/run/user/1000/wayland-1".into()));
+        assert!(args.contains(&"/run/user/1000/pipewire-0:/run/user/1000/pipewire-0".into()));
+        assert!(args.contains(&"/home/dev/.Xauthority:/run/user/1000/xauthority:ro".into()));
+
+        // Virtual GUI state dir gets :Z when selinux_confinement is enabled.
+        config.capabilities.gui = false;
+        config.capabilities.virtual_gui = true;
+        let args =
+            build_create_args(&config, &entry, &host(), Path::new("/isolated/home")).unwrap();
+        assert!(args.contains(&"/isolated/gui:/run/phub-gui:Z".into()));
+    }
+
+    #[test]
+    fn capability_dropping_and_no_root_emit_expected_security_flags() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = configure("sample", None, None).unwrap();
+        config.capabilities.drop_capabilities = true;
+        let entry = ProjectEntry::new(&config, dir.path().into(), &[]).unwrap();
+        let args =
+            build_create_args(&config, &entry, &host(), Path::new("/isolated/home")).unwrap();
+        assert!(args.contains(&"--cap-drop=ALL".into()));
+        assert!(args.contains(&"--cap-add=SETUID".into()));
+        assert!(!args.contains(&"--security-opt=no-new-privileges".into()));
+
+        config.capabilities.no_root = true;
+        let args =
+            build_create_args(&config, &entry, &host(), Path::new("/isolated/home")).unwrap();
+        assert!(args.contains(&"--cap-drop=ALL".into()));
+        assert!(!args.contains(&"--cap-add=SETUID".into()));
+        assert!(args.contains(&"--security-opt=no-new-privileges".into()));
+    }
+
+    #[test]
+    fn optional_missing_devices_are_skipped_while_present_devices_are_mounted() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = configure("sample", None, None).unwrap();
+        let present = dir.path().join("present-dev");
+        std::os::unix::fs::symlink("/dev/null", &present).unwrap();
+        config.devices = vec![
+            crate::config::DeviceConfig::Detailed {
+                path: dir.path().join("unplugged-ttyUSB0"),
+                optional: true,
+            },
+            crate::config::DeviceConfig::Detailed {
+                path: present.clone(),
+                optional: true,
+            },
+        ];
+        let entry = ProjectEntry::new(&config, dir.path().into(), &[]).unwrap();
+        let args =
+            build_create_args(&config, &entry, &host(), Path::new("/isolated/home")).unwrap();
+        assert!(!args.iter().any(|arg| arg.contains("unplugged-ttyUSB0")));
+        assert!(args.contains(&format!("{}:{}", present.display(), present.display())));
     }
 
     #[test]
@@ -508,7 +626,7 @@ mod tests {
         config.devices.push("/dev/ttyUSB0".into());
         let serial_alias = dir.path().join("serial-by-id");
         std::os::unix::fs::symlink("/dev/null", &serial_alias).unwrap();
-        config.devices.push(serial_alias.clone());
+        config.devices.push(serial_alias.clone().into());
         let entry = ProjectEntry::new(&config, dir.path().into(), &[]).unwrap();
         let args =
             build_create_args(&config, &entry, &host(), Path::new("/data/envs/id/home")).unwrap();
@@ -630,6 +748,10 @@ mod tests {
         assert!(
             args.windows(2)
                 .any(|pair| pair == ["--device", "nvidia.com/gpu=all"])
+        );
+        assert!(
+            args.windows(2)
+                .any(|pair| pair == ["-e", "NVIDIA_DRIVER_CAPABILITIES=all"])
         );
         assert!(!args.iter().any(|arg| arg == "/dev/dri"));
 

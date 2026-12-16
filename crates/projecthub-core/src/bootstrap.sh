@@ -59,6 +59,9 @@ install_sudo() {
     elif [ -f /etc/arch-release ] && command -v pacman >/dev/null 2>&1; then
         echo 'phub: Installing sudo' >&2
         pacman -Syu --needed --noconfirm sudo >&2
+    elif command -v dnf >/dev/null 2>&1; then
+        echo 'phub: Installing sudo' >&2
+        dnf install -y --setopt=install_weak_deps=False sudo >&2
     else
         return 1
     fi
@@ -81,6 +84,19 @@ configure_root() {
             '$6$rounds=100000$'*) inherited=yes ;;
             *) echo 'Invalid root password in protected snapshot.' >&2; return 1 ;;
         esac
+    fi
+    if [ "${10:-allow-root}" = no-root ]; then
+        rm -f "$policy" /etc/sudoers.d/99-projecthub
+        if [ -f /etc/sudoers ]; then
+            staged=$(mktemp /etc/sudoers.phub.XXXXXX)
+            if awk -v line="#include $policy" '$0 != line { print }' /etc/sudoers > "$staged" &&
+                visudo -cqf "$staged" && mv -f "$staged" /etc/sudoers; then
+                :
+            else
+                rm -f "$staged"
+            fi
+        fi
+        return 0
     fi
     if [ "$hash" = '!' ] && [ -f "$protected" ]; then
         printf 'root:!\n' | chpasswd -e

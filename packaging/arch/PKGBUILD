@@ -1,6 +1,6 @@
 # Maintainer: ProjectHub Contributors <https://github.com/aToom13/ProjectHub>
 pkgname=projecthub-bin
-pkgver=0.4.0
+pkgver=0.4.1
 pkgrel=1
 pkgdesc='Manage isolated Linux project environments with rootless Podman'
 arch=('x86_64')

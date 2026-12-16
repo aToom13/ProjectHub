@@ -6,6 +6,8 @@ on:
 
 permissions:
   contents: write
+  id-token: write
+  attestations: write
 
 jobs:
   linux-x86_64:
@@ -60,6 +62,12 @@ jobs:
             rm -rf "$pkg_dir"
           done
 
+          # Arch PKGBUILD with real source SHA-256
+          tarball_sha=$(sha256sum "dist/projecthub-${version}-linux-x86_64.tar.gz" | awk '{print $1}')
+          sed -e "s/^pkgver=.*/pkgver=${version}/" \
+              -e "s/^sha256sums=.*/sha256sums=('${tarball_sha}')/" \
+              packaging/arch/PKGBUILD > dist/PKGBUILD
+
           # Debian .deb package
           bash packaging/deb/build-deb.sh "${version}" amd64 \
             target/release/phub target/release/phub-mcp \
@@ -90,6 +98,69 @@ jobs:
               sha256sum --check "${asset}.sha256"
             done
           )
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-x86_64
+          path: dist/*
+
+  linux-aarch64:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
+      - run: |
+          rustup toolchain install 1.100.0 --profile minimal
+          rustup target add --toolchain 1.100.0 aarch64-unknown-linux-musl
+      - run: cargo +1.100.0 build --release --locked --target aarch64-unknown-linux-musl -p phub-cli -p phub-mcp
+      - name: Package ARM64 musl assets
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          test "$(target/aarch64-unknown-linux-musl/release/phub --version)" = "phub ${version}"
+          test "$(target/aarch64-unknown-linux-musl/release/phub-mcp --version)" = "phub ${version}"
+
+          mkdir -p dist
+          install -Dm755 target/aarch64-unknown-linux-musl/release/phub dist/phub-linux-aarch64-musl
+          install -Dm755 target/aarch64-unknown-linux-musl/release/phub-mcp dist/phub-mcp-linux-aarch64-musl
+
+          pkg_dir="dist/projecthub-${version}-linux-aarch64-musl"
+          mkdir -p "$pkg_dir"
+          install -Dm755 dist/phub-linux-aarch64-musl "$pkg_dir/phub"
+          install -Dm755 dist/phub-mcp-linux-aarch64-musl "$pkg_dir/phub-mcp"
+          cp LICENSE README.md "$pkg_dir/"
+          tar -C dist -czf "dist/projecthub-${version}-linux-aarch64-musl.tar.gz" "projecthub-${version}-linux-aarch64-musl"
+          rm -rf "$pkg_dir"
+
+          (
+            cd dist
+            for asset in \
+              phub-linux-aarch64-musl \
+              phub-mcp-linux-aarch64-musl \
+              "projecthub-${version}-linux-aarch64-musl.tar.gz"; do
+              sha256sum "$asset" > "${asset}.sha256"
+              sha256sum --check "${asset}.sha256"
+            done
+          )
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-aarch64
+          path: dist/*
+
+  publish:
+    needs: [linux-x86_64, linux-aarch64]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: 'dist/*'
       - name: Publish GitHub release
         env:
           GH_TOKEN: ${{ github.token }}

@@ -6,7 +6,8 @@ use serde::Deserialize;
 
 use super::{Hub, Seed, parse_output};
 use crate::{
-    config::{NetworkMode, ProjectConfig, Service, valid_data_path},
+    build::{Recipe, service_image_tag},
+    config::{Capabilities, NetworkMode, ProjectConfig, Service, valid_data_path},
     error::{CoreError, after_recovery, invalid},
     podman_spec::{mount_path, strings},
     registry::{ProjectEntry, private_dir},
@@ -16,15 +17,31 @@ use crate::{
 impl<R: CommandRunner> Hub<R> {
     pub(super) fn prepare_service_images(
         &self,
+        entry: &ProjectEntry,
         config: &ProjectConfig,
         seed: Option<&Seed>,
         notify: &impl Fn(&str),
     ) -> Result<(), CoreError> {
         for (name, service) in &config.services {
-            let image = service_image(name, service, seed);
-            self.ensure_image(image, notify)?;
+            let image = service_image(entry, name, service, seed);
+            if seed.and_then(|s| s.services.get(name)).is_none()
+                && let Some(build) = &service.build
+            {
+                let recipe = Recipe::read(&entry.workspace_path, build)?;
+                let ignore = recipe.ignore_file(&self.data)?;
+                self.owned_build_exists(entry, &image)?;
+                notify(&format!("Building sidecar {name} ({image})"));
+                self.runner
+                    .run_progress(
+                        "podman",
+                        &recipe.args_for_tag(entry, &image, build, ignore.path())?,
+                    )?
+                    .checked("Build sidecar image")?;
+            } else {
+                self.ensure_image(&image, notify)?;
+            }
             if service.data_volume {
-                self.service_data_path(service, image)?;
+                self.service_data_path(service, &image)?;
             }
         }
         Ok(())
@@ -67,14 +84,16 @@ impl<R: CommandRunner> Hub<R> {
             return Err(invalid("Podman did not return a project pod ID"));
         }
         for (service_name, service) in &config.services {
+            let image = service_image(entry, service_name, service, seed);
             let created = self
                 .service_args(
                     entry,
+                    &config.capabilities,
                     pod,
                     &format!("{}{service_name}", service_prefix(entry, alternate)),
                     service_name,
                     service,
-                    service_image(service_name, service, seed),
+                    &image,
                 )
                 .and_then(|args| self.capture(&args))
                 .and_then(|out| out.checked("Create project sidecar"));
@@ -85,9 +104,11 @@ impl<R: CommandRunner> Hub<R> {
         Ok(Some(pod.to_owned()))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn service_args(
         &self,
         entry: &ProjectEntry,
+        capabilities: &Capabilities,
         pod: &str,
         container_name: &str,
         name: &str,
@@ -108,6 +129,15 @@ impl<R: CommandRunner> Hub<R> {
             "--pull=never",
         ])
         .to_vec();
+        if !capabilities.selinux_confinement {
+            args.extend(strings(["--security-opt", "label=disable"]));
+        }
+        if capabilities.drop_capabilities {
+            args.push("--cap-drop=ALL".into());
+        }
+        if capabilities.no_root {
+            args.push("--security-opt=no-new-privileges".into());
+        }
         for (key, value) in &service.env {
             args.extend(strings(["--env", &format!("{key}={value}")]));
         }
@@ -132,9 +162,14 @@ impl<R: CommandRunner> Hub<R> {
                     ));
                 }
             }
+            let suffix = if capabilities.selinux_confinement {
+                ":Z"
+            } else {
+                ""
+            };
             args.extend(strings([
                 "--volume",
-                &format!("{}:{target}", mount_path(&source)?),
+                &format!("{}:{target}{suffix}", mount_path(&source)?),
             ]));
         }
         if let Some(entrypoint) = &service.entrypoint {
@@ -174,7 +209,7 @@ impl<R: CommandRunner> Hub<R> {
         }
         Err(invalid(format!(
             "Set data_path for service image {} with no single declared data volume",
-            service.image
+            image
         )))
     }
 
@@ -264,9 +299,19 @@ impl<R: CommandRunner> Hub<R> {
     }
 }
 
-fn service_image<'a>(name: &str, service: &'a Service, seed: Option<&'a Seed>) -> &'a str {
-    seed.and_then(|seed| seed.services.get(name))
-        .map_or(&service.image, String::as_str)
+fn service_image(
+    entry: &ProjectEntry,
+    name: &str,
+    service: &Service,
+    seed: Option<&Seed>,
+) -> String {
+    if let Some(seeded) = seed.and_then(|seed| seed.services.get(name)) {
+        return seeded.clone();
+    }
+    service
+        .image
+        .clone()
+        .unwrap_or_else(|| service_image_tag(entry, name))
 }
 
 fn pod_name(entry: &ProjectEntry, alternate: bool) -> String {
@@ -366,7 +411,8 @@ mod tests {
         config.services.insert(
             "db".into(),
             Service {
-                image: "docker.io/library/redis:7".into(),
+                image: Some("docker.io/library/redis:7".into()),
+                build: None,
                 command: Vec::new(),
                 entrypoint: None,
                 env: BTreeMap::new(),
@@ -404,7 +450,8 @@ mod tests {
             config.services.insert(
                 "db".into(),
                 Service {
-                    image: "docker.io/library/redis:7".into(),
+                    image: Some("docker.io/library/redis:7".into()),
+                    build: None,
                     command: Vec::new(),
                     entrypoint: None,
                     env: BTreeMap::new(),
@@ -448,7 +495,50 @@ mod tests {
                     calls[0].1
                 );
             }
+            assert!(
+                calls[1]
+                    .1
+                    .windows(2)
+                    .any(|pair| pair == ["--security-opt", "label=disable"])
+            );
         }
+    }
+
+    #[test]
+    fn sidecar_applies_selinux_cap_drop_and_no_root_consistently() {
+        let dir = tempfile::tempdir().unwrap();
+        let (hub, entry) = test_hub_and_entry(dir.path());
+        hub.prepare_home(&entry).unwrap();
+        let caps = Capabilities {
+            selinux_confinement: true,
+            drop_capabilities: true,
+            no_root: true,
+            ..Capabilities::default()
+        };
+        let service = Service {
+            image: Some("docker.io/library/redis:7".into()),
+            build: None,
+            command: Vec::new(),
+            entrypoint: None,
+            env: BTreeMap::new(),
+            data_volume: true,
+            data_path: Some("/data".into()),
+        };
+        let args = hub
+            .service_args(
+                &entry,
+                &caps,
+                "pod-1",
+                "svc-db",
+                "db",
+                &service,
+                "docker.io/library/redis:7",
+            )
+            .unwrap();
+        assert!(!args.iter().any(|arg| arg == "label=disable"));
+        assert!(args.contains(&"--cap-drop=ALL".into()));
+        assert!(args.contains(&"--security-opt=no-new-privileges".into()));
+        assert!(args.iter().any(|arg| arg.ends_with(":/data:Z")));
     }
 
     #[test]

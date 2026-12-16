@@ -100,7 +100,7 @@ pub struct ProjectConfig {
     pub capabilities: Capabilities,
     /// Additional host devices.
     #[serde(default)]
-    pub devices: Vec<PathBuf>,
+    pub devices: Vec<DeviceConfig>,
     /// Additional container environment variables.
     #[serde(default)]
     pub env: BTreeMap<String, String>,
@@ -131,12 +131,64 @@ pub struct Build {
     pub args: BTreeMap<String, String>,
 }
 
+/// Host device passthrough entry supporting optional hot-plug devices.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(untagged)]
+pub enum DeviceConfig {
+    /// Simple required device node path (backward-compatible string form).
+    Path(PathBuf),
+    /// Structured device entry allowing hot-plug devices to be marked optional.
+    Detailed {
+        /// Absolute path to the host device node or symlink.
+        path: PathBuf,
+        /// Skip missing devices at container creation/startup instead of failing.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        optional: bool,
+    },
+}
+
+impl DeviceConfig {
+    /// Return the configured host device path.
+    pub fn path(&self) -> &Path {
+        match self {
+            Self::Path(path) | Self::Detailed { path, .. } => path,
+        }
+    }
+
+    /// Return `true` when this device may be absent at container startup.
+    pub fn is_optional(&self) -> bool {
+        matches!(self, Self::Detailed { optional: true, .. })
+    }
+}
+
+impl From<PathBuf> for DeviceConfig {
+    fn from(path: PathBuf) -> Self {
+        Self::Path(path)
+    }
+}
+
+impl From<&Path> for DeviceConfig {
+    fn from(path: &Path) -> Self {
+        Self::Path(path.to_path_buf())
+    }
+}
+
+impl From<&str> for DeviceConfig {
+    fn from(path: &str) -> Self {
+        Self::Path(PathBuf::from(path))
+    }
+}
+
 /// Configuration for one Podman sidecar.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Service {
     /// OCI image reference.
-    pub image: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<String>,
+    /// Local Containerfile build recipe for this sidecar.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build: Option<Build>,
     /// Override the image's command arguments, preserving its entrypoint.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub command: Vec<String>,
@@ -199,6 +251,12 @@ pub struct Capabilities {
     /// Keep SELinux container labeling active instead of passing `--security-opt label=disable`.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub selinux_confinement: bool,
+    /// Drop all Linux capabilities (`--cap-drop=ALL`, retaining only minimal bootstrap caps unless `no_root` is enabled).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub drop_capabilities: bool,
+    /// Block privilege escalation (`--security-opt=no-new-privileges`) and omit container `NOPASSWD` sudo setup.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub no_root: bool,
 }
 
 /// Network namespace selection.
@@ -263,6 +321,10 @@ pub struct SecurityPatch {
     pub keep_groups: Option<bool>,
     /// Override SELinux container labeling confinement (`--security-opt label=disable` when false).
     pub selinux_confinement: Option<bool>,
+    /// Override `--cap-drop=ALL` capability dropping.
+    pub drop_capabilities: Option<bool>,
+    /// Override `no-new-privileges` / disabling `NOPASSWD` sudo in container bootstrap.
+    pub no_root: Option<bool>,
 }
 
 impl Access {
@@ -322,6 +384,31 @@ impl Capabilities {
         if let Some(selinux_confinement) = patch.selinux_confinement {
             self.selinux_confinement = selinux_confinement;
         }
+        if let Some(drop_capabilities) = patch.drop_capabilities {
+            self.drop_capabilities = drop_capabilities;
+        }
+        if let Some(no_root) = patch.no_root {
+            self.no_root = no_root;
+        }
+    }
+
+    /// Return `true` when transitioning from `current` to `self` widens any host access or weakens confinement.
+    pub fn is_escalation_from(&self, current: &Self) -> bool {
+        (current.network == NetworkMode::Isolated && self.network == NetworkMode::Host)
+            || (current.ipc == IpcMode::Private && self.ipc == IpcMode::Host)
+            || (!current.gpu && self.gpu)
+            || (!current.gui && self.gui)
+            || (!current.virtual_gui && self.virtual_gui)
+            || (!current.audio && self.audio)
+            || (!current.usb_bus && self.usb_bus)
+            || (!current.keep_groups && self.keep_groups)
+            || (current.selinux_confinement && !self.selinux_confinement)
+            || (current.drop_capabilities && !self.drop_capabilities)
+            || (current.no_root && !self.no_root)
+            || self
+                .ports
+                .iter()
+                .any(|(host, guest)| current.ports.get(host) != Some(guest))
     }
 
     /// Return the preset name matching these capabilities (ignoring `ports`), or `"custom"`.
@@ -383,6 +470,16 @@ impl Capabilities {
         } else {
             let _ = capabilities.remove("selinux_confinement");
         }
+        if self.drop_capabilities {
+            capabilities.set("drop_capabilities", true);
+        } else {
+            let _ = capabilities.remove("drop_capabilities");
+        }
+        if self.no_root {
+            capabilities.set("no_root", true);
+        } else {
+            let _ = capabilities.remove("no_root");
+        }
         Ok(())
     }
 }
@@ -400,6 +497,8 @@ impl Default for Capabilities {
             ipc: IpcMode::Private,
             keep_groups: false,
             selinux_confinement: false,
+            drop_capabilities: false,
+            no_root: false,
         }
     }
 }
@@ -485,7 +584,19 @@ impl ProjectConfig {
         }
         for (name, service) in &self.services {
             validate_name(name)?;
-            validate_image(&service.image)?;
+            match (&service.image, &service.build) {
+                (Some(image), None) => validate_image(image)?,
+                (None, Some(build)) => {
+                    validate_build_path(&build.context)?;
+                    validate_build_path(&build.containerfile)?;
+                    validate_variables(&build.args)?;
+                }
+                _ => {
+                    return Err(invalid(format!(
+                        "Service {name} must specify exactly one of image or build"
+                    )));
+                }
+            }
             validate_variables(&service.env)?;
             if service.command.iter().any(|arg| arg.contains('\0'))
                 || service.entrypoint.as_ref().is_some_and(|args| {
@@ -538,7 +649,8 @@ impl ProjectConfig {
                 "workspace.container_path {value:?} must be absolute, normalized and outside system mounts. Set it to /workspace to use the default mount."
             )));
         }
-        for device in &self.devices {
+        for entry in &self.devices {
+            let device = entry.path();
             let valid = device.is_absolute()
                 && device.to_str().is_some_and(|p| {
                     let rest = &p[1..];
@@ -710,7 +822,69 @@ mod tests {
         assert_eq!(config.capabilities.network, NetworkMode::Isolated);
         assert_eq!(config.capabilities.ipc, IpcMode::Private);
         assert!(!config.capabilities.keep_groups && !config.capabilities.selinux_confinement);
+        assert!(!config.capabilities.drop_capabilities && !config.capabilities.no_root);
         assert!(config.env.is_empty() && config.setup.is_empty() && config.devices.is_empty());
+    }
+
+    #[test]
+    fn capabilities_escalation_checks_every_privilege_direction() {
+        let base = Capabilities::default();
+        assert!(!base.is_escalation_from(&base));
+
+        // Tightening is never an escalation.
+        let stricter = Capabilities {
+            selinux_confinement: true,
+            drop_capabilities: true,
+            no_root: true,
+            ..base.clone()
+        };
+        assert!(!stricter.is_escalation_from(&base));
+        // Weakening confinement IS an escalation.
+        assert!(base.is_escalation_from(&stricter));
+
+        // Widening network/ipc/flags/ports is an escalation.
+        for wider in [
+            Capabilities {
+                network: NetworkMode::Host,
+                ..base.clone()
+            },
+            Capabilities {
+                ipc: IpcMode::Host,
+                ..base.clone()
+            },
+            Capabilities {
+                gpu: true,
+                ..base.clone()
+            },
+            Capabilities {
+                gui: true,
+                ..base.clone()
+            },
+            Capabilities {
+                virtual_gui: true,
+                ..base.clone()
+            },
+            Capabilities {
+                audio: true,
+                ..base.clone()
+            },
+            Capabilities {
+                usb_bus: true,
+                ..base.clone()
+            },
+            Capabilities {
+                keep_groups: true,
+                ..base.clone()
+            },
+            Capabilities {
+                ports: BTreeMap::from([(8080, 80)]),
+                ..base.clone()
+            },
+        ] {
+            assert!(wider.is_escalation_from(&base), "{wider:?}");
+            // Moving back to tighter from wider is NOT an escalation.
+            assert!(!base.is_escalation_from(&wider), "{wider:?}");
+        }
     }
 
     #[test]
@@ -902,7 +1076,7 @@ mod tests {
             PathBuf::from("/dev/tty\0"),
             PathBuf::from(OsString::from_vec(b"/dev/\xff".to_vec())),
         ] {
-            config.devices = vec![bad_path.clone()];
+            config.devices = vec![bad_path.clone().into()];
             assert!(
                 config.validate().is_err(),
                 "expected device path to be rejected: {:?}",
@@ -911,10 +1085,22 @@ mod tests {
         }
 
         config.devices = vec![
-            PathBuf::from("/dev/ttyUSB0"),
-            PathBuf::from("/dev/serial/by-id/usb-test"),
+            DeviceConfig::from("/dev/ttyUSB0"),
+            DeviceConfig::Detailed {
+                path: PathBuf::from("/dev/serial/by-id/usb-test"),
+                optional: true,
+            },
         ];
         config.validate().unwrap();
+
+        let loaded: ProjectConfig = serde_yaml_ng::from_str(
+            "version: 1\nname: drone\nimage: ubuntu\ndevices:\n  - /dev/video0\n  - {path: /dev/ttyUSB0, optional: true}\n",
+        )
+        .unwrap();
+        loaded.validate().unwrap();
+        assert!(!loaded.devices[0].is_optional());
+        assert!(loaded.devices[1].is_optional());
+        assert_eq!(loaded.devices[1].path(), Path::new("/dev/ttyUSB0"));
     }
 
     #[test]

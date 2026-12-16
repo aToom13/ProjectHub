@@ -98,8 +98,14 @@ pub(super) async fn app_logs(args: AppParams) -> Result<CallToolResult, ErrorDat
     project_query(args.project, move |hub, entry| {
         let workspace = active_app_workspace(&hub, &entry, &args.app)?;
         let raw_log = workspace.app_logs(&entry.id, &args.app)?;
+        let truncated = raw_log.len() > OUTPUT_LIMIT;
         let log = bound_tail_str(&raw_log, OUTPUT_LIMIT);
-        Ok(json!({"project": entry.name, "app": args.app, "log": log}))
+        Ok(json!({
+            "project": entry.name,
+            "app": args.app,
+            "log": log,
+            "truncated": truncated,
+        }))
     })
     .await
 }
@@ -138,8 +144,9 @@ pub(super) async fn open_shell_session(args: OpenShellParams) -> Result<CallTool
 pub(super) async fn read_shell_session(args: ShellParams) -> Result<CallToolResult, ErrorData> {
     shell_query(args.project, args.session, |workspace, session| {
         let raw_output = workspace.shell_output(session)?;
+        let truncated = raw_output.len() > OUTPUT_LIMIT;
         let output = bound_tail_str(&raw_output, OUTPUT_LIMIT);
-        Ok(json!({"output": output}))
+        Ok(json!({"output": output, "truncated": truncated}))
     })
     .await
 }

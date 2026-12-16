@@ -194,7 +194,7 @@ impl<R: CommandRunner> Hub<R> {
                 device.path.display()
             )));
         }
-        if !config.devices.contains(&device.path) {
+        if !config.devices.iter().any(|item| item.path() == device.path) {
             edit_devices(entry, &config.devices, &device.path, true, notify)?;
         }
         Ok(device.path)
@@ -212,7 +212,7 @@ impl<R: CommandRunner> Hub<R> {
     ) -> Result<bool, CoreError> {
         let _lock = self.lock_project(entry)?;
         let config = self.load_config(entry)?;
-        if !config.devices.iter().any(|device| device == path) {
+        if !config.devices.iter().any(|device| device.path() == path) {
             return Ok(false);
         }
         edit_devices(entry, &config.devices, path, false, notify)?;
@@ -222,7 +222,7 @@ impl<R: CommandRunner> Hub<R> {
 
 fn edit_devices(
     entry: &ProjectEntry,
-    devices: &[PathBuf],
+    devices: &[crate::config::DeviceConfig],
     device: &Path,
     attach: bool,
     notify: impl Fn(&str),
@@ -237,9 +237,9 @@ fn edit_devices(
             .to_str()
             .ok_or_else(|| invalid("Device path must be UTF-8"))?;
         if attach {
-            expected.devices.push(device.to_owned());
+            expected.devices.push(device.to_owned().into());
         } else {
-            expected.devices.retain(|item| item != device);
+            expected.devices.retain(|item| item.path() != device);
         }
         if let Some(sequence) = mapping.get_sequence("devices")
             && !expected.devices.is_empty()
@@ -248,7 +248,7 @@ fn edit_devices(
                 sequence.push(device_text);
             } else {
                 for (index, existing) in devices.iter().enumerate().rev() {
-                    if existing == device {
+                    if existing.path() == device {
                         sequence.remove(index);
                     }
                 }
@@ -257,8 +257,9 @@ fn edit_devices(
             let values = expected
                 .devices
                 .iter()
-                .map(|path| {
-                    let path = path
+                .map(|item| {
+                    let path = item
+                        .path()
                         .to_str()
                         .ok_or_else(|| invalid("Device path must be UTF-8"))?;
                     Ok(yaml_edit::YamlValue::scalar(path))
@@ -287,7 +288,7 @@ mod tests {
         edit_devices(&entry, &[], camera, true, |_| {}).unwrap();
         assert!(edit_devices(&entry, &[], camera, true, |_| {}).is_err());
         let updated = ProjectConfig::load(temp.path()).unwrap();
-        assert_eq!(updated.devices, [camera]);
+        assert_eq!(updated.devices, [camera.into()]);
         edit_devices(&entry, &updated.devices, camera, false, |_| {}).unwrap();
         let text = fs::read_to_string(&path).unwrap();
         assert!(text.contains("# project notes") && text.contains("# pass-through devices"));

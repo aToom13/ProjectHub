@@ -1,14 +1,18 @@
 %global debug_package %{nil}
 
 Name:           projecthub
-Version:        %{?_version}%{!?_version:0.4.0}
+Version:        %{?_version}%{!?_version:0.4.1}
 Release:        1%{?dist}
 Summary:        Manage isolated Linux project environments with rootless Podman
 License:        MIT
 URL:            https://github.com/aToom13/ProjectHub
 ExclusiveArch:  x86_64
 
+%if 0%{?suse_version}
+Recommends:     podman crun tmux passt shadow jq tar curl
+%else
 Recommends:     podman crun tmux passt shadow-utils jq tar curl
+%endif
 
 %description
 ProjectHub runs trusted project workspaces inside rootless Podman containers

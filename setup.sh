@@ -7,6 +7,7 @@ musl_asset=phub-linux-x86_64-musl
 mode=
 yes=false
 use_static=false
+with_gui=false
 skip_deps=false
 modify_path=true
 register_codex=true
@@ -31,6 +32,7 @@ Actions:
 Options:
   --yes, -y               Confirm prompts without interactive confirmation
   --static                Prefer the statically linked musl binary
+  --with-gui              Also install optional python-gobject / gtk-vnc packages for private GUI VNC viewer
   --skip-deps             Skip automatic distro package installation
   --no-modify-path        Do not add ~/.local/bin to shell startup files
   --no-codex              Do not auto-register ProjectHub in Codex MCP
@@ -49,6 +51,7 @@ while (($#)); do
             ;;
         --yes|-y) yes=true ;;
         --static) use_static=true ;;
+        --with-gui) with_gui=true ;;
         --skip-deps) skip_deps=true ;;
         --no-modify-path) modify_path=false ;;
         --no-codex) register_codex=false ;;
@@ -226,8 +229,19 @@ if [[ "$mode" == remove ]]; then
     exit
 fi
 
-[[ $(uname -s) == Linux && $(uname -m) == x86_64 ]] ||
-    fail 'This release supports Linux x86-64.'
+[[ $(uname -s) == Linux ]] || fail 'This release supports Linux.'
+arch=$(uname -m)
+case "$arch" in
+    x86_64)
+        asset=phub-linux-x86_64
+        musl_asset=phub-linux-x86_64-musl
+        ;;
+    aarch64)
+        asset=phub-linux-aarch64-musl
+        musl_asset=phub-linux-aarch64-musl
+        ;;
+    *) fail "Unsupported architecture '$arch' (expected x86_64 or aarch64)." ;;
+esac
 
 distro_family=generic
 distro_name=Linux
@@ -242,7 +256,7 @@ if [[ -r /etc/os-release ]]; then
         *' opensuse '*|*' suse '*) distro_family=suse ;;
     esac
 fi
-printf 'Detected %s (%s, x86-64).\n' "$distro_name" "$distro_family"
+printf 'Detected %s (%s, %s).\n' "$distro_name" "$distro_family" "$arch"
 
 if [[ "$mode" == update ]]; then
     owned_link && [[ -x "$binary" && ! -L "$binary" ]] ||
@@ -323,12 +337,16 @@ check_and_install_deps() {
     done
 
     if ! python3 -c 'import gi; gi.require_version("GtkVnc", "2.0"); from gi.repository import GtkVnc' >/dev/null 2>&1; then
-        case "$distro_family" in
-            arch) packages+=(python-gobject gtk-vnc) ;;
-            debian) packages+=(python3-gi gir1.2-gtk-vnc-2.0) ;;
-            fedora) packages+=(python3-gobject gtk-vnc2) ;;
-            suse) packages+=(python3-gobject typelib-1_0-GtkVnc-2_0) ;;
-        esac
+        if "$with_gui"; then
+            case "$distro_family" in
+                arch) packages+=(python-gobject gtk-vnc) ;;
+                debian) packages+=(python3-gi gir1.2-gtk-vnc-2.0) ;;
+                fedora) packages+=(python3-gobject gtk-vnc2) ;;
+                suse) packages+=(python3-gobject typelib-1_0-GtkVnc-2_0) ;;
+            esac
+        else
+            printf 'Note: optional GtkVnc GUI viewer packages were skipped (use --with-gui to install them).\n'
+        fi
     fi
 
     if (( ${#packages[@]} )); then

@@ -304,7 +304,7 @@ impl<R: CommandRunner> Hub<R> {
         let mut host = self.host()?;
         check_devices(&config)?;
         let prepared = self.prepare_image(entry, &config, &notify)?;
-        self.prepare_service_images(&config, None, &notify)?;
+        self.prepare_service_images(entry, &config, None, &notify)?;
         let previous = self.meta(entry)?;
         let alternate = previous.as_ref().is_some_and(|meta| meta.alternate);
         let mut recovery = match (previous, self.inspect(entry)?) {
@@ -705,7 +705,7 @@ impl<R: CommandRunner> Hub<R> {
             } else {
                 self.prepare_image(entry, config, &notify)?
             };
-            self.prepare_service_images(config, seed.as_ref(), &notify)?;
+            self.prepare_service_images(entry, config, seed.as_ref(), &notify)?;
             if interactive {
                 notify("Creating project container");
             }
@@ -939,6 +939,7 @@ umask 077
     ) -> Result<(), CoreError> {
         // Bootstrap's marker also detects a replaced or manually reset container layer.
         let policy = self.root_policy_file(entry)?;
+        let no_root = self.load_config(entry)?.capabilities.no_root;
         let mut bootstrap = root_setup_args(id, include_str!("../bootstrap.sh"));
         if policy.is_some() {
             bootstrap.insert(1, "-i".into());
@@ -958,6 +959,7 @@ umask 077
                 "default"
             },
             if interactive { "interactive" } else { "batch" },
+            if no_root { "no-root" } else { "allow-root" },
         ]));
         let mut result =
             self.runner
@@ -1051,11 +1053,15 @@ umask 077
 }
 
 pub(super) fn check_devices(config: &ProjectConfig) -> Result<(), CoreError> {
-    for device in &config.devices {
+    for entry in &config.devices {
+        let device = entry.path();
         let meta = match fs::metadata(device) {
             Ok(meta) => meta,
             Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                return Err(CoreError::MissingDevice(device.clone()));
+                if entry.is_optional() {
+                    continue;
+                }
+                return Err(CoreError::MissingDevice(device.to_path_buf()));
             }
             Err(err) => {
                 return Err(io_error("Inspect device", device, err));

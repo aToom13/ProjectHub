@@ -370,6 +370,10 @@ pub(super) struct SecurityUpdateParams {
     pub(super) keep_groups: Option<bool>,
     /// Enable or disable SELinux container confinement.
     pub(super) selinux_confinement: Option<bool>,
+    /// Enable or disable `--cap-drop=ALL` capability dropping.
+    pub(super) drop_capabilities: Option<bool>,
+    /// Enable or disable `--security-opt=no-new-privileges` and omitting container `NOPASSWD` sudo.
+    pub(super) no_root: Option<bool>,
 }
 
 #[derive(Clone, Copy, Default, Deserialize, JsonSchema)]

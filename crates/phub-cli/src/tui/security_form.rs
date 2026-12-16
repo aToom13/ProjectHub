@@ -18,7 +18,7 @@ use super::{
     form::widgets::{active, base, footer, muted, picker_body, picker_detail},
 };
 
-const ROW_COUNT: usize = 10;
+const ROW_COUNT: usize = 12;
 
 pub(super) struct SecurityForm {
     caps: Capabilities,
@@ -55,6 +55,8 @@ impl SecurityForm {
             usb_bus: Some(self.caps.usb_bus),
             keep_groups: Some(self.caps.keep_groups),
             selinux_confinement: Some(self.caps.selinux_confinement),
+            drop_capabilities: Some(self.caps.drop_capabilities),
+            no_root: Some(self.caps.no_root),
         }
     }
 
@@ -131,6 +133,8 @@ impl SecurityForm {
             7 => self.caps.usb_bus = !self.caps.usb_bus,
             8 => self.caps.keep_groups = !self.caps.keep_groups,
             9 => self.caps.selinux_confinement = !self.caps.selinux_confinement,
+            10 => self.caps.drop_capabilities = !self.caps.drop_capabilities,
+            11 => self.caps.no_root = !self.caps.no_root,
             _ => {}
         }
     }
@@ -203,10 +207,20 @@ impl SecurityForm {
                 toggle(self.caps.keep_groups),
                 "Passes --group-add=keep-groups. Automatically implied when GPU, USB bus, or custom devices are configured.",
             ),
-            _ => (
+            9 => (
                 "SELinux confinement",
                 toggle(self.caps.selinux_confinement),
-                "Keeps default container SELinux labels active instead of passing --security-opt label=disable.",
+                "Keeps default container SELinux labels active and relabels managed mounts (:z/:Z) instead of passing --security-opt label=disable.",
+            ),
+            10 => (
+                "Drop capabilities",
+                toggle(self.caps.drop_capabilities),
+                "Drops Linux capabilities with --cap-drop=ALL (retaining only minimal bootstrap caps unless No-root privileges is enabled).",
+            ),
+            _ => (
+                "No-root privileges",
+                toggle(self.caps.no_root),
+                "Enables --security-opt=no-new-privileges and omits container NOPASSWD sudo setup.",
             ),
         }
     }
@@ -217,6 +231,17 @@ impl SecurityForm {
         area: Rect,
         primary_hint: &str,
         error: Option<&str>,
+    ) {
+        self.render_with_warnings(frame, area, primary_hint, error, &[]);
+    }
+
+    pub(super) fn render_with_warnings(
+        &mut self,
+        frame: &mut Frame<'_>,
+        area: Rect,
+        primary_hint: &str,
+        error: Option<&str>,
+        warnings: &[String],
     ) {
         if area.is_empty() {
             return;
@@ -273,6 +298,25 @@ impl SecurityForm {
                 format!("Published ports: {}", ports.join(", ")),
                 base(),
             ));
+        }
+        if !warnings.is_empty() {
+            detail_lines.push(Line::raw(""));
+            detail_lines.push(Line::styled(
+                format!("Import warnings ({}):", warnings.len()),
+                Style::default().fg(WARNING).add_modifier(Modifier::BOLD),
+            ));
+            for warning in warnings.iter().take(4) {
+                detail_lines.push(Line::styled(
+                    format!("• {warning}"),
+                    Style::default().fg(WARNING),
+                ));
+            }
+            if warnings.len() > 4 {
+                detail_lines.push(Line::styled(
+                    format!("... +{} more", warnings.len() - 4),
+                    Style::default().fg(WARNING),
+                ));
+            }
         }
         picker_detail(frame, detail_area, detail_lines, error);
         footer(
@@ -370,6 +414,16 @@ mod tests {
         assert!(form.capabilities().virtual_gui);
         assert!(!form.capabilities().gui);
         assert_eq!(form.capabilities().preset_label(), "custom");
+
+        // Toggling Drop capabilities and No-root privileges (rows 10 and 11).
+        form.key(KeyCode::End.into());
+        assert_eq!(form.selected(), 11);
+        form.key(KeyCode::Char(' ').into());
+        assert!(form.capabilities().no_root);
+        form.key(KeyCode::Up.into());
+        assert_eq!(form.selected(), 10);
+        form.key(KeyCode::Char(' ').into());
+        assert!(form.capabilities().drop_capabilities);
     }
 
     #[test]

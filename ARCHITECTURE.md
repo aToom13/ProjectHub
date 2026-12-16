@@ -74,8 +74,8 @@ CI runs on pushes to `main` and pull requests. The release job runs on `v*` tags
 | --- | --- |
 | Remote | [`aToom13/ProjectHub`](https://github.com/aToom13/ProjectHub) |
 | Branch | `main` |
-| Base commit | [`5f4ba9f`](https://github.com/aToom13/ProjectHub/commit/5f4ba9f), plus local changes for `0.4.0` |
-| Workspace version | `0.4.0`, from [Cargo.toml](Cargo.toml#L6) |
+| Base commit | [`74aef5f`](https://github.com/aToom13/ProjectHub/commit/74aef5f), plus local changes for `0.4.1` |
+| Workspace version | `0.4.1`, from [Cargo.toml](Cargo.toml#L6) |
 | License | MIT ([LICENSE](LICENSE)) and `license = "MIT"` across all workspace [Cargo manifests](Cargo.toml#L7) |
 
 The README is the entry point for users. The developer guide owns build and test instructions. This document follows the checked-out source, including local changes pending publication. Runtime dependencies such as Podman, tmux, optional editors, and display tools run as local host processes. The MCP server uses stdio from the client and needs no service port. [Dependency and integration guide](docs/integrations.md) · [MCP startup](crates/phub-cli/src/mcp/mod.rs)

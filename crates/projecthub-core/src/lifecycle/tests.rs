@@ -848,20 +848,25 @@ fn check_devices_rejects_directories_and_regular_files() {
     let file = dir.path().join("not-a-device");
     fs::write(&file, b"").unwrap();
     let mut config = crate::templates::configure("sample", None, None).unwrap();
-    config.devices = vec![dir.path().to_owned()];
+    config.devices = vec![dir.path().to_owned().into()];
     assert!(
         runtime::check_devices(&config)
             .unwrap_err()
             .to_string()
             .contains("character or block")
     );
-    config.devices = vec![file];
+    config.devices = vec![file.into()];
     assert!(
         runtime::check_devices(&config)
             .unwrap_err()
             .to_string()
             .contains("character or block")
     );
+    config.devices = vec![crate::config::DeviceConfig::Detailed {
+        path: dir.path().join("missing-optional-device"),
+        optional: true,
+    }];
+    assert!(runtime::check_devices(&config).is_ok());
 }
 
 #[test]

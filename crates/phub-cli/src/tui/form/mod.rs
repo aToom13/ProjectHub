@@ -83,6 +83,7 @@ pub(super) struct Form {
     local_images_rx: Option<Receiver<Result<Vec<String>>>>,
     source: usize,
     security: SecurityForm,
+    import_warnings: Vec<String>,
     folder_focused: bool,
     image_focus: ImageFocus,
     page: Page,
@@ -130,6 +131,7 @@ impl Form {
             local_images_rx,
             source: 0,
             security: SecurityForm::new(Capabilities::default()),
+            import_warnings: Vec::new(),
             folder_focused: register,
             image_focus: ImageFocus::List,
             page: Page::Workspace,
@@ -461,8 +463,10 @@ impl Form {
                     self.source = index;
                     self.software.clear();
                     self.excluded_defaults.clear();
+                    self.import_warnings.clear();
                     self.package_picker = Picker::default();
                 }
+                let default_caps = default_caps_for_source(self.source());
                 match self.source() {
                     Source::ImportCompose { path: file, .. } => {
                         let ws = self.workspace();
@@ -473,6 +477,7 @@ impl Form {
                             (!name.is_empty()).then_some(name),
                             None,
                         )?;
+                        self.import_warnings = report.warnings;
                         self.security = SecurityForm::new(report.config.capabilities);
                         self.page = Page::Security;
                     }
@@ -484,15 +489,18 @@ impl Form {
                             Some(file.as_path()),
                             (!name.is_empty()).then_some(name),
                         )?;
+                        self.import_warnings = report.warnings;
                         self.security = SecurityForm::new(report.config.capabilities);
                         self.page = Page::Security;
                     }
                     _ if self.source().software_base().is_some() => {
-                        self.security = SecurityForm::new(Capabilities::default());
+                        self.import_warnings.clear();
+                        self.security = SecurityForm::new(default_caps);
                         self.page = Page::Packages;
                     }
                     _ => {
-                        self.security = SecurityForm::new(Capabilities::default());
+                        self.import_warnings.clear();
+                        self.security = SecurityForm::new(default_caps);
                         self.page = Page::Security;
                     }
                 }
@@ -759,8 +767,13 @@ impl Form {
             Page::Image => self.render_images(frame, body),
             Page::Packages => self.render_packages(frame, body),
             Page::Security => {
-                self.security
-                    .render(frame, body, "Enter Continue", self.error.as_deref());
+                self.security.render_with_warnings(
+                    frame,
+                    body,
+                    "Enter Continue",
+                    self.error.as_deref(),
+                    &self.import_warnings,
+                );
             }
             Page::Terminal => {
                 if let Some(terminal) = &self.terminal {
@@ -1003,6 +1016,17 @@ impl Form {
             );
         }
     }
+}
+
+fn default_caps_for_source(source: &Source) -> Capabilities {
+    if let Source::Template { name, .. } = source
+        && let Some(template) = projecthub_core::templates::TEMPLATES
+            .iter()
+            .find(|t| t.name == name)
+    {
+        return template.access.capabilities();
+    }
+    Capabilities::default()
 }
 
 fn spawn_local_images_loader() -> Option<Receiver<Result<Vec<String>>>> {

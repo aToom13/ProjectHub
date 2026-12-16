@@ -37,8 +37,13 @@ pub(super) fn dispatch(
         Command::Remove { yes } => return maintenance(standalone_mcp, "--remove", yes),
         _ => {}
     }
-    if let Command::Mcp { profile, tools } = cli.command {
-        crate::mcp::run(profile, tools)?;
+    if let Command::Mcp {
+        profile,
+        tools,
+        allow_security_escalation,
+    } = cli.command
+    {
+        crate::mcp::run(profile, tools, allow_security_escalation)?;
         return Ok(0);
     }
     let stdout = io::stdout();
@@ -1032,6 +1037,12 @@ fn write_security_summary(
         "SELinux confinement  {}",
         on_off(caps.selinux_confinement)
     )?;
+    writeln!(
+        out,
+        "Drop capabilities    {}",
+        on_off(caps.drop_capabilities)
+    )?;
+    writeln!(out, "No-root privileges   {}", on_off(caps.no_root))?;
     if caps.ports.is_empty() {
         writeln!(out, "Published ports      None")?;
     } else {

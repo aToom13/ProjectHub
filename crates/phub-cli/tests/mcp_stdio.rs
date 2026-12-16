@@ -759,21 +759,36 @@ async fn discovers_and_calls_all_56_projecthub_tools_over_stdio() {
             "isolated"
         );
 
-        let res = client
+        // Default MCP blocks security escalation but permits tightening confinement.
+        let blocked = client
             .call_tool(
                 "update_project_security",
                 json!({"project": "beta", "gpu": true, "network": "host"}),
                 &mut called,
             )
             .await;
-        assert_tool_ok(&res, "update_project_security");
+        assert_tool_err(&blocked, "update_project_security escalation blocked");
+
+        let tightened = client
+            .call_tool(
+                "update_project_security",
+                json!({
+                    "project": "beta",
+                    "selinux_confinement": true,
+                    "drop_capabilities": true,
+                    "no_root": true
+                }),
+                &mut called,
+            )
+            .await;
+        assert_tool_ok(&tightened, "update_project_security tightening");
         assert_eq!(
-            res["result"]["structuredContent"]["capabilities"]["gpu"],
+            tightened["result"]["structuredContent"]["capabilities"]["drop_capabilities"],
             true
         );
         assert_eq!(
-            res["result"]["structuredContent"]["capabilities"]["network"],
-            "host"
+            tightened["result"]["structuredContent"]["capabilities"]["no_root"],
+            true
         );
 
         let res = client
@@ -810,6 +825,33 @@ async fn discovers_and_calls_all_56_projecthub_tools_over_stdio() {
         assert_eq!(called, listed, "tools/call coverage must match tools/list");
 
         client.close().await;
+
+        // With --allow-security-escalation, widening capabilities succeeds.
+        let mut escalated = McpClient::spawn_with(
+            &sandbox,
+            "",
+            &["mcp", "--allow-security-escalation"],
+            &[],
+        );
+        escalated.initialize().await;
+        let mut esc_called = BTreeSet::new();
+        let esc_res = escalated
+            .call_tool(
+                "update_project_security",
+                json!({"project": "beta", "gpu": true, "network": "host"}),
+                &mut esc_called,
+            )
+            .await;
+        assert_tool_ok(&esc_res, "update_project_security escalated");
+        assert_eq!(
+            esc_res["result"]["structuredContent"]["capabilities"]["gpu"],
+            true
+        );
+        assert_eq!(
+            esc_res["result"]["structuredContent"]["capabilities"]["network"],
+            "host"
+        );
+        escalated.close().await;
     })
     .await
     .expect("56-tool MCP stdio suite must finish");

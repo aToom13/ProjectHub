@@ -545,7 +545,7 @@ class McpClient:
             {
                 "protocolVersion": "2025-11-25",
                 "capabilities": {},
-                "clientInfo": {"name": "phub-e2e", "version": "0.4.0"},
+                "clientInfo": {"name": "phub-e2e", "version": "0.4.1"},
             },
             timeout=timeout,
         )

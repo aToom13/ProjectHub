@@ -31,6 +31,9 @@ pub enum Base {
     Ubuntu2204,
     /// Arch Linux, rolling release.
     Arch,
+    /// Fedora 41.
+    #[serde(rename = "fedora-41")]
+    Fedora41,
     /// Debian 13 (Trixie).
     #[serde(rename = "debian-13")]
     Debian13,
@@ -53,6 +56,7 @@ impl Base {
         Self::Ubuntu2404,
         Self::Ubuntu2204,
         Self::Arch,
+        Self::Fedora41,
         Self::Debian13,
         Self::Debian12,
         Self::Alpine323,
@@ -66,6 +70,7 @@ impl Base {
             Self::Ubuntu2404 => "Ubuntu 24.04 LTS",
             Self::Ubuntu2204 => "Ubuntu 22.04 LTS",
             Self::Arch => "Arch Linux",
+            Self::Fedora41 => "Fedora 41",
             Self::Debian13 => "Debian 13",
             Self::Debian12 => "Debian 12",
             Self::Alpine323 => "Alpine Linux 3.23",
@@ -80,6 +85,7 @@ impl Base {
             Self::Ubuntu2404 => "Noble · Ubuntu APT repositories",
             Self::Ubuntu2204 => "Jammy · Ubuntu APT repositories",
             Self::Arch => "Rolling release · official x86-64 image",
+            Self::Fedora41 => "Fedora 41 · DNF repositories",
             Self::Debian13 => "Trixie · Debian APT repositories",
             Self::Debian12 => "Bookworm · Debian APT repositories",
             Self::Alpine323 | Self::Alpine322 => "Lightweight musl Linux · Alpine APK repositories",
@@ -95,6 +101,7 @@ impl Base {
             Self::Ubuntu2404 => "docker.io/library/ubuntu:24.04",
             Self::Ubuntu2204 => "docker.io/library/ubuntu:22.04",
             Self::Arch => "docker.io/library/archlinux:latest",
+            Self::Fedora41 => "docker.io/library/fedora:41",
             Self::Debian13 => "docker.io/library/debian:13",
             Self::Debian12 => "docker.io/library/debian:12",
             Self::Alpine323 => "docker.io/library/alpine:3.23",
@@ -110,6 +117,7 @@ impl Base {
                 Some(Self::Debian12)
             }
             "docker.io/osrf/ros:jazzy-desktop-full" => Some(Self::Ubuntu2404),
+            "docker.io/osrf/ros:humble-desktop-full" => Some(Self::Ubuntu2204),
             _ => Self::ALL
                 .iter()
                 .copied()
@@ -417,6 +425,7 @@ impl Package {
     fn repo_packages(self, base: Base) -> Option<&'static str> {
         use Base::*;
         let arch = base == Arch;
+        let fedora = base == Fedora41;
         let alpine = base.alpine();
         Some(match self {
             Self::Git => "git",
@@ -426,37 +435,44 @@ impl Package {
             Self::Fd if arch || alpine => "fd",
             Self::Fd => "fd-find",
             Self::Jq => "jq",
+            Self::Vim if fedora => "vim-enhanced",
             Self::Vim => "vim",
             Self::Neovim => "neovim",
             Self::Nano => "nano",
             Self::Bash => "bash",
             Self::Fish => "fish",
             Self::BuildTools if arch => "base-devel",
+            Self::BuildTools if fedora => "gcc gcc-c++ make",
             Self::BuildTools if alpine => "build-base",
             Self::BuildTools => "build-essential",
             Self::Cmake if arch || alpine => "cmake ninja",
             Self::Cmake => "cmake ninja-build",
             Self::Clang => "clang llvm",
             Self::PkgConfig if arch || alpine => "pkgconf",
+            Self::PkgConfig if fedora => "pkgconf-pkg-config",
             Self::PkgConfig => "pkg-config",
             Self::Zip => "zip unzip",
             Self::SshClient if arch => "openssh",
+            Self::SshClient if fedora => "openssh-clients",
             Self::SshClient => "openssh-client",
             Self::Jdk if arch => "jdk-openjdk",
+            Self::Jdk if fedora => "java-21-openjdk-devel",
             Self::Jdk if alpine => "openjdk21",
             Self::Jdk => "default-jdk",
             Self::Go if arch || alpine => "go",
+            Self::Go if fedora => "golang",
             Self::Go => "golang-go",
             Self::Rust if arch => "rust",
-            Self::Rust if alpine => "rust cargo",
+            Self::Rust if fedora || alpine => "rust cargo",
             Self::Rust => "rustc cargo",
             Self::Python if arch => "python python-pip",
+            Self::Python if fedora => "python3 python3-pip",
             Self::Python | Self::Python312 if alpine => "python3 py3-pip",
             Self::Python => "python3 python3-pip python3-venv",
             Self::Python310 if base == Ubuntu2204 => "python3.10 python3-pip python3.10-venv",
             Self::Python311 if base == Debian12 => "python3.11 python3-pip python3.11-venv",
             Self::Python312 if base == Ubuntu2404 => "python3.12 python3-pip python3.12-venv",
-            Self::Python313 if base == Debian13 => "python3.13 python3-pip python3.13-venv",
+            Self::Python313 if base == Debian13 || fedora => "python3.13 python3-pip",
             Self::Node | Self::Node22 if base == Alpine322 => "nodejs npm",
             Self::Node | Self::Node24 if base == Alpine323 => "nodejs npm",
             Self::Node => "nodejs npm",
@@ -650,6 +666,10 @@ impl ProvisionConfig {
         if self.base == Base::Arch {
             // A partial system upgrade is unsupported by Arch Linux.
             script.push_str(&format!("pacman -Syu --needed --noconfirm {packages}\n"));
+        } else if self.base == Base::Fedora41 {
+            script.push_str(&format!(
+                "dnf install -y --setopt=install_weak_deps=False {packages}\n"
+            ));
         } else if self.base.alpine() {
             script.push_str(&format!("apk add --no-cache --timeout 15 {packages}\n"));
         } else {
@@ -954,5 +974,32 @@ mod tests {
             ..selection
         };
         assert_eq!(configure(&explicit).packages, [Package::Nano]);
+    }
+
+    #[test]
+    fn fedora41_base_resolves_and_generates_dnf_command() {
+        let home = Path::new("/nonexistent");
+        let cfg = configure(
+            home,
+            "fed",
+            None,
+            None,
+            &Provisioning {
+                base: Some(Base::Fedora41),
+                packages: &[Package::Vim, Package::BuildTools, Package::Rust],
+                ..Provisioning::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(cfg.image.as_deref(), Some("docker.io/library/fedora:41"));
+        assert_eq!(
+            Base::for_image("docker.io/library/fedora:41"),
+            Some(Base::Fedora41)
+        );
+        let cmd = cfg.provision.unwrap().command().unwrap();
+        assert!(cmd.contains("dnf install -y --setopt=install_weak_deps=False"));
+        assert!(cmd.contains("vim-enhanced"));
+        assert!(cmd.contains("gcc gcc-c++"));
+        assert!(cmd.contains("rust") && cmd.contains("cargo"));
     }
 }

@@ -48,8 +48,12 @@ const STARTUP_PROBE_INTERVAL: Duration = Duration::from_millis(25);
 type ReaperHandle = Arc<(Mutex<Vec<std::process::Child>>, Condvar)>;
 static REAPER: OnceLock<ReaperHandle> = OnceLock::new();
 
-pub(crate) fn run(profile: Option<McpProfile>, tools: Option<Vec<String>>) -> Result<()> {
-    let server = ProjectHub::new(profile, tools)?;
+pub(crate) fn run(
+    profile: Option<McpProfile>,
+    tools: Option<Vec<String>>,
+    allow_security_escalation: bool,
+) -> Result<()> {
+    let server = ProjectHub::new(profile, tools, allow_security_escalation)?;
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?
@@ -63,13 +67,21 @@ pub(crate) fn run(profile: Option<McpProfile>, tools: Option<Vec<String>>) -> Re
 #[derive(Clone)]
 struct ProjectHub {
     tool_router: ToolRouter<Self>,
+    allow_security_escalation: bool,
 }
 
 impl ProjectHub {
-    fn new(profile: Option<McpProfile>, tools: Option<Vec<String>>) -> Result<Self> {
+    fn new(
+        profile: Option<McpProfile>,
+        tools: Option<Vec<String>>,
+        allow_security_escalation: bool,
+    ) -> Result<Self> {
         let mut tool_router = Self::tool_router();
         profile::filter_router(&mut tool_router, profile, tools)?;
-        Ok(Self { tool_router })
+        Ok(Self {
+            tool_router,
+            allow_security_escalation,
+        })
     }
 }
 
@@ -565,7 +577,7 @@ impl ProjectHub {
         &self,
         Parameters(args): Parameters<SecurityUpdateParams>,
     ) -> Result<CallToolResult, ErrorData> {
-        projects::update_project_security(args).await
+        projects::update_project_security(args, self.allow_security_escalation).await
     }
 
     #[tool(
@@ -786,7 +798,7 @@ mod tests {
                     );
                 }
             }
-            let hub = ProjectHub::new(Some(profile), None).expect("build filtered router");
+            let hub = ProjectHub::new(Some(profile), None, false).expect("build filtered router");
             assert_eq!(
                 hub.tool_router.list_all().len(),
                 expected_len,
@@ -797,11 +809,12 @@ mod tests {
         let explicit = ProjectHub::new(
             Some(McpProfile::Core),
             Some(vec!["list_projects".into(), "get_project_security".into()]),
+            false,
         )
         .expect("explicit tools should filter cleanly");
         assert_eq!(explicit.tool_router.list_all().len(), 2);
         assert!(
-            ProjectHub::new(None, Some(vec!["does_not_exist".into()])).is_err(),
+            ProjectHub::new(None, Some(vec!["does_not_exist".into()]), false).is_err(),
             "unknown tool name must fail fast"
         );
     }

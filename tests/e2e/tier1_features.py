@@ -34,7 +34,7 @@ class Tier1FeatureTests(E2ETestCase):
             for flag in ("--version", "-v", "-V"):
                 res = sb.run_phub([flag])
                 self.assertEqual(res.returncode, 0, res.stderr)
-                self.assertEqual(res.stdout.strip(), "phub 0.4.0")
+                self.assertEqual(res.stdout.strip(), "phub 0.4.1")
 
     @e2e_meta(tier=1, feature_area="FA1", requirement="baseline")
     def test_fa1_phub_non_tty_no_args_prints_help(self) -> None:
@@ -50,7 +50,7 @@ class Tier1FeatureTests(E2ETestCase):
         with self.sandbox() as sb:
             ver = sb.run_phub_mcp_cli(["--version"])
             self.assertEqual(ver.returncode, 0, ver.stderr)
-            self.assertEqual(ver.stdout.strip(), "phub 0.4.0")
+            self.assertEqual(ver.stdout.strip(), "phub 0.4.1")
 
             hlp = sb.run_phub_mcp_cli(["--help"])
             self.assertEqual(hlp.returncode, 0, hlp.stderr)
@@ -507,7 +507,7 @@ class Tier1FeatureTests(E2ETestCase):
                 init_res = mcp.initialize()
                 self.assertEqual(init_res["protocolVersion"], "2025-11-25")
                 self.assertEqual(init_res["serverInfo"]["name"], "projecthub")
-                self.assertEqual(init_res["serverInfo"]["version"], "0.4.0")
+                self.assertEqual(init_res["serverInfo"]["version"], "0.4.1")
 
                 tools = mcp.list_tools()
                 names = {t["name"] for t in tools}
@@ -767,13 +767,13 @@ class Tier1FeatureTests(E2ETestCase):
     @e2e_meta(tier=1, feature_area="FA8", requirement="R3.2")
     def test_fa8_version_0_4_0_across_cargo_and_docs(self) -> None:
         root_toml = (REPO_ROOT / "Cargo.toml").read_text(encoding="utf-8")
-        self.assertIn('version = "0.4.0"', root_toml)
+        self.assertIn('version = "0.4.1"', root_toml)
 
         arch = (REPO_ROOT / "ARCHITECTURE.md").read_text(encoding="utf-8")
-        self.assertIn("0.4.0", arch)
+        self.assertIn("0.4.1", arch)
 
         audit = (REPO_ROOT / "docs" / "current-state-audit.tr.md").read_text(encoding="utf-8")
-        self.assertIn("0.4.0", audit)
+        self.assertIn("0.4.1", audit)
 
     @e2e_meta(tier=1, feature_area="FA8", requirement="R3.3")
     def test_fa8_architecture_doc_reflects_mit_and_submodules(self) -> None:
@@ -913,8 +913,33 @@ class Tier1FeatureTests(E2ETestCase):
                 self.assertEqual(imp["result"]["structuredContent"]["project"], "mcp-comp")
                 sec = mcp.call_tool("get_project_security", {"project": "mcp-comp"})
                 self.assertEqual(sec["result"]["structuredContent"]["preset"], "isolated")
-                upd = mcp.call_tool("update_project_security", {"project": "mcp-comp", "access": "host"})
+                # Escalation to host is blocked by default in MCP mode
+                blocked = mcp.call_tool("update_project_security", {"project": "mcp-comp", "access": "host"})
+                self.assertTrue(blocked["result"]["isError"], blocked)
+                # Tightening confinement is still allowed without --allow-security-escalation
+                tight = mcp.call_tool(
+                    "update_project_security",
+                    {
+                        "project": "mcp-comp",
+                        "selinux_confinement": True,
+                        "drop_capabilities": True,
+                        "no_root": True,
+                    },
+                )
+                self.assertFalse(tight["result"]["isError"], tight)
+                self.assertTrue(tight["result"]["structuredContent"]["capabilities"]["drop_capabilities"])
+                self.assertTrue(tight["result"]["structuredContent"]["capabilities"]["no_root"])
+
+            with sb.start_mcp(extra_args=["--profile", "agent", "--allow-security-escalation"]) as mcp_esc:
+                mcp_esc.initialize()
+                upd = mcp_esc.call_tool("update_project_security", {"project": "mcp-comp", "access": "host"})
+                self.assertFalse(upd["result"]["isError"], upd)
                 self.assertEqual(upd["result"]["structuredContent"]["preset"], "host")
+
+            phub_mcp_help = sb.run_phub_mcp_cli(["--help"])
+            self.assertEqual(phub_mcp_help.returncode, 0, phub_mcp_help.stderr)
+            self.assertIn("--allow-security-escalation", phub_mcp_help.stdout)
+            self.assertIn("--profile", phub_mcp_help.stdout)
 
     @e2e_meta(tier=1, feature_area="FA7", requirement="v0.4-tui-security")
     def test_fa7_tui_security_modal_updates_yaml(self) -> None:
@@ -951,7 +976,7 @@ class Tier1FeatureTests(E2ETestCase):
             check=False,
         )
         self.assertEqual(setup_help.returncode, 0, setup_help.stderr)
-        for flag in ("--static", "--skip-deps", "--no-modify-path", "--no-codex", "--mcp-profile"):
+        for flag in ("--static", "--with-gui", "--skip-deps", "--no-modify-path", "--no-codex", "--mcp-profile"):
             self.assertIn(flag, setup_help.stdout)
 
         mcp_help = subprocess.run(

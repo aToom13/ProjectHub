@@ -21,6 +21,10 @@ pub(crate) fn image_tag(entry: &ProjectEntry) -> String {
     format!("localhost/phub-build-{}:latest", entry.id)
 }
 
+pub(crate) fn service_image_tag(entry: &ProjectEntry, service: &str) -> String {
+    format!("localhost/phub-svc-{}-{}:latest", entry.id, service)
+}
+
 pub(crate) fn image_for(config: &ProjectConfig, entry: &ProjectEntry) -> String {
     config.image.clone().unwrap_or_else(|| image_tag(entry))
 }
@@ -109,10 +113,20 @@ impl Recipe {
         build: &Build,
         ignore: &Path,
     ) -> Result<Vec<String>, CoreError> {
+        self.args_for_tag(entry, &image_tag(entry), build, ignore)
+    }
+
+    pub(crate) fn args_for_tag(
+        &self,
+        entry: &ProjectEntry,
+        tag: &str,
+        build: &Build,
+        ignore: &Path,
+    ) -> Result<Vec<String>, CoreError> {
         let mut args = strings([
             "build",
             "--tag",
-            &image_tag(entry),
+            tag,
             "--file",
             mount_path(&self.file)?,
             "--ignorefile",

@@ -12,7 +12,7 @@ use serde_yaml_ng::Value as YamlValue;
 
 use crate::{
     config::{
-        Build, CONFIG_FILE, Capabilities, ProjectConfig, Service, Workspace,
+        Build, CONFIG_FILE, Capabilities, DeviceConfig, ProjectConfig, Service, Workspace,
         is_valid_variable_name, valid_data_path, validate_name,
     },
     error::{CoreError, invalid, io_error},
@@ -175,6 +175,14 @@ pub fn import_compose(
     let mut setup = Vec::new();
     let mut tasks = BTreeMap::new();
 
+    collect_compose_env_files(
+        primary_val,
+        compose_dir,
+        &ws,
+        &mut env,
+        &mut warnings,
+        &primary_key,
+    );
     collect_compose_env(primary_val, &mut env, &mut warnings, &primary_key);
     collect_compose_ports(primary_val, &mut capabilities.ports, &mut warnings);
     collect_compose_devices(primary_val, &mut devices, &mut warnings);
@@ -213,13 +221,30 @@ pub fn import_compose(
                 continue;
             }
         };
-        let Some(svc_image) = yaml_str(svc_map, "image").map(str::to_owned) else {
+        let mut svc_image = yaml_str(svc_map, "image").map(str::to_owned);
+        let mut svc_build = None;
+        if let Some(build_val) = svc_map.get(YamlValue::String("build".into()))
+            && let Some(parsed_build) =
+                parse_compose_build(build_val, compose_dir, &ws, &mut warnings)
+        {
+            svc_build = Some(parsed_build);
+            svc_image = None;
+        }
+        if svc_image.is_none() && svc_build.is_none() {
             warnings.push(format!(
-                "Skipped sidecar {svc_name_raw:?}: sidecar services require an explicit OCI image."
+                "Skipped sidecar {svc_name_raw:?}: sidecar services require an OCI image or workspace build context."
             ));
             continue;
-        };
+        }
         let mut svc_env = BTreeMap::new();
+        collect_compose_env_files(
+            svc_map,
+            compose_dir,
+            &ws,
+            &mut svc_env,
+            &mut warnings,
+            svc_name_raw,
+        );
         collect_compose_env(svc_map, &mut svc_env, &mut warnings, svc_name_raw);
         collect_compose_ports(svc_map, &mut capabilities.ports, &mut warnings);
 
@@ -242,6 +267,7 @@ pub fn import_compose(
             svc_name,
             Service {
                 image: svc_image,
+                build: svc_build,
                 command,
                 entrypoint,
                 env: svc_env,
@@ -756,17 +782,105 @@ fn scalar_to_string(val: &YamlValue) -> Option<String> {
     }
 }
 
+fn collect_compose_env_files(
+    service: &serde_yaml_ng::Mapping,
+    compose_dir: &Path,
+    workspace: &Path,
+    out: &mut BTreeMap<String, String>,
+    warnings: &mut Vec<String>,
+    service_name: &str,
+) {
+    let Some(val) = service.get(YamlValue::String("env_file".into())) else {
+        return;
+    };
+    let mut specs: Vec<(&str, bool)> = Vec::new();
+    match val {
+        YamlValue::String(s) => specs.push((s.as_str(), true)),
+        YamlValue::Sequence(items) => {
+            for item in items {
+                match item {
+                    YamlValue::String(s) => specs.push((s.as_str(), true)),
+                    YamlValue::Mapping(m) => {
+                        let Some(path) = yaml_str(m, "path") else {
+                            continue;
+                        };
+                        let required = m
+                            .get(YamlValue::String("required".into()))
+                            .and_then(YamlValue::as_bool)
+                            .unwrap_or(true);
+                        specs.push((path, required));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        _ => return,
+    }
+
+    for (raw_path, required) in specs {
+        let candidate = if Path::new(raw_path).is_absolute() {
+            PathBuf::from(raw_path)
+        } else {
+            normalize_lexical(&compose_dir.join(raw_path))
+        };
+        let resolved = match fs::canonicalize(&candidate) {
+            Ok(real) => real,
+            Err(_) => {
+                if required {
+                    warnings.push(format!(
+                        "Service {service_name:?} env_file {raw_path:?} was not found and was skipped."
+                    ));
+                }
+                continue;
+            }
+        };
+        if !resolved.starts_with(workspace) {
+            warnings.push(format!(
+                "Skipped env_file {raw_path:?} on service {service_name:?}: path escapes workspace."
+            ));
+            continue;
+        }
+        let Ok(content) = fs::read_to_string(&resolved) else {
+            warnings.push(format!(
+                "Could not read env_file {raw_path:?} on service {service_name:?}."
+            ));
+            continue;
+        };
+        for line in content.lines() {
+            let trimmed = line.trim_end_matches('\r').trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            let Some((key_raw, val_raw)) = trimmed.split_once('=') else {
+                continue;
+            };
+            let key = key_raw.trim();
+            let val_trimmed = val_raw.trim();
+            let val = if val_trimmed.len() >= 2
+                && ((val_trimmed.starts_with('"') && val_trimmed.ends_with('"'))
+                    || (val_trimmed.starts_with('\'') && val_trimmed.ends_with('\'')))
+            {
+                &val_trimmed[1..val_trimmed.len() - 1]
+            } else {
+                val_trimmed
+            };
+            if is_valid_env_key(key) && !val.contains('\0') {
+                out.insert(key.to_owned(), val.to_owned());
+            } else {
+                warnings.push(format!(
+                    "Skipped invalid/reserved env key {key:?} in env_file {raw_path:?} for service {service_name:?}."
+                ));
+            }
+        }
+    }
+}
+
 fn collect_compose_env(
     service: &serde_yaml_ng::Mapping,
     out: &mut BTreeMap<String, String>,
     warnings: &mut Vec<String>,
     service_name: &str,
 ) {
-    if service.contains_key(YamlValue::String("env_file".into())) {
-        warnings.push(format!(
-            "Service {service_name:?} 'env_file' is not expanded automatically; copy required keys into projecthub.yaml env."
-        ));
-    }
     let Some(env_val) = service.get(YamlValue::String("environment".into())) else {
         return;
     };
@@ -896,7 +1010,7 @@ fn insert_port(ports: &mut BTreeMap<u16, u16>, host: u64, guest: u64, warnings: 
 
 fn collect_compose_devices(
     service: &serde_yaml_ng::Mapping,
-    devices: &mut Vec<PathBuf>,
+    devices: &mut Vec<DeviceConfig>,
     warnings: &mut Vec<String>,
 ) {
     let Some(YamlValue::Sequence(items)) = service.get(YamlValue::String("devices".into())) else {
@@ -908,11 +1022,14 @@ fn collect_compose_devices(
         };
         let host_path = spec.split(':').next().unwrap_or("");
         let mut probe = minimal_probe("probe", Some("alpine".into()), None);
-        probe.devices = vec![PathBuf::from(host_path)];
+        probe.devices = vec![DeviceConfig::from(host_path)];
         if probe.validate().is_ok() {
-            let p = PathBuf::from(host_path);
-            if !devices.contains(&p) {
-                devices.push(p);
+            let entry = DeviceConfig::from(host_path);
+            if !devices
+                .iter()
+                .any(|existing| existing.path() == entry.path())
+            {
+                devices.push(entry);
             }
         } else {
             warnings.push(format!("Skipped invalid device entry {spec:?}."));
@@ -1199,5 +1316,69 @@ services:
         assert_eq!(report.config.setup, vec!["npm ci".to_string()]);
         assert!(report.config.tasks.contains_key("post-start"));
         assert!(report.warnings.iter().any(|w| w.contains("features")));
+    }
+
+    #[test]
+    fn imports_compose_env_file_and_sidecar_build_context() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        fs::write(outside.path().join("secret.env"), "LEAK=nope\n").unwrap();
+        fs::create_dir_all(dir.path().join("worker")).unwrap();
+        fs::write(
+            dir.path().join("worker/Dockerfile"),
+            "FROM docker.io/library/alpine:latest\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join(".env"),
+            "# comment\nAPP_ENV=\"production\"\nOVERRIDE_ME=from-file\nHOME=/bad\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("compose.yaml"),
+            format!(
+                r#"services:
+  app:
+    image: docker.io/library/node:22
+    env_file:
+      - .env
+      - path: missing-opt.env
+        required: false
+      - {}
+    environment:
+      OVERRIDE_ME: from-env
+  worker:
+    build:
+      context: ./worker
+      dockerfile: Dockerfile
+"#,
+                outside.path().join("secret.env").display()
+            ),
+        )
+        .unwrap();
+
+        let report = import_compose(dir.path(), None, None, Some("app")).unwrap();
+        assert_eq!(
+            report.config.env.get("APP_ENV").map(String::as_str),
+            Some("production")
+        );
+        assert_eq!(
+            report.config.env.get("OVERRIDE_ME").map(String::as_str),
+            Some("from-env")
+        );
+        assert!(!report.config.env.contains_key("LEAK"));
+        assert!(!report.config.env.contains_key("HOME"));
+        assert!(
+            report
+                .warnings
+                .iter()
+                .any(|w| w.contains("escapes workspace"))
+        );
+
+        let worker = report.config.services.get("worker").unwrap();
+        assert!(worker.image.is_none());
+        let build = worker.build.as_ref().unwrap();
+        assert_eq!(build.context, Path::new("worker"));
+        assert_eq!(build.containerfile, Path::new("Dockerfile"));
     }
 }

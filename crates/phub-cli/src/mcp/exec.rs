@@ -1,6 +1,7 @@
 //! Non-interactive guest command execution with isolated startup and timeout cleanup.
 
 use std::{
+    collections::VecDeque,
     env,
     future::Future,
     io,
@@ -149,14 +150,16 @@ async fn run_command(project: &str, argv: &[String], seconds: u64, root: bool) -
     })
     .await?;
 
+    let stdout_truncated = outcome.stdout.truncated;
+    let stderr_truncated = outcome.stderr.truncated;
     Ok(json!({
         "project": project,
         "exit_code": outcome.exit_code,
         "timed_out": outcome.timed_out,
-        "stdout": String::from_utf8_lossy(&outcome.stdout.bytes),
-        "stderr": String::from_utf8_lossy(&outcome.stderr.bytes),
-        "stdout_truncated": outcome.stdout.truncated,
-        "stderr_truncated": outcome.stderr.truncated,
+        "stdout": outcome.stdout.into_lossy_string(),
+        "stderr": outcome.stderr.into_lossy_string(),
+        "stdout_truncated": stdout_truncated,
+        "stderr_truncated": stderr_truncated,
     }))
 }
 
@@ -267,13 +270,60 @@ impl Drop for CommandGroup {
     }
 }
 
+const HEAD_LIMIT: usize = 16 * 1024;
+const TRUNCATION_MARKER: &[u8] = b"\n...[output truncated]...\n";
+const TAIL_LIMIT: usize = OUTPUT_LIMIT - HEAD_LIMIT - TRUNCATION_MARKER.len();
+
 #[derive(Default)]
 struct Capture {
-    bytes: Vec<u8>,
+    head: Vec<u8>,
+    tail: VecDeque<u8>,
     truncated: bool,
 }
 
 impl Capture {
+    fn push(&mut self, chunk: &[u8]) {
+        let mut rest = chunk;
+        if self.head.len() < HEAD_LIMIT {
+            let take = rest.len().min(HEAD_LIMIT - self.head.len());
+            self.head.extend_from_slice(&rest[..take]);
+            rest = &rest[take..];
+        }
+        if rest.is_empty() {
+            return;
+        }
+        let max_tail = if self.truncated {
+            TAIL_LIMIT
+        } else {
+            OUTPUT_LIMIT - HEAD_LIMIT
+        };
+        if !self.truncated && self.tail.len() + rest.len() > OUTPUT_LIMIT - HEAD_LIMIT {
+            self.truncated = true;
+            while self.tail.len() > TAIL_LIMIT {
+                self.tail.pop_front();
+            }
+            let excess = (self.tail.len() + rest.len()).saturating_sub(TAIL_LIMIT);
+            for _ in 0..excess.min(self.tail.len()) {
+                self.tail.pop_front();
+            }
+            if rest.len() > TAIL_LIMIT {
+                rest = &rest[rest.len() - TAIL_LIMIT..];
+            }
+            self.tail.extend(rest.iter().copied());
+            return;
+        }
+        if rest.len() >= max_tail {
+            self.tail.clear();
+            self.tail.extend(&rest[rest.len() - max_tail..]);
+        } else {
+            let overflow = (self.tail.len() + rest.len()).saturating_sub(max_tail);
+            for _ in 0..overflow {
+                self.tail.pop_front();
+            }
+            self.tail.extend(rest.iter().copied());
+        }
+    }
+
     async fn read(&mut self, mut pipe: impl AsyncRead + Unpin) -> io::Result<()> {
         let mut buffer = [0_u8; 8192];
         loop {
@@ -281,10 +331,17 @@ impl Capture {
             if count == 0 {
                 return Ok(());
             }
-            let retained = count.min(OUTPUT_LIMIT - self.bytes.len());
-            self.bytes.extend_from_slice(&buffer[..retained]);
-            self.truncated |= retained < count;
+            self.push(&buffer[..count]);
         }
+    }
+
+    fn into_lossy_string(mut self) -> String {
+        let mut out = self.head;
+        if self.truncated {
+            out.extend_from_slice(TRUNCATION_MARKER);
+        }
+        out.extend(self.tail.drain(..));
+        String::from_utf8_lossy(&out).into_owned()
     }
 }
 
@@ -349,5 +406,27 @@ mod tests {
         assert_eq!(outcome.exit_code, None);
         assert!(outcome.timed_out);
         assert!(called.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn capture_retains_head_and_tail_errors_within_output_limit() {
+        let mut cap = Capture::default();
+        let header = b"HEADER: starting compiler build\n";
+        let middle = vec![b'x'; 100 * 1024];
+        let trailer = b"\nerror[E0308]: mismatched types on final line\n";
+        cap.push(header);
+        cap.push(&middle);
+        cap.push(trailer);
+        assert!(cap.truncated);
+        let text = cap.into_lossy_string();
+        assert!(text.len() <= OUTPUT_LIMIT, "len={}", text.len());
+        assert!(text.starts_with("HEADER: starting compiler build\n"));
+        assert!(text.contains("...[output truncated]..."));
+        assert!(text.ends_with("error[E0308]: mismatched types on final line\n"));
+
+        let mut small = Capture::default();
+        small.push(b"short output");
+        assert!(!small.truncated);
+        assert_eq!(small.into_lossy_string(), "short output");
     }
 }

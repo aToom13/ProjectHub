@@ -187,6 +187,7 @@ pub(super) async fn get_project_security(args: ProjectParams) -> Result<CallTool
 
 pub(super) async fn update_project_security(
     args: SecurityUpdateParams,
+    allow_security_escalation: bool,
 ) -> Result<CallToolResult, ErrorData> {
     project_query(args.project, move |hub, entry| {
         let patch = SecurityPatch {
@@ -200,7 +201,16 @@ pub(super) async fn update_project_security(
             usb_bus: args.usb_bus,
             keep_groups: args.keep_groups,
             selinux_confinement: args.selinux_confinement,
+            drop_capabilities: args.drop_capabilities,
+            no_root: args.no_root,
         };
+        let current = ProjectConfig::load(&entry.workspace_path)?.capabilities;
+        let mut candidate = current.clone();
+        candidate.apply_patch(&patch);
+        ensure!(
+            allow_security_escalation || !candidate.is_escalation_from(&current),
+            "Security escalation is blocked in MCP by default. Restart the MCP server with --allow-security-escalation or adjust capabilities in the TUI/CLI."
+        );
         let caps = hub.update_security(&entry, &patch, |_| {})?;
         let apply_needed = hub
             .status(&entry)

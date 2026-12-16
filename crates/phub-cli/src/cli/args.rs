@@ -304,6 +304,9 @@ pub(crate) enum Command {
         /// Comma-separated list of exact MCP tool names to expose
         #[arg(long, value_delimiter = ',', value_name = "TOOL,...")]
         tools: Option<Vec<String>>,
+        /// Allow update_project_security to widen host privileges (blocked by default)
+        #[arg(long)]
+        allow_security_escalation: bool,
     },
     /// Manage projects in the interactive dashboard
     Tui {
@@ -502,6 +505,18 @@ pub(crate) struct SecurityPatchArgs {
     /// Disable SELinux label confinement (--security-opt label=disable)
     #[arg(long = "no-selinux-confinement", action = ArgAction::SetTrue, conflicts_with = "selinux_confinement")]
     pub(crate) no_selinux_confinement: bool,
+    /// Drop all Linux capabilities in the container (--cap-drop=ALL)
+    #[arg(long = "drop-capabilities", action = ArgAction::SetTrue, conflicts_with = "no_drop_capabilities")]
+    pub(crate) drop_capabilities: bool,
+    /// Keep default rootless Podman container capabilities
+    #[arg(long = "no-drop-capabilities", action = ArgAction::SetTrue, conflicts_with = "drop_capabilities")]
+    pub(crate) no_drop_capabilities: bool,
+    /// Block privilege escalation (--security-opt=no-new-privileges) and omit NOPASSWD sudo
+    #[arg(long = "no-root", action = ArgAction::SetTrue, conflicts_with = "allow_root")]
+    pub(crate) no_root: bool,
+    /// Allow standard container sudo configuration (subject to host password policy)
+    #[arg(long = "allow-root", action = ArgAction::SetTrue, conflicts_with = "no_root")]
+    pub(crate) allow_root: bool,
 }
 
 fn opt_bool(on: bool, off: bool) -> Option<bool> {
@@ -531,6 +546,10 @@ impl SecurityPatchArgs {
             && !self.no_keep_groups
             && !self.selinux_confinement
             && !self.no_selinux_confinement
+            && !self.drop_capabilities
+            && !self.no_drop_capabilities
+            && !self.no_root
+            && !self.allow_root
     }
 
     pub(crate) fn to_patch(&self) -> SecurityPatch {
@@ -545,6 +564,8 @@ impl SecurityPatchArgs {
             usb_bus: opt_bool(self.usb_bus, self.no_usb_bus),
             keep_groups: opt_bool(self.keep_groups, self.no_keep_groups),
             selinux_confinement: opt_bool(self.selinux_confinement, self.no_selinux_confinement),
+            drop_capabilities: opt_bool(self.drop_capabilities, self.no_drop_capabilities),
+            no_root: opt_bool(self.no_root, self.allow_root),
         }
     }
 }

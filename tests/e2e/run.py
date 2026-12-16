@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Opaque-box 4-tier E2E test runner for ProjectHub v0.4.0."""
+"""Opaque-box 4-tier E2E test runner for ProjectHub v0.4.1."""
 
 from __future__ import annotations
 
