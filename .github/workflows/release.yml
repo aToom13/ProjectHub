@@ -15,7 +15,7 @@ jobs:
         with:
           persist-credentials: false
       - run: rustup toolchain install 1.100.0 --profile minimal
-      - run: bash -n setup.sh && bash -n MCP/install.sh
+      - run: bash -n setup.sh MCP/install.sh crates/projecthub-core/src/*.sh crates/phub-cli/src/gui.sh
       - run: cargo +1.100.0 test --workspace --all-targets --locked
       - run: cargo +1.100.0 build --release --locked -p phub-cli -p phub-mcp
       - name: Verify version and prepare release assets
