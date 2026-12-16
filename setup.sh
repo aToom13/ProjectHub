@@ -428,27 +428,37 @@ download_verified_asset() {
     chmod 755 -- "$stage/$target_asset"
 }
 
-if "$use_static"; then
-    asset=$musl_asset
-    download_verified_asset "$asset" || fail 'Could not download the static GitHub release.'
-    version=$("$stage/$asset" --version) || fail 'This static release binary cannot run on this host.'
-else
-    download_verified_asset "$asset" || fail 'Could not download the GitHub release.'
-    if ! version=$("$stage/$asset" --version 2>/dev/null); then
-        printf 'Host glibc is incompatible with %s; falling back to static build %s…\n' "$asset" "$musl_asset"
-        asset=$musl_asset
-        download_verified_asset "$asset" || fail 'Could not download the static GitHub release.'
-        version=$("$stage/$asset" --version) || fail 'This release binary cannot run on this host.'
+install_release_binary() {
+    local primary_asset=$1 static_asset=$2 dest=$3 label=$4
+    local chosen=$primary_asset ver
+    if "$use_static"; then
+        chosen=$static_asset
+        download_verified_asset "$chosen" || fail "Could not download the static GitHub release for $label."
+        ver=$("$stage/$chosen" --version) || fail "This static release binary for $label cannot run on this host."
+    else
+        download_verified_asset "$chosen" || fail "Could not download the static GitHub release for $label."
+        if ! ver=$("$stage/$chosen" --version 2>/dev/null); then
+            printf 'Host glibc is incompatible with %s; falling back to static build %s…\n' "$chosen" "$static_asset"
+            chosen=$static_asset
+            download_verified_asset "$chosen" || fail "Could not download the static GitHub release for $label."
+            ver=$("$stage/$chosen" --version) || fail "This static release binary for $label cannot run on this host."
+        fi
     fi
-fi
-[[ "$version" == 'phub '* ]] || fail 'The release did not identify itself as phub.'
+    [[ "$ver" == 'phub '* ]] || fail "The release did not identify itself as $label."
+    if [[ -f "$dest" ]] && cmp -s "$stage/$chosen" "$dest"; then
+        printf '%s (%s) is already current.\n' "$label" "$ver"
+    else
+        mv -fT -- "$stage/$chosen" "$dest"
+        printf 'Installed %s (%s).\n' "$label" "$ver"
+    fi
+}
 
 owned_link || ln -s -- "$binary" "$launcher"
-if [[ -f "$binary" ]] && cmp -s "$stage/$asset" "$binary"; then
-    printf '%s is already current.\n' "$version"
-else
-    mv -fT -- "$stage/$asset" "$binary"
-    printf 'Installed %s.\n' "$version"
+install_release_binary "$asset" "$musl_asset" "$binary" "phub"
+
+mcp_bin="$bin_dir/phub-mcp"
+if [[ -f "$mcp_bin" && ! -L "$mcp_bin" && -O "$mcp_bin" ]]; then
+    install_release_binary "phub-mcp-${asset#phub-}" "phub-mcp-${musl_asset#phub-}" "$mcp_bin" "phub-mcp"
 fi
 
 register_codex_mcp
