@@ -694,6 +694,7 @@ mod tests {
     #[derive(Clone)]
     struct ProcStat {
         pid: u32,
+        comm: String,
         state: char,
         ppid: u32,
     }
@@ -714,9 +715,13 @@ mod tests {
             let Ok(stat) = fs::read_to_string(item.path().join("stat")) else {
                 continue;
             };
-            let Some((_, after)) = stat.rsplit_once(") ") else {
+            let Some((before, after)) = stat.rsplit_once(") ") else {
                 continue;
             };
+            let comm = before
+                .split_once('(')
+                .map(|(_, name)| name.to_owned())
+                .unwrap_or_default();
             let mut fields = after.split_whitespace();
             let Some(state) = fields.next().and_then(|s| s.chars().next()) else {
                 continue;
@@ -724,7 +729,12 @@ mod tests {
             let Some(ppid) = fields.next().and_then(|s| s.parse::<u32>().ok()) else {
                 continue;
             };
-            entries.push(ProcStat { pid, state, ppid });
+            entries.push(ProcStat {
+                pid,
+                comm,
+                state,
+                ppid,
+            });
         }
         entries
     }
@@ -903,9 +913,16 @@ mod tests {
 
             let mut sleep_pids = Vec::new();
             wait_until(Duration::from_secs(5), "gate-wait pause sleep", || {
-                let desc = descendants_of(sup_pid);
-                if !desc.is_empty() {
-                    sleep_pids = desc.into_iter().map(|entry| entry.pid).collect();
+                if !state_root.join("done").is_dir() {
+                    return false;
+                }
+                let sleeps: Vec<u32> = descendants_of(sup_pid)
+                    .into_iter()
+                    .filter(|entry| entry.comm == "sleep" && entry.state != 'Z')
+                    .map(|entry| entry.pid)
+                    .collect();
+                if !sleeps.is_empty() {
+                    sleep_pids = sleeps;
                     true
                 } else {
                     false
