@@ -49,7 +49,7 @@ To register an existing directory in place, run `phub init --path ./my-project`.
 
 In the dashboard, press `Enter` to open a shell and `F2` to return to the project list. Press `v` for ports and services, `Tab` for scheduled tasks, and `s` to stop the selected project with confirmation. [Dashboard controls](docs/usage.md#dashboard-and-guest-controls)
 
-![ProjectHub v0.3.3 TUI live demo](docs/assets/tui-demo.gif)
+![ProjectHub TUI showcase](docs/assets/tui-demo.gif)
 
 ## Common commands
 
