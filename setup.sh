@@ -264,11 +264,11 @@ stage=$(mktemp -d "$install_dir/staging.XXXXXXXX")
 trap 'rm -rf -- "$stage"' EXIT
 download() {
     curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
-        --connect-timeout 10 --max-time 180 --retry 2 \
+        --connect-timeout 10 --max-time 180 --max-filesize "${2:-67108864}" --retry 2 \
         --output "$stage/$1" "$release_url/$1"
 }
 printf 'Downloading the latest ProjectHub release…\n'
-download "$asset.sha256" && download "$asset" ||
+download "$asset.sha256" 4096 && download "$asset" 67108864 ||
     fail 'Could not download the GitHub release.'
 read -r checksum _ <"$stage/$asset.sha256" || fail 'Cannot read the release checksum.'
 [[ "$checksum" =~ ^[0-9a-fA-F]{64}$ ]] || fail 'Invalid release checksum.'

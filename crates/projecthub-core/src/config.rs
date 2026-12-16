@@ -4,8 +4,8 @@ use std::{
     collections::BTreeMap,
     fs,
     io::Write,
-    os::unix::fs::MetadataExt,
-    path::{Path, PathBuf},
+    os::unix::fs::{MetadataExt, PermissionsExt},
+    path::{Component, Path, PathBuf},
 };
 
 use serde::{Deserialize, Serialize};
@@ -286,10 +286,15 @@ impl ProjectConfig {
         let mut file = tempfile::NamedTempFile::new_in(workspace)
             .map_err(|err| io_error("Create temporary configuration for", &path, err))?;
         file.write_all(text.as_bytes())
+            .and_then(|()| {
+                file.as_file()
+                    .set_permissions(fs::Permissions::from_mode(0o644))
+            })
             .and_then(|()| file.as_file().sync_all())
             .map_err(|err| io_error("Write", &path, err))?;
         file.persist_noclobber(&path)
             .map_err(|err| io_error("Install configuration at", &path, err.error))?;
+        crate::registry::sync_parent(&path)?;
         Ok(())
     }
 
@@ -391,7 +396,17 @@ impl ProjectConfig {
             )));
         }
         for device in &self.devices {
-            if !device.is_absolute() || device.to_str().is_none_or(|p| p.contains([':', '\0'])) {
+            let valid = device.is_absolute()
+                && device.to_str().is_some_and(|p| {
+                    let rest = &p[1..];
+                    !p.contains([':', '\0'])
+                        && !rest.is_empty()
+                        && !rest.split('/').any(|part| matches!(part, "" | "." | ".."))
+                })
+                && !device
+                    .components()
+                    .any(|part| matches!(part, Component::ParentDir | Component::CurDir));
+            if !valid {
                 return Err(invalid(format!(
                     "Invalid device path: {}",
                     device.display()
@@ -399,10 +414,9 @@ impl ProjectConfig {
             }
         }
         for (key, value) in &self.env {
-            if key.is_empty()
-                || key.contains(['=', '\0'])
+            if !is_valid_variable_name(key)
                 || value.contains('\0')
-                || matches!(key.as_str(), "HOME" | "USER" | "PHUB_PROJECT")
+                || matches!(key.as_str(), "HOME" | "USER" | "LOGNAME" | "PHUB_PROJECT")
             {
                 return Err(invalid(format!(
                     "Invalid or reserved environment key: {key:?}"
@@ -425,7 +439,16 @@ impl ProjectConfig {
             &self.setup,
         );
         // Retain the original hash for existing environments with the original schema.
-        let bytes = if !self.tasks.is_empty() {
+        let bytes = if let Some(template) = &self.template {
+            serde_json::to_vec(&(
+                phase_one_fields,
+                &self.build,
+                &self.services,
+                &self.provision,
+                &self.tasks,
+                template,
+            ))
+        } else if !self.tasks.is_empty() {
             serde_json::to_vec(&(
                 phase_one_fields,
                 &self.build,
@@ -460,15 +483,17 @@ pub(crate) fn validate_image(image: &str) -> Result<(), CoreError> {
     Ok(())
 }
 
+fn is_valid_variable_name(key: &str) -> bool {
+    let mut bytes = key.bytes();
+    bytes
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == b'_')
+        && bytes.all(|c| c.is_ascii_alphanumeric() || c == b'_')
+}
+
 fn validate_variables(variables: &BTreeMap<String, String>) -> Result<(), CoreError> {
     for (key, value) in variables {
-        let mut bytes = key.bytes();
-        if !bytes
-            .next()
-            .is_some_and(|c| c.is_ascii_alphabetic() || c == b'_')
-            || !bytes.all(|c| c.is_ascii_alphanumeric() || c == b'_')
-            || value.contains('\0')
-        {
+        if !is_valid_variable_name(key) || value.contains('\0') {
             return Err(invalid(format!("Invalid variable {key:?}")));
         }
     }
@@ -654,5 +679,130 @@ mod tests {
                     .is_err()
             );
         }
+    }
+
+    #[test]
+    fn rejects_invalid_and_reserved_env_keys() {
+        let mut config = crate::templates::configure("drone", None, None).unwrap();
+        for bad_key in [
+            "",
+            "1BAD",
+            "FOO-BAR",
+            "FOO=BAR",
+            "FOO BAR",
+            "FOO.BAR",
+            "HOME",
+            "USER",
+            "LOGNAME",
+            "PHUB_PROJECT",
+        ] {
+            config.env.clear();
+            config.env.insert(bad_key.into(), "value".into());
+            let err = config.validate().unwrap_err().to_string();
+            assert!(
+                err.contains("Invalid or reserved environment key"),
+                "unexpected error for {bad_key:?}: {err}"
+            );
+        }
+
+        config.env.clear();
+        config.env.insert("OK".into(), "bad\0val".into());
+        assert!(config.validate().is_err());
+
+        config.env.clear();
+        config.env.insert("_OK".into(), "1".into());
+        config.env.insert("ROS_DOMAIN_ID".into(), "42".into());
+        config.validate().unwrap();
+    }
+
+    #[test]
+    fn rejects_non_normalized_or_traversal_device_paths() {
+        use std::{ffi::OsString, os::unix::ffi::OsStringExt};
+
+        let mut config = crate::templates::configure("drone", None, None).unwrap();
+        for bad_path in [
+            PathBuf::from(""),
+            PathBuf::from("dev/ttyUSB0"),
+            PathBuf::from("/"),
+            PathBuf::from("/dev/."),
+            PathBuf::from("/dev/.."),
+            PathBuf::from("/dev/./ttyUSB0"),
+            PathBuf::from("/dev/../etc/passwd"),
+            PathBuf::from("/dev//ttyUSB0"),
+            PathBuf::from("/dev/ttyUSB0/"),
+            PathBuf::from("/dev/tty:0"),
+            PathBuf::from("/dev/tty\0"),
+            PathBuf::from(OsString::from_vec(b"/dev/\xff".to_vec())),
+        ] {
+            config.devices = vec![bad_path.clone()];
+            assert!(
+                config.validate().is_err(),
+                "expected device path to be rejected: {:?}",
+                bad_path
+            );
+        }
+
+        config.devices = vec![
+            PathBuf::from("/dev/ttyUSB0"),
+            PathBuf::from("/dev/serial/by-id/usb-test"),
+        ];
+        config.validate().unwrap();
+    }
+
+    #[test]
+    fn write_new_sets_0644_permissions_and_refuses_overwrite() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = crate::templates::configure("drone", None, None).unwrap();
+        config.write_new(dir.path()).unwrap();
+
+        let path = dir.path().join(CONFIG_FILE);
+        assert_eq!(fs::metadata(&path).unwrap().mode() & 0o777, 0o644);
+        let original = fs::read_to_string(&path).unwrap();
+
+        let other = crate::templates::configure("other", None, None).unwrap();
+        assert!(other.write_new(dir.path()).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+    }
+
+    #[test]
+    fn digest_includes_template_while_preserving_none_legacy_digest() {
+        let mut config: ProjectConfig =
+            serde_yaml_ng::from_str("version: 1\nname: drone\nimage: ubuntu\n").unwrap();
+        let legacy_bytes = serde_json::to_vec(&(
+            &config.capabilities,
+            &config.devices,
+            &config.image,
+            &config.workspace,
+            &config.env,
+            &config.setup,
+        ))
+        .unwrap();
+        let legacy_digest = format!("{:x}", Sha256::digest(legacy_bytes));
+        assert_eq!(config.digest().unwrap(), legacy_digest);
+
+        config.template = Some("ubuntu".into());
+        let ubuntu_digest = config.digest().unwrap();
+        assert_ne!(ubuntu_digest, legacy_digest);
+
+        config.template = Some("python".into());
+        let python_digest = config.digest().unwrap();
+        assert_ne!(python_digest, ubuntu_digest);
+        assert_ne!(python_digest, legacy_digest);
+
+        config.template = Some("ubuntu".into());
+        config.tasks.insert(
+            "check".into(),
+            crate::tasks::Task::Start {
+                command: "true".into(),
+            },
+        );
+        let with_task_digest = config.digest().unwrap();
+        assert_ne!(with_task_digest, ubuntu_digest);
+
+        config.tasks.clear();
+        assert_eq!(config.digest().unwrap(), ubuntu_digest);
+
+        config.template = None;
+        assert_eq!(config.digest().unwrap(), legacy_digest);
     }
 }

@@ -12,6 +12,9 @@ use std::{
 
 use crate::error::CoreError;
 
+const PROGRESS_LINE_LIMIT: usize = 8192;
+const CAPTURE_STDERR_LIMIT: usize = 8 * 1024 * 1024;
+
 /// A subprocess result with captured output.
 #[derive(Debug)]
 pub struct CommandOutput {
@@ -125,20 +128,35 @@ impl SystemRunner {
         let received = {
             let mut reader = BufReader::new(reader);
             let mut buffer = Vec::new();
+            let mut carry = Vec::new();
             loop {
                 buffer.clear();
-                match (&mut reader).take(8192).read_until(b'\n', &mut buffer) {
-                    Ok(0) => break Ok(()),
+                buffer.extend_from_slice(&carry);
+                carry.clear();
+                let limit = PROGRESS_LINE_LIMIT.saturating_sub(buffer.len()).max(1);
+                match (&mut reader)
+                    .take(limit as u64)
+                    .read_until(b'\n', &mut buffer)
+                {
+                    Ok(0) => {
+                        if !buffer.is_empty() {
+                            let text = String::from_utf8_lossy(&buffer);
+                            let line = text.trim_end_matches(['\r', '\n']);
+                            report(line);
+                            push_tail(&mut tail, line);
+                        }
+                        break Ok(());
+                    }
                     Ok(_) => {
+                        let valid_len = utf8_complete_prefix(&buffer);
+                        if !buffer.ends_with(b"\n") && valid_len < buffer.len() {
+                            carry.extend_from_slice(&buffer[valid_len..]);
+                            buffer.truncate(valid_len);
+                        }
                         let text = String::from_utf8_lossy(&buffer);
                         let line = text.trim_end_matches(['\r', '\n']);
                         report(line);
-                        if !apt_progress_line(line) && !line.is_empty() {
-                            if tail.len() == 24 {
-                                tail.pop_front();
-                            }
-                            tail.push_back(line.chars().take(1024).collect::<String>());
-                        }
+                        push_tail(&mut tail, line);
                     }
                     Err(err) => break Err(err),
                 }
@@ -155,6 +173,23 @@ impl SystemRunner {
                 tail.make_contiguous().join("\n")
             },
         })
+    }
+}
+
+fn push_tail(tail: &mut VecDeque<String>, line: &str) {
+    if !apt_progress_line(line) && !line.is_empty() {
+        if tail.len() == 24 {
+            tail.pop_front();
+        }
+        tail.push_back(line.chars().take(1024).collect::<String>());
+    }
+}
+
+fn utf8_complete_prefix(bytes: &[u8]) -> usize {
+    match std::str::from_utf8(bytes) {
+        Ok(_) => bytes.len(),
+        Err(err) if err.error_len().is_none() => err.valid_up_to(),
+        Err(_) => bytes.len(),
     }
 }
 
@@ -249,12 +284,28 @@ impl CommandRunner for SystemRunner {
 
 fn collect_progress(mut reader: impl BufRead, report: &dyn Fn(&str)) -> io::Result<Vec<u8>> {
     let mut stderr = Vec::new();
+    let mut line = Vec::new();
+    let mut truncated = false;
     loop {
-        let start = stderr.len();
-        if reader.read_until(b'\n', &mut stderr)? == 0 {
+        line.clear();
+        let read = (&mut reader)
+            .take(PROGRESS_LINE_LIMIT as u64)
+            .read_until(b'\n', &mut line)?;
+        if read == 0 {
             return Ok(stderr);
         }
-        report(String::from_utf8_lossy(&stderr[start..]).trim_end_matches(['\r', '\n']));
+        report(String::from_utf8_lossy(&line).trim_end_matches(['\r', '\n']));
+        if !truncated {
+            let remaining = CAPTURE_STDERR_LIMIT.saturating_sub(stderr.len());
+            if line.len() <= remaining {
+                stderr.extend_from_slice(&line);
+            } else {
+                let prefix = utf8_complete_prefix(&line[..remaining]);
+                stderr.extend_from_slice(&line[..prefix]);
+                stderr.extend_from_slice(b"\n... [stderr truncated]\n");
+                truncated = true;
+            }
+        }
     }
 }
 
@@ -368,5 +419,15 @@ mod tests {
         assert_eq!(output.exit_code, 0);
         assert_eq!(output.stdout, "fixture payload\n");
         assert_eq!(output.stderr, "Preparing\n");
+    }
+
+    #[test]
+    fn utf8_complete_prefix_holds_incomplete_multibyte_tail() {
+        let s = "helloğ";
+        let bytes = s.as_bytes();
+        // Cut 'ğ' (0xC4 0x9F) after first byte.
+        let cut = &bytes[..bytes.len() - 1];
+        assert_eq!(utf8_complete_prefix(cut), 5);
+        assert_eq!(utf8_complete_prefix(bytes), bytes.len());
     }
 }

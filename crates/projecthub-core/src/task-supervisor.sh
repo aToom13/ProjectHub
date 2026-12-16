@@ -5,13 +5,74 @@ gate=$1
 ros_exec=$2
 stop_script=$3
 shift 3
-state=/run/phub-tasks/status
-mkdir -m 700 "$state" || exit 1
+task_root=${PHUB_TASK_STATE_DIR:-/run/phub-tasks}
+state=$task_root/status
+done_dir=$task_root/done
+if [ ! -d "$task_root" ]; then
+    (umask 077; mkdir -p "$task_root") || exit 1
+fi
+mkdir -m 700 "$state" "$done_dir" || exit 1
+supervisor_pid=$$
 schedulers=
+start_jobs=
+start_seq=0
+pause_pid=
+in_pause=0
+shutting_down=0
+reap_flag=0
+
+reap_starts() {
+    reap_flag=0
+    [ -n "$start_jobs" ] || return 0
+    remaining=
+    for job in $start_jobs; do
+        seq=${job%%:*}
+        pid=${job#*:}
+        reaped=0
+        if [ -e "$done_dir/$seq" ]; then
+            reaped=1
+        elif [ -r "/proc/$pid/stat" ]; then
+            IFS= read -r proc_stat < "/proc/$pid/stat" 2>/dev/null || proc_stat=
+            proc_stat=${proc_stat##*) }
+            case "$proc_stat" in
+                Z*|X*|x*) reaped=1 ;;
+            esac
+        fi
+        if [ "$reaped" -eq 1 ]; then
+            wait "$pid" 2>/dev/null || :
+            rm -f "$done_dir/$seq"
+        else
+            remaining="$remaining $job"
+        fi
+    done
+    start_jobs=${remaining# }
+}
+
+on_usr1() {
+    reap_flag=1
+    if [ -n "$pause_pid" ]; then
+        kill "$pause_pid" 2>/dev/null || :
+    fi
+}
 
 pause() {
+    reap_starts
+    [ "$reap_flag" -eq 0 ] || return 0
+    in_pause=1
     sleep "$1" &
-    wait "$!"
+    pause_pid=$!
+    in_pause=0
+    if [ "$shutting_down" -eq 1 ]; then
+        shutdown
+    fi
+    if [ "$reap_flag" -eq 0 ]; then
+        wait "$pause_pid" 2>/dev/null || :
+    fi
+    if [ "$reap_flag" -ne 0 ]; then
+        kill "$pause_pid" 2>/dev/null || :
+        wait "$pause_pid" 2>/dev/null || :
+    fi
+    pause_pid=
 }
 
 report() {
@@ -37,7 +98,36 @@ run_task() {
     fi
 }
 
+sched_stop() {
+    trap '' TERM INT
+    sched_stopping=1
+    if [ -n "$sched_sleep_pid" ]; then
+        kill "$sched_sleep_pid" 2>/dev/null || :
+        wait "$sched_sleep_pid" 2>/dev/null || :
+        sched_sleep_pid=
+        exit 0
+    fi
+}
+
+sched_pause() {
+    sched_stopping=0
+    trap sched_stop TERM INT
+    sleep "$1" &
+    sched_sleep_pid=$!
+    if [ "$sched_stopping" -eq 1 ]; then
+        kill "$sched_sleep_pid" 2>/dev/null || :
+        wait "$sched_sleep_pid" 2>/dev/null || :
+        exit 0
+    fi
+    wait "$sched_sleep_pid" 2>/dev/null || :
+    sched_sleep_pid=
+    trap - TERM INT
+}
+
 schedule() {
+    trap - TERM INT USR1
+    sched_sleep_pid=
+    sched_stopping=0
     name=$1 trigger=$2 timing=$3 zone=$4 command=$5 fingerprint=$6
     report "$name" waiting
     if [ "$trigger" = every ]; then
@@ -46,7 +136,7 @@ schedule() {
         while :; do
             now=$(uptime_seconds) || return
             if [ "$next" -gt "$now" ]; then
-                sleep "$(( next - now ))" || return
+                sched_pause "$(( next - now ))"
             fi
             run_task "$name" "$trigger" "$command"
             now=$(uptime_seconds) || return
@@ -80,7 +170,7 @@ schedule() {
                     report "$name" "could not persist schedule"
                 fi
             fi
-            sleep 5
+            sched_pause 5
         done
     fi
 }
@@ -96,7 +186,16 @@ launch() {
             4) task_command=$value ;;
             5)
                 case "$task_trigger" in
-                    start) run_task "$task_name" "$task_trigger" "$task_command" & ;;
+                    start)
+                        start_seq=$(( start_seq + 1 ))
+                        (
+                            trap - TERM INT USR1
+                            run_task "$task_name" "$task_trigger" "$task_command"
+                            : > "$done_dir/$start_seq" 2>/dev/null || :
+                            kill -USR1 "$supervisor_pid" 2>/dev/null || :
+                        ) &
+                        start_jobs="$start_jobs $start_seq:$!"
+                        ;;
                     every|daily|hourly)
                         schedule "$task_name" "$task_trigger" "$task_time" "$task_zone" "$task_command" "$value" &
                         schedulers="$schedulers $!"
@@ -107,12 +206,25 @@ launch() {
         esac
         field=$(( (field + 1) % 6 ))
     done
+    start_jobs=${start_jobs# }
 }
 
 shutdown() {
-    trap '' TERM INT
+    trap '' TERM INT USR1
+    shutting_down=1
+    if [ "$in_pause" -eq 1 ] && [ -z "$pause_pid" ]; then
+        return 0
+    fi
+    if [ -n "$pause_pid" ]; then
+        kill "$pause_pid" 2>/dev/null || :
+        wait "$pause_pid" 2>/dev/null || :
+        pause_pid=
+    fi
     for worker in $schedulers; do
         kill "$worker" 2>/dev/null || :
+    done
+    for worker in $schedulers; do
+        wait "$worker" 2>/dev/null || :
     done
     if [ -f "$gate" ] && [ -n "$stop_script" ]; then
         /bin/sh -c "$stop_script" phub-stop "$ros_exec"
@@ -121,6 +233,7 @@ shutdown() {
 }
 
 trap shutdown TERM INT
+trap on_usr1 USR1
 while [ ! -f "$gate" ]; do
     pause 1
 done

@@ -37,6 +37,9 @@ pub struct ProjectEntry {
     // Optional for registry records without a recorded filesystem identity.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     workspace_identity: Option<(u64, u64)>,
+    /// Optional stable filesystem identifier (`f_fsid`) when reported by the kernel.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_fsid: Option<u64>,
 }
 
 impl ProjectEntry {
@@ -61,7 +64,8 @@ impl ProjectEntry {
             created_at: OffsetDateTime::now_utc()
                 .format(&Rfc3339)
                 .map_err(|err| invalid(format!("Format registration time: {err}")))?,
-            workspace_identity: Some(workspace_identity),
+            workspace_identity: Some((workspace_identity.dev, workspace_identity.ino)),
+            workspace_fsid: workspace_identity.fsid,
         })
     }
 
@@ -77,22 +81,49 @@ impl ProjectEntry {
         let metadata = file
             .metadata()
             .map_err(|err| io_error("Read workspace at", path, err))?;
-        if self.workspace_identity != Some((metadata.dev(), metadata.ino())) {
-            return Err(invalid(format!(
-                "Workspace identity changed at {}",
-                path.display()
-            )));
-        }
-        Ok(())
+        let stat = rustix::fs::fstatvfs(file)
+            .map_err(|err| io_error("Inspect filesystem at", path, err.into()))?;
+        let actual = WorkspaceIdentity {
+            dev: metadata.dev(),
+            ino: metadata.ino(),
+            fsid: fsid_from_statvfs(&stat),
+        };
+        verify_identity(
+            self.workspace_identity,
+            self.workspace_fsid,
+            actual,
+            path,
+            true,
+        )
     }
 
     pub(crate) fn record_identity(&mut self) -> Result<bool, CoreError> {
         self.verify_workspace()?;
-        if self.workspace_identity.is_some() {
-            return Ok(false);
+        let actual = identity(&self.workspace_path)?;
+        let mut changed = false;
+        if self.workspace_identity.is_none() {
+            self.workspace_identity = Some((actual.dev, actual.ino));
+            changed = true;
         }
-        self.workspace_identity = Some(identity(&self.workspace_path)?);
-        Ok(true)
+        if self.workspace_fsid.is_none() && actual.fsid.is_some() {
+            self.workspace_fsid = actual.fsid;
+            changed = true;
+        }
+        Ok(changed)
+    }
+
+    /// Re-record the workspace filesystem identity from its current canonical directory.
+    ///
+    /// # Errors
+    /// Returns an error when the workspace path is missing, a symlink, or no longer a directory.
+    pub fn refresh_identity(&mut self) -> Result<bool, CoreError> {
+        let actual = identity(&self.workspace_path)?;
+        let expected_identity = Some((actual.dev, actual.ino));
+        let changed =
+            self.workspace_identity != expected_identity || self.workspace_fsid != actual.fsid;
+        self.workspace_identity = expected_identity;
+        self.workspace_fsid = actual.fsid;
+        Ok(changed)
     }
 
     fn verify_workspace_at(&self, path: &Path, deleting: bool) -> Result<(), CoreError> {
@@ -102,20 +133,56 @@ impl ProjectEntry {
             ));
         }
         let actual = identity(path)?;
-        if self
-            .workspace_identity
-            .is_some_and(|identity| identity != actual)
-        {
-            return Err(invalid(format!(
-                "Workspace identity changed at {}",
-                path.display()
-            )));
-        }
-        Ok(())
+        verify_identity(
+            self.workspace_identity,
+            self.workspace_fsid,
+            actual,
+            path,
+            deleting,
+        )
     }
 }
 
-fn identity(path: &Path) -> Result<(u64, u64), CoreError> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct WorkspaceIdentity {
+    dev: u64,
+    ino: u64,
+    fsid: Option<u64>,
+}
+
+fn fsid_from_statvfs(stat: &rustix::fs::StatVfs) -> Option<u64> {
+    (stat.f_fsid != 0).then_some(stat.f_fsid)
+}
+
+fn verify_identity(
+    expected_dev_ino: Option<(u64, u64)>,
+    expected_fsid: Option<u64>,
+    actual: WorkspaceIdentity,
+    path: &Path,
+    deleting: bool,
+) -> Result<(), CoreError> {
+    let Some((expected_dev, expected_ino)) = expected_dev_ino else {
+        if deleting {
+            return Err(invalid(
+                "Workspace identity is missing; run phub init in the original workspace before deleting it",
+            ));
+        }
+        return Ok(());
+    };
+    let fs_matches = match (expected_fsid, actual.fsid) {
+        (Some(expected), Some(current)) => expected == current,
+        _ => expected_dev == actual.dev,
+    };
+    if actual.ino != expected_ino || !fs_matches {
+        return Err(invalid(format!(
+            "Workspace identity changed at {}",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+fn identity(path: &Path) -> Result<WorkspaceIdentity, CoreError> {
     let canonical = fs::canonicalize(path).map_err(|err| io_error("Resolve", path, err))?;
     let metadata =
         fs::symlink_metadata(path).map_err(|err| io_error("Read workspace at", path, err))?;
@@ -125,7 +192,13 @@ fn identity(path: &Path) -> Result<(u64, u64), CoreError> {
             path.display()
         )));
     }
-    Ok((metadata.dev(), metadata.ino()))
+    let stat = rustix::fs::statvfs(path)
+        .map_err(|err| io_error("Inspect filesystem at", path, err.into()))?;
+    Ok(WorkspaceIdentity {
+        dev: metadata.dev(),
+        ino: metadata.ino(),
+        fsid: fsid_from_statvfs(&stat),
+    })
 }
 
 /// The on-disk project index.
@@ -184,6 +257,19 @@ impl Registry {
 
     pub(crate) fn save(&self, data: &Path) -> Result<(), CoreError> {
         write_json(&data.join("registry.json"), self)
+    }
+
+    /// Refresh the stored workspace identity for the project matching `id`.
+    ///
+    /// # Errors
+    /// Returns an error if no project has `id` or if refreshing its workspace identity fails.
+    pub fn refresh_workspace_identity(&mut self, id: &str) -> Result<bool, CoreError> {
+        let entry = self
+            .projects
+            .iter_mut()
+            .find(|entry| entry.id == id)
+            .ok_or_else(|| invalid(format!("Unknown project ID {id:?}")))?;
+        entry.refresh_identity()
     }
 }
 
@@ -290,13 +376,15 @@ pub(crate) fn write_bytes_if_unchanged(
         .metadata()
         .map_err(|err| io_error("Inspect pending edit for", path, err))?;
     let mut exchanged = staged.into_temp_path();
-    exchange_files(&exchanged, path)?;
+    if !exchange_files(&exchanged, path)? {
+        return persist_if_unchanged(path, exchanged, mode, original);
+    }
     if file_matches(&exchanged, original.as_bytes(), mode).unwrap_or(false) {
-        // A process with the old inode open can still finish writing through that handle.
-        // Keep its inode reachable without overwriting the new configuration.
-        exchanged.disable_cleanup(true);
+        exchanged
+            .close()
+            .map_err(|err| io_error("Remove temporary backup for", path, err))?;
         sync_parent(path)?;
-        return Ok(Some(exchanged.to_path_buf()));
+        return Ok(None);
     }
 
     // The exchange captures exactly what was present at replacement. Restore it if the
@@ -306,7 +394,10 @@ pub(crate) fn write_bytes_if_unchanged(
             .is_ok_and(|meta| (meta.dev(), meta.ino()) == (generated.dev(), generated.ino()))
             && file_matches(path, bytes, mode).unwrap_or(false)
     };
-    if generated_at(path) && exchange_files(&exchanged, path).is_ok() && generated_at(&exchanged) {
+    if generated_at(path)
+        && exchange_files(&exchanged, path).is_ok_and(|exchanged_back| exchanged_back)
+        && generated_at(&exchanged)
+    {
         sync_parent(path)?;
         return Err(invalid(format!(
             "Retained the competing save at {}. Retry the ProjectHub update.",
@@ -314,6 +405,7 @@ pub(crate) fn write_bytes_if_unchanged(
         )));
     }
     exchanged.disable_cleanup(true);
+    sync_parent(path)?;
     Err(invalid(format!(
         "{} changed during the update. A competing version is saved at {}.",
         path.display(),
@@ -321,15 +413,46 @@ pub(crate) fn write_bytes_if_unchanged(
     )))
 }
 
+fn persist_if_unchanged(
+    path: &Path,
+    staged: tempfile::TempPath,
+    mode: u32,
+    original: &str,
+) -> Result<Option<PathBuf>, CoreError> {
+    match file_matches(path, original.as_bytes(), mode) {
+        Ok(true) => {
+            staged
+                .persist(path)
+                .map_err(|err| io_error("Replace", path, err.error))?;
+            sync_parent(path)?;
+            Ok(None)
+        }
+        Ok(false) => {
+            drop(staged);
+            Err(invalid(format!(
+                "Retained the competing save at {}. Retry the ProjectHub update.",
+                path.display()
+            )))
+        }
+        Err(err) => Err(io_error("Inspect", path, err)),
+    }
+}
+
 fn file_matches(path: &Path, bytes: &[u8], mode: u32) -> io::Result<bool> {
     let metadata = fs::symlink_metadata(path)?;
     Ok(metadata.is_file() && metadata.mode() & 0o777 == mode && fs::read(path)? == bytes)
 }
 
-fn exchange_files(left: &Path, right: &Path) -> Result<(), CoreError> {
-    use rustix::fs::{CWD, RenameFlags, renameat_with};
-    renameat_with(CWD, left, CWD, right, RenameFlags::EXCHANGE)
-        .map_err(|err| io_error("Exchange saved version at", right, err.into()))
+fn exchange_files(left: &Path, right: &Path) -> Result<bool, CoreError> {
+    use rustix::{
+        fs::{CWD, RenameFlags, renameat_with},
+        io::Errno,
+    };
+    match renameat_with(CWD, left, CWD, right, RenameFlags::EXCHANGE) {
+        Ok(()) => Ok(true),
+        Err(Errno::INVAL | Errno::NOSYS | Errno::NOTSUP) => Ok(false),
+        Err(err) => Err(io_error("Exchange saved version at", right, err.into())),
+    }
 }
 
 fn stage_bytes(
@@ -362,7 +485,7 @@ fn stage_bytes(
     Ok(tmp)
 }
 
-fn sync_parent(path: &Path) -> Result<(), CoreError> {
+pub(crate) fn sync_parent(path: &Path) -> Result<(), CoreError> {
     let parent = path
         .parent()
         .ok_or_else(|| invalid("State file has no parent directory"))?;
@@ -410,25 +533,189 @@ mod tests {
         for previous in [None, Some("old version")] {
             assert!(write_bytes_if_unchanged(&file, b"generated save", 0o644, previous).is_err());
             assert_eq!(fs::read(&file).unwrap(), b"user save");
+            assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
         }
-        write_bytes_if_unchanged(&file, b"merged save", 0o644, Some("user save")).unwrap();
+        assert_eq!(
+            write_bytes_if_unchanged(&file, b"merged save", 0o644, Some("user save")).unwrap(),
+            None
+        );
         assert_eq!(fs::read(&file).unwrap(), b"merged save");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
     #[test]
-    fn replacing_settings_keeps_an_open_writers_original_inode_reachable() {
+    fn normal_edit_cleans_up_backup_and_returns_none() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("settings.json");
         write_bytes(&path, b"original", 0o644).unwrap();
-        let mut writer = File::options().write(true).open(&path).unwrap();
-        let backup = write_bytes_if_unchanged(&path, b"merged", 0o644, Some("original"))
-            .unwrap()
-            .unwrap();
-        writer.set_len(0).unwrap();
-        writer.write_all(b"late save").unwrap();
-        writer.sync_all().unwrap();
+        let result = write_bytes_if_unchanged(&path, b"merged", 0o644, Some("original")).unwrap();
+        assert_eq!(result, None);
         assert_eq!(fs::read(&path).unwrap(), b"merged");
-        assert_eq!(fs::read(&backup).unwrap(), b"late save");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn fallback_replace_if_unchanged_handles_match_and_conflict() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        write_bytes(&path, b"original", 0o644).unwrap();
+
+        let mismatch_staged = stage_bytes(&path, b"next", 0o644, "phub-previous")
+            .unwrap()
+            .into_temp_path();
+        assert!(persist_if_unchanged(&path, mismatch_staged, 0o644, "stale").is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"original");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+
+        let match_staged = stage_bytes(&path, b"next", 0o644, "phub-previous")
+            .unwrap()
+            .into_temp_path();
+        assert_eq!(
+            persist_if_unchanged(&path, match_staged, 0o644, "original").unwrap(),
+            None
+        );
+        assert_eq!(fs::read(&path).unwrap(), b"next");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn workspace_fsid_tolerates_dev_change_and_rejects_ino_or_fsid_change() {
+        let data = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let config = crate::templates::configure("drone", None, None).unwrap();
+        let mut entry = ProjectEntry::new(&config, workspace.path().into(), &[]).unwrap();
+        let actual = identity(workspace.path()).unwrap();
+        assert_eq!(entry.workspace_identity, Some((actual.dev, actual.ino)));
+        assert_eq!(entry.workspace_fsid, actual.fsid);
+
+        // Save/load round-trip preserves workspace_fsid, and legacy JSON without it loads as None.
+        let mut registry = Registry::default();
+        registry.projects.push(entry.clone());
+        registry.save(data.path()).unwrap();
+        let loaded = Registry::load(data.path()).unwrap();
+        assert_eq!(loaded.projects[0].workspace_fsid, entry.workspace_fsid);
+
+        let reg_path = data.path().join("registry.json");
+        let mut raw = read_json::<serde_json::Value>(&reg_path).unwrap().unwrap();
+        raw["projects"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("workspace_fsid");
+        write_json(&reg_path, &raw).unwrap();
+        let mut legacy = Registry::load(data.path()).unwrap();
+        assert_eq!(legacy.projects[0].workspace_fsid, None);
+        if actual.fsid.is_some() {
+            assert!(legacy.projects[0].record_identity().unwrap());
+            assert_eq!(legacy.projects[0].workspace_fsid, actual.fsid);
+            assert!(!legacy.projects[0].record_identity().unwrap());
+        }
+
+        // Direct verify_identity checks covering fsid tolerance, inode/fsid mismatch, and fsid=0 fallback.
+        let path = workspace.path();
+        verify_identity(
+            Some((100, 42)),
+            Some(999),
+            WorkspaceIdentity {
+                dev: 200,
+                ino: 42,
+                fsid: Some(999),
+            },
+            path,
+            true,
+        )
+        .unwrap();
+        assert!(
+            verify_identity(
+                Some((100, 42)),
+                Some(999),
+                WorkspaceIdentity {
+                    dev: 100,
+                    ino: 43,
+                    fsid: Some(999),
+                },
+                path,
+                true,
+            )
+            .is_err()
+        );
+        assert!(
+            verify_identity(
+                Some((100, 42)),
+                Some(999),
+                WorkspaceIdentity {
+                    dev: 100,
+                    ino: 42,
+                    fsid: Some(1000),
+                },
+                path,
+                true,
+            )
+            .is_err()
+        );
+        verify_identity(
+            Some((100, 42)),
+            Some(999),
+            WorkspaceIdentity {
+                dev: 100,
+                ino: 42,
+                fsid: None,
+            },
+            path,
+            true,
+        )
+        .unwrap();
+        assert!(
+            verify_identity(
+                Some((100, 42)),
+                Some(999),
+                WorkspaceIdentity {
+                    dev: 200,
+                    ino: 42,
+                    fsid: None,
+                },
+                path,
+                true,
+            )
+            .is_err()
+        );
+        assert!(
+            verify_identity(
+                Some((100, 42)),
+                None,
+                WorkspaceIdentity {
+                    dev: 200,
+                    ino: 42,
+                    fsid: Some(999),
+                },
+                path,
+                true,
+            )
+            .is_err()
+        );
+
+        // verify_deletion_file accepts open directory handle and refresh_identity updates stale values.
+        let dir_handle = File::open(workspace.path()).unwrap();
+        entry
+            .verify_deletion_file(workspace.path(), &dir_handle)
+            .unwrap();
+        entry.workspace_identity = Some((actual.dev.wrapping_add(1), actual.ino));
+        entry.workspace_fsid = Some(actual.fsid.unwrap_or(1).wrapping_add(1));
+        assert!(entry.verify_workspace().is_err());
+        assert!(entry.refresh_identity().unwrap());
+        entry.verify_workspace().unwrap();
+        assert!(!entry.refresh_identity().unwrap());
+
+        // Registry::refresh_workspace_identity refreshes by id and rejects symlinks.
+        legacy.projects[0].workspace_identity = Some((0, 0));
+        assert!(legacy.refresh_workspace_identity(&entry.id).unwrap());
+        assert!(legacy.refresh_workspace_identity("00000000").is_err());
+
+        let link_target = tempfile::tempdir().unwrap();
+        let symlink_path = data.path().join("link-ws");
+        std::os::unix::fs::symlink(link_target.path(), &symlink_path).unwrap();
+        let mut symlink_entry = entry.clone();
+        symlink_entry.workspace_path = symlink_path;
+        assert!(symlink_entry.refresh_identity().is_err());
     }
 
     #[test]

@@ -95,7 +95,8 @@ impl<R: CommandRunner> Hub<R> {
         }
         notify("Preparing Fastfetch for this project");
         if arch == "apk" {
-            guest(&["apk", "add", "--no-cache", "--timeout", "10", "fastfetch"])?
+            let script = "if command -v timeout >/dev/null; then exec timeout 6 apk add --no-cache --timeout 3 fastfetch; else exec apk add --no-cache --timeout 3 fastfetch; fi";
+            self.capture(&root_setup_args(container, script))?
                 .checked("Install Fastfetch with apk")?;
             return Ok(());
         }

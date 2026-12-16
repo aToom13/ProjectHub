@@ -44,7 +44,7 @@ impl<R: CommandRunner> Hub<R> {
         let owner = format!("projecthub.id={}", entry.id);
         let network = match config.capabilities.network {
             NetworkMode::Host => "--network=host",
-            NetworkMode::Isolated => "--network=bridge",
+            NetworkMode::Isolated => "--network=pasta",
         };
         let mut args = strings([
             "pod",
@@ -196,7 +196,7 @@ impl<R: CommandRunner> Hub<R> {
                 "created" | "initialized" | "configured" | "exited" | "stopped" => {}
                 _ => {
                     return Err(invalid(
-                        "Project pod has a paused or transitional container. Stop it before exporting.",
+                        "Project pod has a paused or transitional container. Stop it first.",
                     ));
                 }
             }
@@ -296,4 +296,635 @@ struct Pod {
 struct PodMember {
     id: String,
     state: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        collections::VecDeque,
+        env, fs,
+        os::unix::{fs::PermissionsExt, process::CommandExt},
+        path::{Path, PathBuf},
+        process::{Child, Command, Stdio},
+        sync::Mutex,
+        thread,
+        time::{Duration, Instant},
+    };
+
+    use rustix::process::{Pid, Signal, kill_process, kill_process_group};
+
+    use super::*;
+    use crate::runner::CommandOutput;
+
+    #[derive(Default)]
+    struct RecordingRunner {
+        queued: Mutex<VecDeque<CommandOutput>>,
+        calls: Mutex<Vec<(String, Vec<String>)>>,
+    }
+
+    impl RecordingRunner {
+        fn push(&self, exit_code: i32, stdout: impl Into<String>) {
+            self.queued.lock().unwrap().push_back(CommandOutput {
+                exit_code,
+                stdout: stdout.into(),
+                stderr: String::new(),
+            });
+        }
+
+        fn calls(&self) -> Vec<(String, Vec<String>)> {
+            self.calls.lock().unwrap().clone()
+        }
+    }
+
+    impl CommandRunner for RecordingRunner {
+        fn run_capture(&self, program: &str, args: &[String]) -> Result<CommandOutput, CoreError> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push((program.to_owned(), args.to_vec()));
+            Ok(self
+                .queued
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or_else(|| panic!("Unexpected call: {program} {args:?}")))
+        }
+
+        fn run_streaming(&self, _program: &str, _args: &[String]) -> Result<i32, CoreError> {
+            panic!("Unexpected streaming call");
+        }
+    }
+
+    fn test_hub_and_entry(dir: &Path) -> (Hub<RecordingRunner>, ProjectEntry) {
+        let home = dir.join("home");
+        let data = dir.join("data");
+        let workspace = dir.join("workspace");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&workspace).unwrap();
+        let hub = Hub::with_runner(RecordingRunner::default(), &home, &data).unwrap();
+        let mut config = crate::templates::configure("drone", None, None).unwrap();
+        config.services.insert(
+            "db".into(),
+            Service {
+                image: "docker.io/library/redis:7".into(),
+                command: Vec::new(),
+                entrypoint: None,
+                env: BTreeMap::new(),
+                data_volume: false,
+                data_path: None,
+            },
+        );
+        let entry = ProjectEntry::new(&config, workspace, &[]).unwrap();
+        (hub, entry)
+    }
+
+    #[test]
+    fn create_pod_uses_pasta_network_for_isolated_and_host_for_host() {
+        for (mode, expected_flag, forbidden_flag, publish) in [
+            (
+                NetworkMode::Isolated,
+                "--network=pasta",
+                "--network=bridge",
+                true,
+            ),
+            (
+                NetworkMode::Host,
+                "--network=host",
+                "--network=pasta",
+                false,
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let (hub, entry) = test_hub_and_entry(dir.path());
+            let mut config = crate::templates::configure("drone", None, None).unwrap();
+            config.capabilities.network = mode;
+            if publish {
+                config.capabilities.ports.insert(18080, 80);
+            }
+            config.services.insert(
+                "db".into(),
+                Service {
+                    image: "docker.io/library/redis:7".into(),
+                    command: Vec::new(),
+                    entrypoint: None,
+                    env: BTreeMap::new(),
+                    data_volume: false,
+                    data_path: None,
+                },
+            );
+
+            hub.runner.push(0, "pod-123\n");
+            hub.runner.push(0, "svc-123\n");
+
+            let pod = hub.create_pod(&entry, &config, None).unwrap();
+            assert_eq!(pod.as_deref(), Some("pod-123"));
+
+            let calls = hub.runner.calls();
+            assert_eq!(calls.len(), 2);
+            assert_eq!(calls[0].0, "podman");
+            assert!(calls[0].1.starts_with(&strings(["pod", "create"])));
+            assert!(
+                calls[0].1.iter().any(|arg| arg == expected_flag),
+                "expected {expected_flag} in {:?}",
+                calls[0].1
+            );
+            assert!(
+                !calls[0].1.iter().any(|arg| arg == forbidden_flag),
+                "did not expect {forbidden_flag} in {:?}",
+                calls[0].1
+            );
+            assert!(
+                !calls[0].1.iter().any(|arg| arg == "--network=private"),
+                "did not expect --network=private in {:?}",
+                calls[0].1
+            );
+            if publish {
+                assert!(
+                    calls[0]
+                        .1
+                        .iter()
+                        .any(|arg| arg == "--publish=127.0.0.1:18080:80/tcp"),
+                    "expected --publish in {:?}",
+                    calls[0].1
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn pod_running_members_rejects_paused_member_with_generic_stop_message() {
+        let dir = tempfile::tempdir().unwrap();
+        let (hub, entry) = test_hub_and_entry(dir.path());
+
+        hub.runner.push(0, "");
+        hub.runner.push(
+            0,
+            format!(
+                r#"{{"Id":"pod-1","InfraContainerID":"infra-1","Containers":[{{"Id":"main-1","State":"paused"}}],"Labels":{{"managed-by":"projecthub","projecthub.id":"{}"}}}}"#,
+                entry.id
+            ),
+        );
+        hub.runner.push(
+            0,
+            format!(
+                r#"{{"Id":"main-1","Image":"sha256:x","State":{{"Status":"paused","ExitCode":0}},"Config":{{"Labels":{{"managed-by":"projecthub","projecthub.id":"{}"}}}}}}"#,
+                entry.id
+            ),
+        );
+
+        let err = hub.pod_running_members(&entry).unwrap_err().to_string();
+        assert!(err.contains("Stop it first."), "unexpected error: {err}");
+        assert!(!err.contains("before exporting"), "unexpected error: {err}");
+    }
+
+    fn available_posix_shells() -> Vec<PathBuf> {
+        let mut shells = vec![PathBuf::from("/bin/sh")];
+        if let Some(paths) = env::var_os("PATH") {
+            for dir in env::split_paths(&paths) {
+                let candidate = dir.join("dash");
+                if candidate.is_file() {
+                    shells.push(candidate);
+                    break;
+                }
+            }
+        }
+        shells
+    }
+
+    fn write_executable_script(dir: &Path, name: &str, contents: &str) -> PathBuf {
+        let path = dir.join(name);
+        fs::write(&path, contents).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    #[test]
+    fn shell_control_requires_nonempty_valid_token_in_dashboard_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = write_executable_script(
+            dir.path(),
+            "shell-control.sh",
+            include_str!("shell-control.sh"),
+        );
+
+        for shell in available_posix_shells() {
+            let help = Command::new(&shell)
+                .arg(&script)
+                .arg("--help")
+                .env_remove("PHUB_CONTROL_TOKEN")
+                .env("PHUB_SHELL_MODE", "dashboard")
+                .output()
+                .unwrap();
+            assert!(help.status.success(), "{shell:?}: {help:?}");
+
+            let direct = Command::new(&shell)
+                .arg(&script)
+                .arg("tui")
+                .env_remove("PHUB_CONTROL_TOKEN")
+                .env("PHUB_SHELL_MODE", "direct")
+                .output()
+                .unwrap();
+            assert_eq!(direct.status.code(), Some(2));
+            assert!(direct.stdout.is_empty());
+
+            for bad_token in [None, Some(""), Some("bad;tok"), Some("bad\ntok")] {
+                let mut cmd = Command::new(&shell);
+                cmd.arg(&script)
+                    .arg("tui")
+                    .env("PHUB_SHELL_MODE", "dashboard");
+                match bad_token {
+                    Some(token) => {
+                        cmd.env("PHUB_CONTROL_TOKEN", token);
+                    }
+                    None => {
+                        cmd.env_remove("PHUB_CONTROL_TOKEN");
+                    }
+                }
+                let out = cmd.output().unwrap();
+                assert_eq!(
+                    out.status.code(),
+                    Some(2),
+                    "expected exit 2 for token {bad_token:?} on {shell:?}"
+                );
+                assert!(out.stdout.is_empty());
+                assert!(!out.stderr.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn shell_control_emits_authenticated_osc777_frames() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = write_executable_script(
+            dir.path(),
+            "shell-control.sh",
+            include_str!("shell-control.sh"),
+        );
+        let token = "tok_01.AB-cd";
+
+        for shell in available_posix_shells() {
+            for (args, action) in [
+                (&["tui"][..], "tui"),
+                (&["list"][..], "list"),
+                (&["close"][..], "close"),
+                (&["stop"][..], "stop"),
+                (&["switch", "robot-2"][..], "switch;robot-2"),
+                (&["shell", "robot_2"][..], "switch;robot_2"),
+            ] {
+                let plain = Command::new(&shell)
+                    .arg(&script)
+                    .args(args)
+                    .env("PHUB_SHELL_MODE", "dashboard")
+                    .env("PHUB_CONTROL_TOKEN", token)
+                    .env_remove("PHUB_TMUX")
+                    .output()
+                    .unwrap();
+                assert!(plain.status.success(), "{shell:?} {args:?}: {plain:?}");
+                assert_eq!(
+                    plain.stdout,
+                    format!("\x1b]777;projecthub;{token};{action}\x07").as_bytes()
+                );
+
+                let tmux = Command::new(&shell)
+                    .arg(&script)
+                    .args(args)
+                    .env("PHUB_SHELL_MODE", "dashboard")
+                    .env("PHUB_CONTROL_TOKEN", token)
+                    .env("PHUB_TMUX", "1")
+                    .output()
+                    .unwrap();
+                assert!(tmux.status.success(), "{shell:?} tmux {args:?}: {tmux:?}");
+                assert_eq!(
+                    tmux.stdout,
+                    format!("\x1bPtmux;\x1b\x1b]777;projecthub;{token};{action}\x07\x1b\\")
+                        .as_bytes()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn shell_control_rejects_invalid_actions_and_project_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = write_executable_script(
+            dir.path(),
+            "shell-control.sh",
+            include_str!("shell-control.sh"),
+        );
+        let too_long = "a".repeat(49);
+
+        for shell in available_posix_shells() {
+            for args in [
+                vec!["unknown"],
+                vec!["switch", "../bad"],
+                vec!["switch", "Upper"],
+                vec!["switch", too_long.as_str()],
+                vec!["tui", "extra"],
+            ] {
+                let out = Command::new(&shell)
+                    .arg(&script)
+                    .args(&args)
+                    .env("PHUB_SHELL_MODE", "dashboard")
+                    .env("PHUB_CONTROL_TOKEN", "valid_token")
+                    .output()
+                    .unwrap();
+                assert_eq!(out.status.code(), Some(2), "{shell:?} {args:?}");
+                assert!(out.stdout.is_empty());
+                assert!(!out.stderr.is_empty());
+            }
+        }
+    }
+
+    struct ChildGuard {
+        child: Option<Child>,
+        pgid: Option<Pid>,
+    }
+
+    impl ChildGuard {
+        fn spawn(cmd: &mut Command) -> Self {
+            cmd.process_group(0)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            let child = cmd.spawn().unwrap();
+            let pgid = i32::try_from(child.id()).ok().and_then(Pid::from_raw);
+            Self {
+                child: Some(child),
+                pgid,
+            }
+        }
+
+        fn pid(&self) -> u32 {
+            self.child.as_ref().unwrap().id()
+        }
+
+        fn send_sigterm(&self) {
+            let pid = Pid::from_raw(i32::try_from(self.pid()).unwrap()).unwrap();
+            kill_process(pid, Signal::TERM).unwrap();
+        }
+
+        fn wait_exit_within(&mut self, timeout: Duration) -> std::process::ExitStatus {
+            let deadline = Instant::now() + timeout;
+            let child = self.child.as_mut().unwrap();
+            loop {
+                if let Some(status) = child.try_wait().unwrap() {
+                    return status;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out waiting for supervisor exit"
+                );
+                thread::sleep(Duration::from_millis(20));
+            }
+        }
+    }
+
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            if let Some(pgid) = self.pgid {
+                let _ = kill_process_group(pgid, Signal::KILL);
+            }
+            if let Some(child) = self.child.as_mut() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+
+    #[derive(Clone)]
+    struct ProcStat {
+        pid: u32,
+        state: char,
+        ppid: u32,
+    }
+
+    fn read_proc_stats() -> Vec<ProcStat> {
+        let mut entries = Vec::new();
+        let Ok(read_dir) = fs::read_dir("/proc") else {
+            return entries;
+        };
+        for item in read_dir.flatten() {
+            let Some(pid) = item
+                .file_name()
+                .to_str()
+                .and_then(|name| name.parse::<u32>().ok())
+            else {
+                continue;
+            };
+            let Ok(stat) = fs::read_to_string(item.path().join("stat")) else {
+                continue;
+            };
+            let Some((_, after)) = stat.rsplit_once(") ") else {
+                continue;
+            };
+            let mut fields = after.split_whitespace();
+            let Some(state) = fields.next().and_then(|s| s.chars().next()) else {
+                continue;
+            };
+            let Some(ppid) = fields.next().and_then(|s| s.parse::<u32>().ok()) else {
+                continue;
+            };
+            entries.push(ProcStat { pid, state, ppid });
+        }
+        entries
+    }
+
+    fn descendants_of(root_pid: u32) -> Vec<ProcStat> {
+        let all = read_proc_stats();
+        let mut queue = VecDeque::from([root_pid]);
+        let mut result = Vec::new();
+        while let Some(parent) = queue.pop_front() {
+            for proc_entry in &all {
+                if proc_entry.ppid == parent {
+                    result.push(proc_entry.clone());
+                    queue.push_back(proc_entry.pid);
+                }
+            }
+        }
+        result
+    }
+
+    fn wait_until(timeout: Duration, description: &str, mut cond: impl FnMut() -> bool) {
+        let deadline = Instant::now() + timeout;
+        while !cond() {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for {description}"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn task_supervisor_reaps_finished_start_tasks_during_pause_3600() {
+        let script = include_str!("task-supervisor.sh");
+        for shell in available_posix_shells() {
+            let dir = tempfile::tempdir().unwrap();
+            let gate = dir.path().join("gate");
+            fs::write(&gate, "ready").unwrap();
+            let state_root = dir.path().join("task-state");
+
+            let mut cmd = Command::new(&shell);
+            cmd.arg("-c")
+                .arg(script)
+                .args([
+                    "phub-tasks",
+                    gate.to_str().unwrap(),
+                    "exec \"$@\"",
+                    "",
+                    "fast",
+                    "start",
+                    "0",
+                    "UTC",
+                    "true",
+                    "fp-fast",
+                    "slow",
+                    "start",
+                    "0",
+                    "UTC",
+                    "sleep 30",
+                    "fp-slow",
+                ])
+                .env("HOME", dir.path())
+                .env("PHUB_TASK_STATE_DIR", &state_root);
+
+            let mut guard = ChildGuard::spawn(&mut cmd);
+            let sup_pid = guard.pid();
+
+            let fast_status = state_root.join("status/fast");
+            let slow_status = state_root.join("status/slow");
+            wait_until(Duration::from_secs(5), "start task statuses", || {
+                fs::read_to_string(&fast_status).ok().as_deref() == Some("exited (0)\n")
+                    && fs::read_to_string(&slow_status).ok().as_deref() == Some("running\n")
+            });
+
+            wait_until(
+                Duration::from_secs(2),
+                "finished start task zombie to be reaped",
+                || {
+                    !read_proc_stats().iter().any(|proc_entry| {
+                        proc_entry.ppid == sup_pid && matches!(proc_entry.state, 'Z' | 'X' | 'x')
+                    })
+                },
+            );
+
+            guard.send_sigterm();
+            let status = guard.wait_exit_within(Duration::from_secs(5));
+            assert_eq!(status.code(), Some(0), "{shell:?} exited with {status:?}");
+        }
+    }
+
+    #[test]
+    fn task_supervisor_shutdown_kills_timer_subprocesses_on_sigterm() {
+        let script = include_str!("task-supervisor.sh");
+        for shell in available_posix_shells() {
+            let dir = tempfile::tempdir().unwrap();
+            let gate = dir.path().join("gate");
+            fs::write(&gate, "ready").unwrap();
+            let state_root = dir.path().join("task-state");
+            let marker = dir.path().join("stop-marker");
+            let stop_script = format!("printf stopped > '{}'", marker.display());
+
+            let mut cmd = Command::new(&shell);
+            cmd.arg("-c")
+                .arg(script)
+                .args([
+                    "phub-tasks",
+                    gate.to_str().unwrap(),
+                    "exec \"$@\"",
+                    stop_script.as_str(),
+                    "periodic",
+                    "every",
+                    "3600",
+                    "UTC",
+                    "true",
+                    "fp-periodic",
+                ])
+                .env("HOME", dir.path())
+                .env("PHUB_TASK_STATE_DIR", &state_root);
+
+            let mut guard = ChildGuard::spawn(&mut cmd);
+            let sup_pid = guard.pid();
+            let periodic_status = state_root.join("status/periodic");
+
+            let mut recorded_pids = Vec::new();
+            wait_until(
+                Duration::from_secs(5),
+                "scheduler and sleep descendants to spawn",
+                || {
+                    if fs::read_to_string(&periodic_status).ok().as_deref() != Some("waiting\n") {
+                        return false;
+                    }
+                    let desc = descendants_of(sup_pid);
+                    // Expect at least pause's sleep, schedule worker, and sched_pause's sleep.
+                    if desc.len() >= 3 {
+                        recorded_pids = desc.into_iter().map(|entry| entry.pid).collect();
+                        true
+                    } else {
+                        false
+                    }
+                },
+            );
+
+            guard.send_sigterm();
+            let status = guard.wait_exit_within(Duration::from_secs(5));
+            assert_eq!(status.code(), Some(0), "{shell:?} exited with {status:?}");
+            assert_eq!(fs::read_to_string(&marker).unwrap(), "stopped");
+
+            wait_until(
+                Duration::from_millis(500),
+                "all timer descendants to terminate",
+                || {
+                    recorded_pids
+                        .iter()
+                        .all(|pid| !PathBuf::from(format!("/proc/{pid}")).exists())
+                },
+            );
+        }
+    }
+
+    #[test]
+    fn task_supervisor_shutdown_during_gate_wait_kills_pause_sleep() {
+        let script = include_str!("task-supervisor.sh");
+        for shell in available_posix_shells() {
+            let dir = tempfile::tempdir().unwrap();
+            let gate = dir.path().join("missing-gate");
+            let state_root = dir.path().join("task-state");
+
+            let mut cmd = Command::new(&shell);
+            cmd.arg("-c")
+                .arg(script)
+                .args(["phub-tasks", gate.to_str().unwrap(), "exec \"$@\"", ""])
+                .env("HOME", dir.path())
+                .env("PHUB_TASK_STATE_DIR", &state_root);
+
+            let mut guard = ChildGuard::spawn(&mut cmd);
+            let sup_pid = guard.pid();
+
+            let mut sleep_pids = Vec::new();
+            wait_until(Duration::from_secs(5), "gate-wait pause sleep", || {
+                let desc = descendants_of(sup_pid);
+                if !desc.is_empty() {
+                    sleep_pids = desc.into_iter().map(|entry| entry.pid).collect();
+                    true
+                } else {
+                    false
+                }
+            });
+
+            guard.send_sigterm();
+            let status = guard.wait_exit_within(Duration::from_secs(5));
+            assert_eq!(status.code(), Some(0), "{shell:?} exited with {status:?}");
+
+            wait_until(
+                Duration::from_millis(500),
+                "gate-wait sleep to terminate",
+                || {
+                    sleep_pids
+                        .iter()
+                        .all(|pid| !PathBuf::from(format!("/proc/{pid}")).exists())
+                },
+            );
+        }
+    }
 }

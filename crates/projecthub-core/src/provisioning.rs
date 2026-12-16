@@ -646,6 +646,7 @@ impl ProvisionConfig {
             packages.insert("sudo");
         }
         let packages = packages.into_iter().collect::<Vec<_>>().join(" ");
+        script.push_str("umask 022\n");
         if self.base == Base::Arch {
             // A partial system upgrade is unsupported by Arch Linux.
             script.push_str(&format!("pacman -Syu --needed --noconfirm {packages}\n"));
@@ -662,10 +663,10 @@ impl ProvisionConfig {
             let release = ros.release;
             let flavor = ros.flavor;
             script.push_str(&format!(
-                "{CURL} -o ros-apt-source.deb \
-                 https://github.com/ros-infrastructure/ros-apt-source/releases/download/1.3.0/ros2-apt-source_1.3.0.{codename}_all.deb\n\
+                "(umask 077 && {CURL} -o ros-apt-source.deb \
+                 https://github.com/ros-infrastructure/ros-apt-source/releases/download/1.3.0/ros2-apt-source_1.3.0.{codename}_all.deb)\n\
                  printf '%s  %s\\n' '{digest}' ros-apt-source.deb | sha256sum -c -\n\
-                 chmod 0755 \"$work\"\nchmod 0644 ros-apt-source.deb\n\
+                 chmod 0711 \"$work\"\nchmod 0644 ros-apt-source.deb\n\
                  {APT} install -y --no-install-recommends ./ros-apt-source.deb\n\
                  {APT} -o APT::Update::Error-Mode=any update\n\
                  {APT} install -y --no-install-recommends ros-{release}-{flavor}\n"
@@ -674,8 +675,8 @@ impl ProvisionConfig {
         if let Some((version, platform, digest)) = node {
             let archive = format!("node-{version}-linux-{platform}.tar.xz");
             script.push_str(&format!(
-                "{CURL} -o '{archive}' \
-                 https://nodejs.org/dist/{version}/{archive}\n\
+                "(umask 077 && {CURL} -o '{archive}' \
+                 https://nodejs.org/dist/{version}/{archive})\n\
                  printf '%s  %s\\n' '{digest}' '{archive}' | sha256sum -c -\n\
                  tar -xJf '{archive}' --no-same-owner --strip-components=1 -C /usr/local\n"
             ));

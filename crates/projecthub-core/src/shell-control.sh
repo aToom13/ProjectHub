@@ -28,11 +28,21 @@ if [ "${PHUB_SHELL_MODE:-}" != dashboard ]; then
     printf '%s\n' 'Project shell controls are available in phub tui. Run host commands from a host terminal.' >&2
     exit 2
 fi
+case "${PHUB_CONTROL_TOKEN:-}" in
+    '')
+        printf '%s\n' 'Missing dashboard shell control token.' >&2
+        exit 2
+        ;;
+    *[!A-Za-z0-9._-]*)
+        printf '%s\n' 'Invalid dashboard shell control token.' >&2
+        exit 2
+        ;;
+esac
 emit_control() {
     if [ "${PHUB_TMUX:-}" = 1 ]; then
-        printf '\033Ptmux;\033\033]777;projecthub;%s\007\033\\' "$1"
+        printf '\033Ptmux;\033\033]777;projecthub;%s;%s\007\033\\' "$PHUB_CONTROL_TOKEN" "$1"
     else
-        printf '\033]777;projecthub;%s\007' "$1"
+        printf '\033]777;projecthub;%s;%s\007' "$PHUB_CONTROL_TOKEN" "$1"
     fi
 }
 case "$#:${1:-}" in

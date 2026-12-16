@@ -74,10 +74,10 @@ impl HostEnvironment {
             .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".Xauthority")))
             .and_then(|path| fs::canonicalize(path).ok())
             .filter(|path| path.is_file());
-        let wayland_display = nonempty_env("WAYLAND_DISPLAY").unwrap_or_else(|| "wayland-0".into());
-        let wayland_display = wayland_socket(&wayland_display, xdg_runtime_dir.as_deref())
-            .is_some_and(|(source, _)| is_socket(&source))
-            .then_some(wayland_display);
+        let wayland_display = nonempty_env("WAYLAND_DISPLAY").filter(|display| {
+            wayland_socket(display, xdg_runtime_dir.as_deref())
+                .is_some_and(|(source, _)| is_socket(&source))
+        });
         let socket = |name: &str| {
             xdg_runtime_dir
                 .as_ref()
@@ -93,7 +93,8 @@ impl HostEnvironment {
             nvidia_cdi_available: ["/etc/cdi/nvidia.yaml", "/var/run/cdi/nvidia.yaml"]
                 .iter()
                 .any(|p| Path::new(p).is_file()),
-            nvidia_gpu_detected: Path::new("/dev/nvidia0").exists(),
+            nvidia_gpu_detected: Path::new("/dev/nvidia0").exists()
+                || Path::new("/dev/nvidiactl").exists(),
             display,
             x11_socket_dir_exists,
             xauthority,
@@ -274,26 +275,34 @@ pub fn doctor(runner: &impl CommandRunner, host: &HostEnvironment) -> Vec<Diagno
             ],
         )
         .and_then(|out| out.checked("Find crun runtime"));
-    let x11_test = runner
-        .run_capture("xdpyinfo", &[])
-        .or_else(|err| match &err {
-            CoreError::Execute { source, .. } if source.kind() == std::io::ErrorKind::NotFound => {
-                runner.run_capture("xprop", &["-root".into()])
-            }
-            _ => Err(err),
-        })
-        .and_then(|out| out.checked("Query X11 display"));
     let x11 = host.display.is_some() && host.x11_socket_dir_exists;
-    let x11_accessible = x11 && x11_test.is_ok();
-    let x11_detail = match (x11, &x11_test) {
-        (false, _) => "No local X11 display socket; start an X11 or XWayland session".into(),
-        (true, Ok(_)) => "X11 display responded".into(),
-        (true, Err(CoreError::Execute { source, .. }))
+    let x11_test = if x11 {
+        Some(
+            runner
+                .run_capture("xdpyinfo", &[])
+                .or_else(|err| match &err {
+                    CoreError::Execute { source, .. }
+                        if source.kind() == std::io::ErrorKind::NotFound =>
+                    {
+                        runner.run_capture("xprop", &["-root".into()])
+                    }
+                    _ => Err(err),
+                })
+                .and_then(|out| out.checked("Query X11 display")),
+        )
+    } else {
+        None
+    };
+    let x11_accessible = x11_test.as_ref().is_some_and(Result::is_ok);
+    let x11_detail = match &x11_test {
+        None => "No local X11 display socket; start an X11 or XWayland session".into(),
+        Some(Ok(_)) => "X11 display responded".into(),
+        Some(Err(CoreError::Execute { source, .. }))
             if source.kind() == std::io::ErrorKind::NotFound =>
         {
             "Local socket found; install xdpyinfo or xprop to verify X11 access".into()
         }
-        (true, Err(err)) => {
+        Some(Err(err)) => {
             let detail = err.to_string();
             if detail.contains("uthorization") || detail.contains("MIT-MAGIC-COOKIE") {
                 format!(

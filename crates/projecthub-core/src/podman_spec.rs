@@ -90,7 +90,7 @@ pub(crate) fn create_args(
             if config.capabilities.network == NetworkMode::Host {
                 "--network=host"
             } else {
-                "--network=private"
+                "--network=pasta"
             }
             .into(),
         );
@@ -157,20 +157,48 @@ pub(crate) fn create_args(
             )?;
             env_arg(&mut args, "DISPLAY", display);
             if let Some(auth) = &host.xauthority {
-                let auth_target = format!("{runtime}/xauthority");
-                bind(&mut args, auth, &auth_target, true)?;
-                env_arg(&mut args, "XAUTHORITY", &auth_target);
+                if let Some(parent) = auth
+                    .parent()
+                    .filter(|dir| dir.file_name().is_some_and(|name| name == "xauth"))
+                    && let Some(file_name) = auth.file_name().and_then(|name| name.to_str())
+                {
+                    let auth_dir = format!("{runtime}/xauth");
+                    bind(&mut args, parent, &auth_dir, true)?;
+                    env_arg(&mut args, "XAUTHORITY", &format!("{auth_dir}/{file_name}"));
+                } else {
+                    let auth_target = format!("{runtime}/xauthority");
+                    bind(&mut args, auth, &auth_target, true)?;
+                    env_arg(&mut args, "XAUTHORITY", &auth_target);
+                }
             }
         }
         if let Some(display) = &host.wayland_display
             && let Some((source, display)) =
                 wayland_socket(display, host.xdg_runtime_dir.as_deref())
         {
-            bind(&mut args, &source, &format!("{runtime}/{display}"), false)?;
-            env_arg(&mut args, "WAYLAND_DISPLAY", display);
+            let container_display =
+                if matches!(display, "xauth" | "xauthority" | "pipewire-0" | "pulse") {
+                    format!("wayland/{display}")
+                } else {
+                    display.to_owned()
+                };
+            bind(
+                &mut args,
+                &source,
+                &format!("{runtime}/{container_display}"),
+                false,
+            )?;
+            env_arg(&mut args, "WAYLAND_DISPLAY", &container_display);
             env_arg(&mut args, "XDG_RUNTIME_DIR", &runtime);
         }
     }
+    let has_wayland = config.capabilities.gui
+        && !config.capabilities.virtual_gui
+        && host
+            .wayland_display
+            .as_deref()
+            .and_then(|display| wayland_socket(display, host.xdg_runtime_dir.as_deref()))
+            .is_some();
     if config.capabilities.audio {
         if let Some(pipewire) = &host.pipewire_socket {
             bind(&mut args, pipewire, &format!("{runtime}/pipewire-0"), false)?;
@@ -187,9 +215,9 @@ pub(crate) fn create_args(
             bind(&mut args, pulse, &target, false)?;
             env_arg(&mut args, "PULSE_SERVER", &format!("unix:{target}"));
         }
-        if host.pipewire_socket.is_some()
+        if (host.pipewire_socket.is_some() || host.pulse_socket.is_some())
             && !config.capabilities.virtual_gui
-            && (!config.capabilities.gui || host.wayland_display.is_none())
+            && !has_wayland
         {
             env_arg(&mut args, "XDG_RUNTIME_DIR", &runtime);
         }
@@ -296,6 +324,23 @@ pub(crate) fn with_ros(args: &mut Vec<String>) {
     args.extend(strings(["/bin/sh", "-c", ROS_EXEC, "phub"]));
 }
 
+pub(crate) fn exec_user_args(container: &str, uid: u32, gid: u32, command: &str) -> Vec<String> {
+    strings([
+        "exec",
+        "--user",
+        &format!("{uid}:{gid}"),
+        "--workdir",
+        "/",
+        "--env",
+        "LC_ALL=C",
+        container,
+        "/bin/sh",
+        "-c",
+        command,
+    ])
+    .to_vec()
+}
+
 pub(crate) fn root_setup_args(container: &str, command: &str) -> Vec<String> {
     // Catalog commands run with a fixed environment and outside the workspace.
     strings([
@@ -312,6 +357,36 @@ pub(crate) fn root_setup_args(container: &str, command: &str) -> Vec<String> {
         "LD_AUDIT=",
         "--env",
         "GLIBC_TUNABLES=",
+        "--env",
+        "LD_DEBUG=",
+        "--env",
+        "LD_DEBUG_OUTPUT=",
+        "--env",
+        "LD_PROFILE=",
+        "--env",
+        "LD_PROFILE_OUTPUT=",
+        "--env",
+        "GCONV_PATH=",
+        "--env",
+        "LD_ORIGIN_PATH=",
+        "--env",
+        "LD_DYNAMIC_WEAK=",
+        "--env",
+        "LD_USE_LOAD_BIAS=",
+        "--env",
+        "MALLOC_TRACE=",
+        "--env",
+        "LOCPATH=",
+        "--env",
+        "NLSPATH=",
+        "--env",
+        "HOSTALIASES=",
+        "--env",
+        "RES_OPTIONS=",
+        "--env",
+        "RESOLV_HOST_CONF=",
+        "--env",
+        "TMPDIR=",
         "--env",
         "LC_ALL=C",
         container,
@@ -392,7 +467,7 @@ mod tests {
         let entry = ProjectEntry::new(&config, dir.path().into(), &[]).unwrap();
         let args =
             build_create_args(&config, &entry, &host(), Path::new("/isolated/home")).unwrap();
-        assert!(args.contains(&"--network=private".into()));
+        assert!(args.contains(&"--network=pasta".into()));
         assert!(args.contains(&"/isolated/gui:/run/phub-gui".into()));
         assert!(args.contains(&"WAYLAND_DISPLAY=/run/phub-gui/wayland-1".into()));
         assert!(!args.iter().any(|arg| arg.contains(".X11-unix")
@@ -546,7 +621,85 @@ mod tests {
         ] {
             assert!(!args.iter().any(|arg| arg == flag), "{flag}");
         }
-        assert!(args.iter().any(|arg| arg == "--network=private"));
+        assert!(args.iter().any(|arg| arg == "--network=pasta"));
         assert!(args.iter().any(|arg| arg == "--shm-size=2g"));
+    }
+
+    #[test]
+    fn root_setup_args_strips_loader_and_libc_env_variables() {
+        let args = root_setup_args("ctr-1", "id");
+        for key in [
+            "LD_PRELOAD=",
+            "LD_LIBRARY_PATH=",
+            "LD_AUDIT=",
+            "GLIBC_TUNABLES=",
+            "LD_DEBUG=",
+            "LD_DEBUG_OUTPUT=",
+            "LD_PROFILE=",
+            "LD_PROFILE_OUTPUT=",
+            "GCONV_PATH=",
+            "LD_ORIGIN_PATH=",
+            "LD_DYNAMIC_WEAK=",
+            "LD_USE_LOAD_BIAS=",
+            "MALLOC_TRACE=",
+            "LOCPATH=",
+            "NLSPATH=",
+            "HOSTALIASES=",
+            "RES_OPTIONS=",
+            "RESOLV_HOST_CONF=",
+            "TMPDIR=",
+        ] {
+            assert!(
+                args.windows(2)
+                    .any(|pair| pair[0] == "--env" && pair[1] == key),
+                "missing stripped env {key} in {args:?}"
+            );
+        }
+        assert!(
+            args.windows(2)
+                .any(|pair| pair[0] == "--user" && pair[1] == "0:0")
+        );
+        let user_args = exec_user_args("ctr-1", 1000, 1000, "cat /run/phub-tasks/status/demo");
+        assert!(
+            user_args
+                .windows(2)
+                .any(|pair| pair[0] == "--user" && pair[1] == "1000:1000")
+        );
+        assert!(!user_args.contains(&"0:0".to_owned()));
+    }
+
+    #[test]
+    fn directory_xauth_and_wayland_collision_and_xdg_runtime_dir_are_handled() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = configure("sample", None, None).unwrap();
+        config.capabilities.network = NetworkMode::Isolated;
+        config.capabilities.ports.insert(18080, 80);
+        let entry = ProjectEntry::new(&config, dir.path().into(), &[]).unwrap();
+        let mut host_env = host();
+        host_env.xauthority = Some("/data/envs/id/xauth/xauthority".into());
+        host_env.wayland_display = Some("pipewire-0".into());
+        let args =
+            build_create_args(&config, &entry, &host_env, Path::new("/data/envs/id/home")).unwrap();
+
+        assert!(args.contains(&"--network=pasta".into()));
+        assert!(args.contains(&"--publish=127.0.0.1:18080:80/tcp".into()));
+        assert!(args.contains(&"/data/envs/id/xauth:/run/user/1000/xauth:ro".into()));
+        assert!(args.contains(&"XAUTHORITY=/run/user/1000/xauth/xauthority".into()));
+        assert!(
+            args.contains(&"/run/user/1000/pipewire-0:/run/user/1000/wayland/pipewire-0".into())
+        );
+        assert!(args.contains(&"WAYLAND_DISPLAY=wayland/pipewire-0".into()));
+
+        // Invalid wayland display + pipewire audio still sets XDG_RUNTIME_DIR.
+        let mut audio_only = host();
+        audio_only.wayland_display = Some("../invalid".into());
+        let args = build_create_args(
+            &config,
+            &entry,
+            &audio_only,
+            Path::new("/data/envs/id/home"),
+        )
+        .unwrap();
+        assert!(args.contains(&"XDG_RUNTIME_DIR=/run/user/1000".into()));
     }
 }

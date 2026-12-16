@@ -283,7 +283,7 @@ impl<R: CommandRunner> Hub<R> {
             let mut args = exec_args(id, &identity(host, false), None, host);
             args.extend(strings([
                 "/bin/sh", "-c",
-                "for dir in /usr/share/icons /usr/share/pixmaps; do [ -d \"$dir\" ] || continue; find \"$dir\" -type f \\( -name \"$1.png\" -o -name \"$1.svg\" -o -name \"$1.xpm\" \\) -print -quit; done",
+                "for dir in /usr/share/icons /usr/share/pixmaps; do [ -d \"$dir\" ] || continue; found=$(find \"$dir\" -type f \\( -name \"$1.png\" -o -name \"$1.svg\" -o -name \"$1.xpm\" \\) -print 2>/dev/null | head -n 1); if [ -n \"$found\" ]; then printf '%s\\n' \"$found\"; break; fi; done",
                 "phub-find-icon", name,
             ]));
             let output = self.capture(&args)?.checked("Find application icon")?;
@@ -315,13 +315,27 @@ impl<R: CommandRunner> Hub<R> {
                     "Container icon path must be absolute and must not contain control characters",
                 ));
             }
+            let path_str = mount_path(path)?;
+            let mut probe_args = exec_args(id, &identity(host, false), None, host);
+            probe_args.extend(strings([
+                "/bin/sh",
+                "-c",
+                "if [ ! -f \"$1\" ] || [ -L \"$1\" ]; then exit 2; fi; size=$(wc -c < \"$1\") || exit 1; if [ \"$size\" -gt 8388608 ]; then exit 3; fi",
+                "phub-check-icon",
+                path_str,
+            ]));
+            let probe = self.capture(&probe_args)?;
+            if probe.exit_code == 2 || probe.exit_code == 3 {
+                return Err(invalid("Icon must be a regular file up to 8 MiB"));
+            }
+            probe.checked("Check container icon size")?;
             temp = tempfile::tempdir_in(&directory)
                 .map_err(|err| io_error("Create temporary icon directory", &directory, err))?;
             copy = temp.path().join("icon");
             self.capture(&strings([
                 "cp",
                 "--",
-                &format!("{id}:{}", mount_path(path)?),
+                &format!("{id}:{path_str}"),
                 mount_path(&copy)?,
             ]))?
             .checked("Copy container icon")?;
