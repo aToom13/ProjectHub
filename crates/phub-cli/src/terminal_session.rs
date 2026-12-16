@@ -3,10 +3,12 @@
 use std::{
     collections::VecDeque,
     env,
+    fs::File,
     io::{self, Read, Write},
     num::NonZeroU16,
     sync::mpsc::{Receiver, SyncSender, TryRecvError, TrySendError, sync_channel},
     thread,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result};
@@ -22,6 +24,10 @@ const MAX_PASTE: usize = 256 * 1024;
 // Conmon may block teardown when a raw guest stops reading a large input buffer.
 const MAX_RAW_PASTE: usize = 1024;
 const MAX_PENDING: usize = 32;
+const EXIT_DRAIN_GRACE: Duration = Duration::from_millis(50);
+
+pub(crate) const CONTROL_TOKEN_ENV: &str = "PROJECTHUB_CONTROL_TOKEN";
+pub(crate) const LAUNCHER_TOKEN_ENV: &str = "PROJECTHUB_LAUNCHER_TOKEN";
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Request {
@@ -33,28 +39,56 @@ pub(crate) enum Request {
 
 #[derive(Default)]
 struct ShellCallbacks {
+    guest_token: Option<String>,
+    launcher_token: Option<String>,
     request: Option<Request>,
     responses: Vec<u8>,
     launch_failed: bool,
 }
 
+impl ShellCallbacks {
+    fn with_tokens(guest_token: Option<String>, launcher_token: Option<String>) -> Self {
+        Self {
+            guest_token,
+            launcher_token,
+            ..Self::default()
+        }
+    }
+}
+
 impl vt100::Callbacks for ShellCallbacks {
     fn unhandled_osc(&mut self, _: &mut vt100::Screen, params: &[&[u8]]) {
-        if matches!(params, [b"777", b"projecthub", b"launcher-error"]) {
+        if let Some(expected) = self.launcher_token.as_deref()
+            && params
+                == [
+                    b"777".as_slice(),
+                    b"projecthub",
+                    expected.as_bytes(),
+                    b"launcher-error",
+                ]
+        {
             self.launch_failed = true;
             return;
         }
         if self.request.is_some() {
             return;
         }
+        let Some(expected) = self.guest_token.as_deref() else {
+            return;
+        };
+        let expected = expected.as_bytes();
         self.request = match params {
-            [b"777", b"projecthub", b"tui" | b"list"] => Some(Request::Dashboard),
-            [b"777", b"projecthub", b"close"] => Some(Request::Close),
-            [b"777", b"projecthub", b"stop"] => Some(Request::Stop),
-            [b"777", b"projecthub", b"switch", name] => std::str::from_utf8(name)
-                .ok()
-                .filter(|name| validate_name(name).is_ok())
-                .map(|name| Request::Switch(name.to_owned())),
+            [b"777", b"projecthub", token, b"tui" | b"list"] if *token == expected => {
+                Some(Request::Dashboard)
+            }
+            [b"777", b"projecthub", token, b"close"] if *token == expected => Some(Request::Close),
+            [b"777", b"projecthub", token, b"stop"] if *token == expected => Some(Request::Stop),
+            [b"777", b"projecthub", token, b"switch", name] if *token == expected => {
+                std::str::from_utf8(name)
+                    .ok()
+                    .filter(|name| validate_name(name).is_ok())
+                    .map(|name| Request::Switch(name.to_owned()))
+            }
             _ => None,
         };
     }
@@ -88,6 +122,15 @@ impl vt100::Callbacks for ShellCallbacks {
     }
 }
 
+pub(crate) fn random_token() -> Result<String> {
+    let mut bytes = [0u8; 16];
+    File::open("/dev/urandom")
+        .context("Open CSPRNG device")?
+        .read_exact(&mut bytes)
+        .context("Read random session token")?;
+    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
+}
+
 pub(crate) struct Session<T = ProjectEntry> {
     pub(crate) entry: T,
     pub(crate) workspace_name: Option<String>,
@@ -99,13 +142,18 @@ pub(crate) struct Session<T = ProjectEntry> {
     dirty: bool,
     input_notice: Option<&'static str>,
     pending_input: VecDeque<Zeroizing<Vec<u8>>>,
+    exited_at: Option<Instant>,
 }
 
 impl Session {
     pub(crate) fn open(entry: ProjectEntry, size: (u16, u16)) -> Result<Self> {
+        let guest_token = random_token()?;
+        let launcher_token = random_token()?;
         let mut cmd = CommandBuilder::new(env::current_exe().context("Find phub executable")?);
         cmd.args([DASHBOARD_SHELL, &entry.name, &entry.id]);
-        Self::spawn(entry, cmd, size)
+        cmd.env(CONTROL_TOKEN_ENV, &guest_token);
+        cmd.env(LAUNCHER_TOKEN_ENV, &launcher_token);
+        Self::spawn(entry, cmd, size, Some(guest_token), Some(launcher_token))
     }
 
     pub(crate) fn attach(
@@ -114,7 +162,14 @@ impl Session {
         name: String,
         size: (u16, u16),
     ) -> Result<Self> {
-        let mut session = Self::spawn(entry, workspace.attach(&name), size)?;
+        let (guest_token, launcher_token) = workspace.session_tokens(&name)?;
+        let mut session = Self::spawn(
+            entry,
+            workspace.attach(&name),
+            size,
+            guest_token,
+            launcher_token,
+        )?;
         session.workspace_name = Some(name);
         Ok(session)
     }
@@ -125,12 +180,18 @@ impl Session<()> {
         let mut cmd = CommandBuilder::new(env::current_exe().context("Find phub executable")?);
         cmd.args(args);
         cmd.cwd(env::current_dir().context("Read current directory")?);
-        Self::spawn((), cmd, size)
+        Self::spawn((), cmd, size, None, None)
     }
 }
 
 impl<T> Session<T> {
-    fn spawn(entry: T, mut cmd: CommandBuilder, size: (u16, u16)) -> Result<Self> {
+    fn spawn(
+        entry: T,
+        mut cmd: CommandBuilder,
+        size: (u16, u16),
+        guest_token: Option<String>,
+        launcher_token: Option<String>,
+    ) -> Result<Self> {
         let (columns, rows) = shell_size(size);
         let pair = native_pty_system()
             .openpty(pty_size(columns, rows))
@@ -173,6 +234,8 @@ impl<T> Session<T> {
             .slave
             .spawn_command(cmd)
             .context("Start project shell")?;
+        // Ensure parent never keeps an extra slave PTY descriptor open after spawning.
+        drop(pair.slave);
         Ok(Self {
             entry,
             workspace_name: None,
@@ -184,38 +247,56 @@ impl<T> Session<T> {
                 rows,
                 columns,
                 1000,
-                ShellCallbacks::default(),
+                ShellCallbacks::with_tokens(guest_token, launcher_token),
             ),
             dirty: true,
             input_notice: None,
             pending_input: VecDeque::new(),
+            exited_at: None,
         })
     }
 
     pub(crate) fn update(&mut self, visible: bool) -> Result<Option<ExitStatus>> {
-        let mut drained = false;
-        for _ in 0..32 {
-            match self.output.try_recv() {
-                Ok(bytes) => {
-                    self.parser.process(&bytes);
-                    self.dirty = true;
-                }
-                Err(error) => {
-                    drained = error == TryRecvError::Disconnected;
-                    break;
-                }
-            }
-        }
+        let mut drained = self.drain_output();
         if !visible {
             self.parser.callbacks_mut().request = None;
         }
         let status = self.child.try_wait().context("Read project shell status")?;
         if status.is_none() {
-            self.flush_input().context("Write project terminal")?;
-        } else {
-            self.show_input_notice(None);
+            if let Err(err) = self.flush_input() {
+                if err.kind() == io::ErrorKind::BrokenPipe
+                    && let Some(exited) =
+                        self.child.try_wait().context("Read project shell status")?
+                {
+                    self.show_input_notice(None);
+                    self.exited_at.get_or_insert_with(Instant::now);
+                    let _ = self.drain_output();
+                    return Ok(Some(exited));
+                }
+                return Err(err).context("Write project terminal");
+            }
+            return Ok(None);
+        }
+        self.show_input_notice(None);
+        let exited_at = *self.exited_at.get_or_insert_with(Instant::now);
+        if !drained && exited_at.elapsed() >= EXIT_DRAIN_GRACE {
+            drained = true;
+            let _ = self.drain_output();
         }
         Ok(if drained { status } else { None })
+    }
+
+    fn drain_output(&mut self) -> bool {
+        for _ in 0..64 {
+            match self.output.try_recv() {
+                Ok(bytes) => {
+                    self.parser.process(&bytes);
+                    self.dirty = true;
+                }
+                Err(error) => return error == TryRecvError::Disconnected,
+            }
+        }
+        false
     }
 
     pub(crate) fn take_request(&mut self) -> Option<Request> {
@@ -339,14 +420,26 @@ impl<T> Session<T> {
         if data.is_empty() {
             return Ok(());
         }
+        if self.exited_at.is_some() || matches!(self.child.try_wait(), Ok(Some(_))) {
+            self.exited_at.get_or_insert_with(Instant::now);
+            return Ok(());
+        }
         let data = if self.pending_input.is_empty() && self.parser.callbacks().responses.is_empty()
         {
-            match self.try_write(data)? {
-                Some(data) => data,
-                None => {
+            match self.try_write(data) {
+                Ok(Some(data)) => data,
+                Ok(None) => {
                     self.show_input_notice(None);
                     return Ok(());
                 }
+                Err(err)
+                    if err.kind() == io::ErrorKind::BrokenPipe
+                        && matches!(self.child.try_wait(), Ok(Some(_))) =>
+                {
+                    self.exited_at.get_or_insert_with(Instant::now);
+                    return Ok(());
+                }
+                Err(err) => return Err(err),
             }
         } else {
             data
@@ -529,14 +622,59 @@ mod tests {
             NonZeroU16::MIN,
             NonZeroU16::MIN,
             0,
-            ShellCallbacks::default(),
+            ShellCallbacks::with_tokens(Some("guest-secret".into()), Some("host-secret".into())),
         );
-        parser.process(b"\x1b]777;projecthub;switch;../bad\x07\x1b]777;project");
+        // Unauthenticated or mismatched token is ignored.
+        parser.process(b"\x1b]777;projecthub;switch;robot-2\x07");
+        parser.process(b"\x1b]777;projecthub;wrong;switch;robot-2\x07");
+        parser.process(b"\x1b]777;projecthub;guest-secret;launcher-error\x07");
         assert_eq!(parser.callbacks().request, None);
-        parser.process(b"hub;switch;robot-2\x07");
+        assert!(!parser.callbacks().launch_failed);
+
+        parser.process(b"\x1b]777;projecthub;guest-secret;switch;../bad\x07\x1b]777;project");
+        assert_eq!(parser.callbacks().request, None);
+        parser.process(b"hub;guest-secret;switch;robot-2\x07");
         assert_eq!(
             parser.callbacks().request,
             Some(Request::Switch("robot-2".into()))
         );
+
+        parser.process(b"\x1b]777;projecthub;host-secret;launcher-error\x07");
+        assert!(parser.callbacks().launch_failed);
+    }
+
+    #[test]
+    fn command_sessions_reject_all_guest_control_frames() {
+        let mut parser = vt100::Parser::new_with_callbacks(
+            NonZeroU16::MIN,
+            NonZeroU16::MIN,
+            0,
+            ShellCallbacks::with_tokens(None, None),
+        );
+        parser.process(b"\x1b]777;projecthub;any;stop\x07");
+        parser.process(b"\x1b]777;projecthub;any;launcher-error\x07");
+        assert_eq!(parser.callbacks().request, None);
+        assert!(!parser.callbacks().launch_failed);
+    }
+
+    #[test]
+    fn child_exit_with_held_slave_fd_does_not_hang_update() {
+        let mut session = Session::command(
+            &[
+                "--help".to_owned(), // Use a fast command on the test binary.
+            ],
+            (80, 24),
+        )
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut status = None;
+        while Instant::now() < deadline {
+            if let Some(exited) = session.update(false).unwrap() {
+                status = Some(exited);
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(status.is_some());
     }
 }

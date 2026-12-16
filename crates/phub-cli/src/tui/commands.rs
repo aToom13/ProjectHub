@@ -1,6 +1,6 @@
 //! Run the same commands exposed by the host CLI in a dashboard terminal.
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use clap::CommandFactory;
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::{
@@ -11,8 +11,20 @@ use ratatui::{
     widgets::{List, ListItem, ListState, Paragraph},
 };
 
-use super::{BACKGROUND, SECONDARY, SELECTION, SURFACE, TEXT, WARNING, form::Field};
+use super::{
+    BACKGROUND, SECONDARY, SELECTION, SURFACE, TEXT, WARNING,
+    form::Field,
+    state::{clamp_list_state, select_first_clamped, select_next_clamped, select_previous_clamped},
+};
 use crate::Cli;
+
+const BLOCKED_SUBCOMMANDS: &[&str] = &[
+    "tui",
+    "mcp",
+    "lsp-stdio",
+    "dashboard-shell",
+    "dashboard-app",
+];
 
 pub(super) struct Palette {
     field: Field,
@@ -36,7 +48,8 @@ impl Palette {
     pub(super) fn paste(&mut self, text: &str) {
         let text = text.replace(['\r', '\n', '\t'], " ");
         self.field.insert(&text);
-        self.selection.select_first();
+        let count = self.matches().count();
+        select_first_clamped(&mut self.selection, count);
         self.error = None;
     }
 
@@ -46,6 +59,7 @@ impl Palette {
         project: Option<&str>,
     ) -> Result<Option<Vec<String>>> {
         self.error = None;
+        let match_count = self.matches().count();
         match key.code {
             KeyCode::Enter if !self.field.value.trim().is_empty() => {
                 let mut args = shell_words::split(&self.field.value)
@@ -53,10 +67,23 @@ impl Palette {
                 if args.first().is_some_and(|value| value == "phub") {
                     args.remove(0);
                 }
+                if args.is_empty() || args.first().is_some_and(|value| value.is_empty()) {
+                    bail!("Enter a subcommand to run.");
+                }
+                if let Some(subcommand) = args
+                    .iter()
+                    .find(|arg| !arg.starts_with('-'))
+                    .map(String::as_str)
+                    && BLOCKED_SUBCOMMANDS.contains(&subcommand)
+                {
+                    bail!(
+                        "Cannot run interactive or stdio command '{subcommand}' inside the dashboard."
+                    );
+                }
                 return Ok(Some(args));
             }
-            KeyCode::Up => self.selection.select_previous(),
-            KeyCode::Down => self.selection.select_next(),
+            KeyCode::Up => select_previous_clamped(&mut self.selection, match_count),
+            KeyCode::Down => select_next_clamped(&mut self.selection, match_count),
             KeyCode::Insert => {
                 if let Some(project) = project {
                     if self.field.value[..self.field.cursor]
@@ -88,13 +115,15 @@ impl Palette {
                     if !self.command_text().contains(char::is_whitespace) {
                         self.field = Field::default();
                         self.field.insert(&format!("{name} "));
-                        self.selection.select_first();
+                        let count = self.matches().count();
+                        select_first_clamped(&mut self.selection, count);
                     }
                 }
             }
             _ => {
                 self.field.key(key);
-                self.selection.select_first();
+                let count = self.matches().count();
+                select_first_clamped(&mut self.selection, count);
             }
         }
         Ok(None)
@@ -113,13 +142,16 @@ impl Palette {
     }
 
     pub(super) fn render(&mut self, frame: &mut Frame<'_>, area: Rect) {
+        if area.is_empty() {
+            return;
+        }
         let base = Style::default().fg(TEXT).bg(BACKGROUND);
         let [title, input, body, error, footer] = Layout::vertical([
             Constraint::Length(1),
             Constraint::Length(1),
             Constraint::Min(1),
             Constraint::Length(u16::from(self.error.is_some())),
-            Constraint::Length(2),
+            Constraint::Length(2.min(area.height.saturating_sub(2))),
         ])
         .areas(area);
         frame.render_widget(
@@ -128,16 +160,27 @@ impl Palette {
             title,
         );
         frame.render_widget(Paragraph::new("phub ").style(base.fg(SELECTION)), input);
-        let input = Rect::new(input.x + 5, input.y, input.width.saturating_sub(5), 1);
-        let cursor = Line::raw(&self.field.value[..self.field.cursor]).width();
-        let offset = cursor.saturating_sub(usize::from(input.width.saturating_sub(1)));
-        frame.render_widget(
-            Paragraph::new(self.field.value.as_str())
-                .style(base)
-                .scroll((0, offset as u16)),
-            input,
+        let prefix_width = 5.min(input.width);
+        let input = Rect::new(
+            input.x + prefix_width,
+            input.y,
+            input.width.saturating_sub(prefix_width),
+            input.height,
         );
-        frame.set_cursor_position(Position::new(input.x + (cursor - offset) as u16, input.y));
+        if input.width > 0 && input.height > 0 {
+            let cursor = Line::raw(&self.field.value[..self.field.cursor]).width();
+            let offset = cursor.saturating_sub(usize::from(input.width.saturating_sub(1)));
+            frame.render_widget(
+                Paragraph::new(self.field.value.as_str())
+                    .style(base)
+                    .scroll((0, u16::try_from(offset).unwrap_or(u16::MAX))),
+                input,
+            );
+            let cursor_x = (input.x
+                + u16::try_from(cursor.saturating_sub(offset)).unwrap_or(u16::MAX))
+            .min(input.right().saturating_sub(1));
+            frame.set_cursor_position(Position::new(cursor_x, input.y));
+        }
 
         let rows: Vec<_> = self
             .matches()
@@ -146,11 +189,7 @@ impl Palette {
                 ListItem::new(format!("{:<14} {about}", cmd.get_name()))
             })
             .collect();
-        if let Some(index) = self.selection.selected()
-            && index >= rows.len()
-        {
-            self.selection.select(rows.len().checked_sub(1));
-        }
+        clamp_list_state(&mut self.selection, rows.len());
         frame.render_stateful_widget(
             List::new(rows)
                 .style(base)
@@ -180,6 +219,8 @@ impl Palette {
 
 #[cfg(test)]
 mod tests {
+    use ratatui::{Terminal, backend::TestBackend};
+
     use super::*;
 
     #[test]
@@ -209,5 +250,70 @@ mod tests {
         palette.paste("status\r\ndemo");
         let args = palette.key(KeyCode::Enter.into(), None).unwrap().unwrap();
         assert_eq!(args, ["status", "demo"]);
+    }
+
+    #[test]
+    fn command_palette_rejects_empty_args_and_nested_interactive_subcommands() {
+        for empty in ["phub", "phub   ", r#"phub """#, r#""""#] {
+            let mut palette = Palette::new();
+            palette.paste(empty);
+            assert!(
+                palette.key(KeyCode::Enter.into(), None).is_err(),
+                "expected empty rejection for {empty:?}"
+            );
+        }
+
+        for blocked in [
+            "tui",
+            "phub tui --project demo",
+            "mcp",
+            "phub -- mcp",
+            "lsp-stdio demo -- rust-analyzer",
+            "dashboard-shell demo 11111111",
+            "dashboard-app demo 11111111 firefox",
+        ] {
+            let mut palette = Palette::new();
+            palette.paste(blocked);
+            assert!(
+                palette.key(KeyCode::Enter.into(), None).is_err(),
+                "expected interactive rejection for {blocked:?}"
+            );
+        }
+
+        // Non-matching or safe commands are still accepted.
+        let mut palette = Palette::new();
+        palette.paste("phub --version");
+        assert_eq!(
+            palette.key(KeyCode::Enter.into(), None).unwrap().unwrap(),
+            ["--version"]
+        );
+    }
+
+    #[test]
+    fn command_palette_clamps_selection_during_navigation_and_filtering() {
+        let mut palette = Palette::new();
+        let total = palette.matches().count();
+        assert!(total > 1);
+        for _ in 0..=total + 5 {
+            palette.key(KeyCode::Down.into(), None).unwrap();
+        }
+        assert_eq!(palette.selection.selected(), Some(total - 1));
+
+        palette.paste("zzzz-nonexistent");
+        assert_eq!(palette.matches().count(), 0);
+        assert_eq!(palette.selection.selected(), None);
+        palette.key(KeyCode::Down.into(), None).unwrap();
+        palette.key(KeyCode::Up.into(), None).unwrap();
+        assert_eq!(palette.selection.selected(), None);
+    }
+
+    #[test]
+    fn command_palette_renders_at_minimum_size_without_panicking() {
+        let mut palette = Palette::new();
+        palette.error = Some("Enter a subcommand to run.".into());
+        let mut terminal = Terminal::new(TestBackend::new(24, 8)).unwrap();
+        terminal
+            .draw(|frame| palette.render(frame, frame.area()))
+            .unwrap();
     }
 }

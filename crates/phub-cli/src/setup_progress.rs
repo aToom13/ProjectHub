@@ -105,6 +105,32 @@ impl CommandRunner for &SetupScreen {
         SystemRunner.run_capture(program, args)
     }
 
+    fn run_capture_os(
+        &self,
+        program: &str,
+        args: &[std::ffi::OsString],
+    ) -> Result<CommandOutput, CoreError> {
+        SystemRunner.run_capture_os(program, args)
+    }
+
+    fn run_capture_with_file(
+        &self,
+        program: &str,
+        args: &[String],
+        input: &File,
+    ) -> Result<CommandOutput, CoreError> {
+        SystemRunner.run_capture_with_file(program, args, input)
+    }
+
+    fn run_capture_with_directory(
+        &self,
+        program: &str,
+        args: &[String],
+        directory: &File,
+    ) -> Result<CommandOutput, CoreError> {
+        SystemRunner.run_capture_with_directory(program, args, directory)
+    }
+
     fn run_capture_reporting(
         &self,
         program: &str,
@@ -367,7 +393,46 @@ impl Progress {
 }
 
 fn safe_text(line: &str) -> String {
-    line.chars().filter(|c| !c.is_control()).take(256).collect()
+    let mut cleaned = String::with_capacity(line.len().min(256));
+    let mut chars = line.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' {
+            match chars.peek().copied() {
+                Some('[') => {
+                    chars.next();
+                    for next in chars.by_ref() {
+                        if ('@'..='~').contains(&next) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    chars.next();
+                    while let Some(next) = chars.next() {
+                        if next == '\x07' {
+                            break;
+                        }
+                        if next == '\x1b' && chars.peek() == Some(&'\\') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                Some(_) => {
+                    chars.next();
+                }
+                None => {}
+            }
+            continue;
+        }
+        if !ch.is_control() {
+            cleaned.push(ch);
+            if cleaned.chars().count() >= 256 {
+                break;
+            }
+        }
+    }
+    cleaned
 }
 
 fn clean_diagnostics(mut output: CommandOutput) -> CommandOutput {
@@ -427,5 +492,13 @@ mod tests {
         assert_eq!(progress.recent, ["glibc"]);
         assert!(progress.update(":: Running post-transaction hooks..."));
         assert_eq!(progress.recent, ["glibc", "git"]);
+    }
+
+    #[test]
+    fn safe_text_strips_ansi_csi_and_osc_sequences() {
+        assert_eq!(
+            safe_text("\x1b[32mInstalling\x1b[0m \x1b]0;title\x07pkg\x1b]7;x\x1b\\"),
+            "Installing pkg"
+        );
     }
 }

@@ -1,7 +1,5 @@
 //! Edit a named runtime task without leaving the dashboard.
 
-use std::process::Command;
-
 use anyhow::{Context, Result, bail};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use projecthub_core::tasks::Task;
@@ -216,16 +214,7 @@ impl TaskForm {
 
     fn task(&self) -> Result<(String, Task)> {
         let command = self.command.value.clone();
-        if command.trim().is_empty() {
-            bail!("Enter a command.");
-        }
-        let parsed = Command::new("/bin/sh")
-            .args(["-n", "-c", &command])
-            .output()
-            .context("Check shell syntax")?;
-        if !parsed.status.success() {
-            bail!("{}", String::from_utf8_lossy(&parsed.stderr).trim());
-        }
+        validate_shell_syntax(&command)?;
         let time = self.time.value.trim();
         let timezone = if self.timezone.value.trim().is_empty() {
             "UTC".into()
@@ -270,6 +259,9 @@ impl TaskForm {
         let muted = base.fg(SECONDARY);
         let inset = u16::from(area.width >= 42) * 2;
         let area = area.inner(Margin::new(inset, 0));
+        if area.is_empty() {
+            return;
+        }
         let body_width = area.width.min(92);
         let rows = self.rows();
         let note = Paragraph::new(self.error.as_deref().unwrap_or(match self.trigger {
@@ -301,7 +293,8 @@ impl TaskForm {
             _ => &[("Tab", "Next field"), ("Ctrl+S", "Save"), ("Esc", "Back")],
         };
         let footer = Paragraph::new(key_help(keys)).wrap(Wrap { trim: true });
-        let footer_rows = footer.line_count(area.width).min(3) as u16;
+        let footer_rows =
+            (footer.line_count(area.width).min(3) as u16).min(area.height.saturating_sub(3));
         let note_rows = (note.line_count(body_width).min(3) as u16)
             .min(area.height.saturating_sub(3 + footer_rows));
         let gap = u16::from(area.height >= 15);
@@ -309,14 +302,16 @@ impl TaskForm {
             .height
             .saturating_sub(2 + gap + note_rows + footer_rows);
         let command_height = if self.focus == Row::Command {
-            available.saturating_sub(rows.len() as u16 - 1).clamp(1, 8)
+            available
+                .saturating_sub(rows.len().saturating_sub(1) as u16)
+                .clamp(1, 8)
         } else {
             1
         };
         let [title, _, body, hint, _, help] = Layout::vertical([
             Constraint::Length(2),
             Constraint::Length(gap),
-            Constraint::Length(available.min(rows.len() as u16 - 1 + command_height)),
+            Constraint::Length(available.min(rows.len().saturating_sub(1) as u16 + command_height)),
             Constraint::Length(note_rows),
             Constraint::Min(0),
             Constraint::Length(footer_rows),
@@ -342,20 +337,18 @@ impl TaskForm {
             if y >= body.bottom() {
                 break;
             }
-            let area = Rect::new(body.x, y, body_width, 1);
-            y += if row == Row::Command {
-                command_height
-            } else {
-                1
-            };
+            let remaining = body.bottom().saturating_sub(y);
+            let row_area = Rect::new(body.x, y, body_width, 1);
+            let cmd_rows = command_height.min(remaining);
+            y += if row == Row::Command { cmd_rows } else { 1 };
             let focused = row == self.focus;
             let [marker, title, input] = Layout::horizontal([
                 Constraint::Length(2),
-                Constraint::Length(12),
+                Constraint::Length(12.min(body_width.saturating_sub(2))),
                 Constraint::Min(1),
             ])
-            .areas(area);
-            if focused {
+            .areas(row_area);
+            if focused && !marker.is_empty() {
                 frame.render_widget(Line::styled("▌ ", heading.fg(SELECTION)), marker);
             }
             let label_style = if focused { heading } else { muted };
@@ -366,7 +359,7 @@ impl TaskForm {
                     frame.render_widget(Line::styled("Command", label_style), title);
                     self.render_command(
                         frame,
-                        Rect::new(input.x, input.y, input.width, command_height),
+                        Rect::new(input.x, input.y, input.width, cmd_rows),
                         style,
                     );
                     continue;
@@ -387,8 +380,12 @@ impl TaskForm {
                     continue;
                 }
                 Row::Save => {
-                    let button =
-                        Rect::new(title.x, title.y, area.width.saturating_sub(2).min(16), 1);
+                    let button = Rect::new(
+                        title.x,
+                        title.y,
+                        row_area.width.saturating_sub(2).min(16),
+                        1,
+                    );
                     let style = if focused {
                         heading.fg(BACKGROUND).bg(SELECTION)
                     } else {
@@ -399,6 +396,9 @@ impl TaskForm {
                 }
             };
             frame.render_widget(Paragraph::new(label).style(label_style), title);
+            if input.is_empty() {
+                continue;
+            }
             let shown: String = field
                 .value
                 .chars()
@@ -422,14 +422,16 @@ impl TaskForm {
                 (shown.as_str(), style)
             };
             frame.render_widget(
-                Paragraph::new(text).style(style).scroll((0, offset as u16)),
+                Paragraph::new(text)
+                    .style(style)
+                    .scroll((0, u16::try_from(offset).unwrap_or(u16::MAX))),
                 input,
             );
-            if focused && input.width > 0 {
-                frame.set_cursor_position(Position::new(
-                    input.x + (cursor - offset) as u16,
-                    input.y,
-                ));
+            if focused && input.width > 0 && input.height > 0 {
+                let cursor_x = (input.x
+                    + u16::try_from(cursor.saturating_sub(offset)).unwrap_or(u16::MAX))
+                .min(input.right().saturating_sub(1));
+                frame.set_cursor_position(Position::new(cursor_x, input.y));
             }
         }
         frame.render_widget(note, Rect::new(hint.x, hint.y, body_width, hint.height));
@@ -449,7 +451,7 @@ impl TaskForm {
         .width();
         let focused = self.focus == Row::Command;
         let first = if focused {
-            cursor_line.saturating_sub(usize::from(area.height - 1))
+            cursor_line.saturating_sub(usize::from(area.height.saturating_sub(1)))
         } else {
             0
         };
@@ -466,7 +468,7 @@ impl TaskForm {
             let row = Rect::new(area.x, y, area.width, 1);
             let at_cursor = focused && index == cursor_line;
             let offset = if at_cursor {
-                cursor_column.saturating_sub(usize::from(area.width - 1))
+                cursor_column.saturating_sub(usize::from(area.width.saturating_sub(1)))
             } else {
                 0
             };
@@ -479,14 +481,275 @@ impl TaskForm {
                 text.scroll((0, u16::try_from(offset).unwrap_or(u16::MAX))),
                 row,
             );
-            if at_cursor {
-                frame.set_cursor_position(Position::new(
-                    area.x + (cursor_column - offset) as u16,
-                    y,
-                ));
+            if at_cursor && area.width > 0 {
+                let cursor_x = (area.x
+                    + u16::try_from(cursor_column.saturating_sub(offset)).unwrap_or(u16::MAX))
+                .min(area.right().saturating_sub(1));
+                frame.set_cursor_position(Position::new(cursor_x, y));
             }
         }
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ShellFrame {
+    DoubleQuote,
+    CommandSubst { paren_depth: usize },
+    Backtick,
+    BraceExpand,
+}
+
+/// Validate POSIX shell quoting, expansions, and heredocs without spawning `/bin/sh`.
+pub(super) fn validate_shell_syntax(command: &str) -> Result<()> {
+    if command.trim().is_empty() {
+        bail!("Enter a command.");
+    }
+    if command.contains('\0') {
+        bail!("The command contains NUL bytes.");
+    }
+
+    let bytes = command.as_bytes();
+    let mut i = 0usize;
+    let mut stack = Vec::<ShellFrame>::new();
+    let mut pending_heredocs = Vec::<(String, bool)>::new();
+    let mut word_start = true;
+
+    while i < bytes.len() {
+        let in_double_quote = stack.last() == Some(&ShellFrame::DoubleQuote);
+        let in_backtick = stack.last() == Some(&ShellFrame::Backtick);
+        let in_brace = stack.last() == Some(&ShellFrame::BraceExpand);
+
+        if in_double_quote {
+            match bytes[i] {
+                b'\\' => {
+                    i = (i + 2).min(bytes.len());
+                }
+                b'"' => {
+                    stack.pop();
+                    i += 1;
+                }
+                b'$' if bytes.get(i + 1) == Some(&b'(') => {
+                    stack.push(ShellFrame::CommandSubst { paren_depth: 0 });
+                    word_start = true;
+                    i += 2;
+                }
+                b'$' if bytes.get(i + 1) == Some(&b'{') => {
+                    stack.push(ShellFrame::BraceExpand);
+                    word_start = false;
+                    i += 2;
+                }
+                b'`' => {
+                    stack.push(ShellFrame::Backtick);
+                    word_start = true;
+                    i += 1;
+                }
+                _ => i += 1,
+            }
+            continue;
+        }
+
+        if in_backtick {
+            match bytes[i] {
+                b'\\' => i = (i + 2).min(bytes.len()),
+                b'`' => {
+                    stack.pop();
+                    i += 1;
+                    word_start = false;
+                }
+                _ => i += 1,
+            }
+            continue;
+        }
+
+        match bytes[i] {
+            b'\\' => {
+                i = (i + 2).min(bytes.len());
+                word_start = false;
+            }
+            b'\'' => {
+                i += 1;
+                while i < bytes.len() && bytes[i] != b'\'' {
+                    i += 1;
+                }
+                if i >= bytes.len() {
+                    bail!("Unclosed single quote in command.");
+                }
+                i += 1;
+                word_start = false;
+            }
+            b'"' => {
+                stack.push(ShellFrame::DoubleQuote);
+                i += 1;
+                word_start = false;
+            }
+            b'`' => {
+                stack.push(ShellFrame::Backtick);
+                i += 1;
+                word_start = true;
+            }
+            b'#' if word_start && !in_brace => {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'$' if bytes.get(i + 1) == Some(&b'(') => {
+                stack.push(ShellFrame::CommandSubst { paren_depth: 0 });
+                i += 2;
+                word_start = true;
+            }
+            b'$' if bytes.get(i + 1) == Some(&b'{') => {
+                stack.push(ShellFrame::BraceExpand);
+                i += 2;
+                word_start = false;
+            }
+            b'(' => {
+                if let Some(ShellFrame::CommandSubst { paren_depth }) = stack.last_mut() {
+                    *paren_depth += 1;
+                }
+                i += 1;
+                word_start = true;
+            }
+            b')' => {
+                if let Some(ShellFrame::CommandSubst { paren_depth }) = stack.last_mut() {
+                    if *paren_depth > 0 {
+                        *paren_depth -= 1;
+                    } else {
+                        stack.pop();
+                    }
+                }
+                i += 1;
+                word_start = false;
+            }
+            b'}' if in_brace => {
+                stack.pop();
+                i += 1;
+                word_start = false;
+            }
+            b'<' if bytes.get(i + 1) == Some(&b'<') => {
+                if bytes.get(i + 2) == Some(&b'<') {
+                    i += 3;
+                    word_start = true;
+                    continue;
+                }
+                i += 2;
+                let strip_tabs = bytes.get(i) == Some(&b'-');
+                if strip_tabs {
+                    i += 1;
+                }
+                while matches!(bytes.get(i), Some(b' ' | b'\t')) {
+                    i += 1;
+                }
+                let (delim, next_i) = parse_heredoc_delim(command, i)?;
+                if !delim.is_empty() {
+                    pending_heredocs.push((delim, strip_tabs));
+                }
+                i = next_i;
+                word_start = false;
+            }
+            b'\n' => {
+                i += 1;
+                word_start = true;
+                if !pending_heredocs.is_empty() {
+                    for (delim, strip_tabs) in pending_heredocs.drain(..) {
+                        i = consume_heredoc(command, i, &delim, strip_tabs)?;
+                    }
+                }
+            }
+            b' ' | b'\t' | b';' | b'|' | b'&' | b'{' | b'>' | b'<' => {
+                i += 1;
+                word_start = true;
+            }
+            _ => {
+                i += 1;
+                word_start = false;
+            }
+        }
+    }
+
+    if !pending_heredocs.is_empty() {
+        let delim = &pending_heredocs[0].0;
+        bail!("Unterminated heredoc (expected '{delim}').");
+    }
+
+    match stack.last() {
+        Some(ShellFrame::DoubleQuote) => bail!("Unclosed double quote in command."),
+        Some(ShellFrame::CommandSubst { .. }) => {
+            bail!("Unclosed $(...) command substitution in command.")
+        }
+        Some(ShellFrame::Backtick) => bail!("Unclosed backtick command substitution in command."),
+        Some(ShellFrame::BraceExpand) => {
+            bail!("Unclosed ${{...}} parameter expansion in command.")
+        }
+        None => Ok(()),
+    }
+}
+
+fn parse_heredoc_delim(command: &str, mut i: usize) -> Result<(String, usize)> {
+    let bytes = command.as_bytes();
+    let mut delim = String::new();
+    while i < bytes.len() {
+        match bytes[i] {
+            b' ' | b'\t' | b'\n' | b';' | b'|' | b'&' | b'<' | b'>' | b'(' | b')' => break,
+            b'\'' => {
+                i += 1;
+                let start = i;
+                while i < bytes.len() && bytes[i] != b'\'' {
+                    i += 1;
+                }
+                if i >= bytes.len() {
+                    bail!("Unclosed single quote in heredoc delimiter.");
+                }
+                delim.push_str(&command[start..i]);
+                i += 1;
+            }
+            b'"' => {
+                i += 1;
+                while i < bytes.len() && bytes[i] != b'"' {
+                    if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                        i += 1;
+                    }
+                    let ch = command[i..].chars().next().context("Invalid UTF-8")?;
+                    delim.push(ch);
+                    i += ch.len_utf8();
+                }
+                if i >= bytes.len() {
+                    bail!("Unclosed double quote in heredoc delimiter.");
+                }
+                i += 1;
+            }
+            b'\\' => {
+                i += 1;
+                if i < bytes.len() {
+                    let ch = command[i..].chars().next().context("Invalid UTF-8")?;
+                    delim.push(ch);
+                    i += ch.len_utf8();
+                }
+            }
+            _ => {
+                let ch = command[i..].chars().next().context("Invalid UTF-8")?;
+                delim.push(ch);
+                i += ch.len_utf8();
+            }
+        }
+    }
+    Ok((delim, i))
+}
+
+fn consume_heredoc(command: &str, mut i: usize, delim: &str, strip_tabs: bool) -> Result<usize> {
+    let rest = &command[i..];
+    for line in rest.split_inclusive('\n') {
+        i += line.len();
+        let trimmed = line.strip_suffix('\n').unwrap_or(line);
+        let candidate = if strip_tabs {
+            trimmed.trim_start_matches('\t')
+        } else {
+            trimmed
+        };
+        if candidate == delim {
+            return Ok(i);
+        }
+    }
+    bail!("Unterminated heredoc (expected '{delim}').");
 }
 
 fn line_bounds(field: &Field) -> (usize, usize) {
@@ -504,7 +767,7 @@ fn display_shell_line(line: &str) -> String {
     for ch in line.chars() {
         match ch {
             '\t' => result.push_str("    "),
-            c if c.is_control() => result.push('�'),
+            c if c.is_control() => result.push('\u{fffd}'),
             c => result.push(c),
         }
     }
@@ -529,6 +792,8 @@ fn shell_block(text: &str) -> &str {
 
 #[cfg(test)]
 mod tests {
+    use ratatui::{Terminal, backend::TestBackend};
+
     use super::*;
 
     #[test]
@@ -541,5 +806,48 @@ mod tests {
         form.paste("true\r\n");
         let (_, task) = form.task().unwrap();
         assert_eq!(task.command(), "cat <<-'EOF'\n\tTürkçe\n\tEOF\n\ntrue\n");
+    }
+
+    #[test]
+    fn shell_syntax_validation_handles_complex_valid_and_invalid_scripts() {
+        for valid in [
+            "echo \"hello 'world'\" # don't break on comments",
+            "printf '%s\n' \"$(echo \"nested\" && printf '%s' 'ok')\"",
+            "val=${FOO:-'default'}\necho \"$((1 + (2 * 3)))\"",
+            "case \"$1\" in\n  start) echo 'ok' ;;\n  *) exit 1 ;;\nesac",
+            "cat <<EOF\nit's fine inside heredoc\nEOF\necho done",
+            "cat <<< \"here-string\"",
+        ] {
+            assert!(
+                validate_shell_syntax(valid).is_ok(),
+                "expected valid: {valid}"
+            );
+        }
+
+        for invalid in [
+            "   ",
+            "echo 'unclosed",
+            "echo \"unclosed",
+            "echo \"$(unclosed\"",
+            "echo ${UNCLOSED",
+            "echo `unclosed",
+            "cat <<EOF\nmissing terminator",
+        ] {
+            assert!(
+                validate_shell_syntax(invalid).is_err(),
+                "expected invalid: {invalid}"
+            );
+        }
+    }
+
+    #[test]
+    fn task_form_renders_at_minimum_size_without_panicking() {
+        let mut form = TaskForm::open(None);
+        form.focus = Row::Command;
+        form.command.insert("echo hello\necho world\necho third");
+        let mut terminal = Terminal::new(TestBackend::new(24, 8)).unwrap();
+        terminal
+            .draw(|frame| form.render(frame, frame.area(), "demo"))
+            .unwrap();
     }
 }

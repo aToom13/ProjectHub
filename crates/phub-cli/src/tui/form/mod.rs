@@ -1,29 +1,40 @@
 //! Project registration, software selection, and terminal preferences.
 
+mod sources;
+mod widgets;
+
 use std::{
     env, fs, io,
     path::{Path, PathBuf},
+    sync::mpsc::{self, Receiver, TryRecvError},
+    thread,
 };
 
 use anyhow::{Context, Result, bail};
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{KeyCode, KeyEvent};
 use projecthub_core::{
     config::{Access, CONFIG_FILE, ProjectConfig, validate_name},
     lifecycle::{Hub, RegisterOptions},
     provisioning::{Base, Package, Provisioning},
     registry::ProjectEntry,
-    templates::TEMPLATES,
 };
 use ratatui::{
     Frame,
-    layout::{Constraint, Layout, Position, Rect},
-    style::{Modifier, Style},
+    layout::{Constraint, Layout, Rect},
     text::{Line, Span},
-    widgets::{List, ListItem, ListState, Paragraph, Wrap},
+    widgets::{ListItem, Paragraph, Wrap},
 };
 use zeroize::Zeroizing;
 
-use super::{SECONDARY, SELECTION, SURFACE, TEXT, WARNING, terminal_form::TerminalForm};
+pub(super) use self::widgets::Field;
+use self::{
+    sources::{ACCESS, IMAGE_FILTERS, PACKAGE_FILTERS, Source, selectable_local_image},
+    widgets::{
+        Picker, active, base, footer, muted, picker_body, picker_detail, picker_header,
+        render_field, render_picker,
+    },
+};
+use super::{SURFACE, WARNING, terminal_form::TerminalForm};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
@@ -51,9 +62,12 @@ enum WorkspaceKind {
     Configured,
 }
 
-const IMAGE_FILTERS: &[&str] = &["All", "Systems", "Templates", "Local"];
-const PACKAGE_FILTERS: &[&str] = &["All", "Selected", "Defaults", "Available"];
-const ACCESS: &[&str] = &["Default access", "Isolated network", "Private GUI"];
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ImageFocus {
+    List,
+    Reference,
+    Access,
+}
 
 pub(super) struct Form {
     register_only: bool,
@@ -62,6 +76,7 @@ pub(super) struct Form {
     path: Field,
     image: Field,
     sources: Vec<Source>,
+    local_images_rx: Option<Receiver<Result<Vec<String>>>>,
     source: usize,
     access: usize,
     folder_focused: bool,
@@ -77,226 +92,10 @@ pub(super) struct Form {
     error: Option<String>,
 }
 
-enum Source {
-    System(Base),
-    Template {
-        name: String,
-        image: String,
-        description: String,
-    },
-    Local(String),
-    Custom,
-}
-
-fn selectable_local_image(image: &str) -> bool {
-    ![
-        "localhost/phub-catalog:",
-        "localhost/phub-build-",
-        "localhost/phub-snapshot-",
-        "localhost/phub-transfer-",
-    ]
-    .iter()
-    .any(|prefix| image.starts_with(prefix))
-}
-
-impl Source {
-    fn display(&self) -> &str {
-        match self {
-            Self::System(base) => base.label(),
-            Self::Template { name, .. } | Self::Local(name) => name,
-            Self::Custom => "Custom OCI image",
-        }
-    }
-
-    fn group(&self) -> usize {
-        match self {
-            Self::System(_) => 1,
-            Self::Template { .. } => 2,
-            Self::Local(_) => 3,
-            Self::Custom => 0,
-        }
-    }
-
-    fn reference(&self) -> Option<&str> {
-        match self {
-            Self::System(base) => base.image(),
-            Self::Template { image, .. } | Self::Local(image) => Some(image),
-            Self::Custom => None,
-        }
-    }
-
-    fn asks_for_image(&self) -> bool {
-        matches!(self, Self::Custom) || matches!(self, Self::System(base) if base.image().is_none())
-    }
-
-    fn description(&self) -> &str {
-        match self {
-            Self::System(base) => base
-                .unavailable_reason()
-                .unwrap_or_else(|| base.description()),
-            Self::Template { description, .. } => description,
-            Self::Local(_) => "Use an OCI image already in the local Podman store.",
-            Self::Custom => "Enter the full OCI image reference, including its tag.",
-        }
-    }
-
-    fn base(&self) -> Option<Base> {
-        match self {
-            Self::System(base) => Some(*base),
-            _ => None,
-        }
-    }
-
-    fn software_base(&self) -> Option<Base> {
-        match self {
-            Self::Template { image, .. } | Self::Local(image) => Base::for_image(image),
-            _ => self.base(),
-        }
-    }
-
-    fn includes(&self, package: Package) -> bool {
-        Package::DEVELOPMENT_DEFAULTS.contains(&package)
-            && match self {
-                Self::System(base) => base.image().is_some(),
-                Self::Template { name, image, .. } => {
-                    Base::for_image(image).is_some()
-                        && TEMPLATES.iter().any(|template| template.name == name)
-                }
-                _ => false,
-            }
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ImageFocus {
-    List,
-    Reference,
-    Access,
-}
-
-#[derive(Default)]
-pub(super) struct Field {
-    pub(super) value: String,
-    pub(super) cursor: usize,
-}
-
-impl Field {
-    pub(super) fn insert(&mut self, text: &str) {
-        let text: String = text.chars().filter(|c| !c.is_control()).collect();
-        if self.value.len().saturating_add(text.len()) <= 4096 {
-            self.value.insert_str(self.cursor, &text);
-            self.cursor += text.len();
-        }
-    }
-
-    pub(super) fn key(&mut self, key: KeyEvent) {
-        let before = self.value[..self.cursor]
-            .char_indices()
-            .next_back()
-            .map_or(0, |(index, _)| index);
-        let after = self.cursor
-            + self.value[self.cursor..]
-                .chars()
-                .next()
-                .map_or(0, char::len_utf8);
-        match key.code {
-            KeyCode::Left => self.cursor = before,
-            KeyCode::Right => self.cursor = after,
-            KeyCode::Home => self.cursor = 0,
-            KeyCode::End => self.cursor = self.value.len(),
-            KeyCode::Backspace => {
-                self.value.drain(before..self.cursor);
-                self.cursor = before;
-            }
-            KeyCode::Delete => {
-                self.value.drain(self.cursor..after);
-            }
-            KeyCode::Char('u') if key.modifiers == KeyModifiers::CONTROL => {
-                self.value.drain(..self.cursor);
-                self.cursor = 0;
-            }
-            KeyCode::Char(c)
-                if !key
-                    .modifiers
-                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
-            {
-                self.insert(c.encode_utf8(&mut [0; 4]));
-            }
-            _ => {}
-        }
-    }
-}
-
-#[derive(Default)]
-struct Picker {
-    filter: usize,
-    search: Field,
-    searching: bool,
-    list: ListState,
-}
-
-impl Picker {
-    fn selected(&self) -> usize {
-        self.list.selected().unwrap_or(0)
-    }
-
-    fn select(&mut self, index: usize) {
-        self.list.select(Some(index));
-    }
-
-    fn reset(&mut self) {
-        self.list = ListState::default().with_selected(Some(0));
-    }
-
-    fn key(&mut self, key: KeyEvent, count: usize, filters: usize) -> bool {
-        if self.searching {
-            match key.code {
-                KeyCode::Enter | KeyCode::Tab => self.searching = false,
-                _ => {
-                    self.search.key(key);
-                    self.reset();
-                }
-            }
-            return true;
-        }
-        let index = self.selected();
-        let last = count.saturating_sub(1);
-        match key.code {
-            KeyCode::Char('/') => self.searching = true,
-            KeyCode::Char('x') => {
-                self.search = Field::default();
-                self.reset();
-            }
-            KeyCode::Left | KeyCode::Right => {
-                let direction = if key.code == KeyCode::Right {
-                    1
-                } else {
-                    filters - 1
-                };
-                self.filter = (self.filter + direction) % filters;
-                self.reset();
-            }
-            KeyCode::Up => self.select(index.saturating_sub(1)),
-            KeyCode::Down => self.select((index + 1).min(last)),
-            KeyCode::PageUp => self.select(index.saturating_sub(5)),
-            KeyCode::PageDown => self.select((index + 5).min(last)),
-            KeyCode::Home => self.select(0),
-            KeyCode::End => self.select(last),
-            _ => return false,
-        }
-        true
-    }
-}
-
 impl Form {
     pub(super) fn new(hub: &Hub, register: bool, selected: Option<&ProjectEntry>) -> Self {
         let templates = hub.templates();
-        let local = hub.local_images();
-        let error = templates
-            .as_ref()
-            .err()
-            .or(local.as_ref().err())
-            .map(ToString::to_string);
+        let error = templates.as_ref().err().map(ToString::to_string);
         let mut sources = Vec::new();
         sources.extend(Base::ALL.iter().copied().map(Source::System));
         sources.push(Source::Custom);
@@ -311,13 +110,8 @@ impl Form {
                     image: template.source,
                 }),
         );
-        sources.extend(
-            local
-                .unwrap_or_default()
-                .into_iter()
-                .filter(|image| selectable_local_image(image))
-                .map(Source::Local),
-        );
+        // Load local Podman images off the UI event loop so opening the form never blocks.
+        let local_images_rx = spawn_local_images_loader();
         let mut path = Field::default();
         if let Some(entry) = selected {
             path.insert(&entry.workspace_path.to_string_lossy());
@@ -329,6 +123,7 @@ impl Form {
             name: Field::default(),
             image: Field::default(),
             sources,
+            local_images_rx,
             source: 0,
             access: 0,
             folder_focused: register,
@@ -342,6 +137,39 @@ impl Form {
             saved: None,
             expected_entry: None,
             error,
+        }
+    }
+
+    pub(super) fn poll_sources(&mut self) -> bool {
+        let Some(rx) = &self.local_images_rx else {
+            return false;
+        };
+        match rx.try_recv() {
+            Ok(Ok(images)) => {
+                self.local_images_rx = None;
+                let before = self.sources.len();
+                self.sources.extend(
+                    images
+                        .into_iter()
+                        .filter(|image| selectable_local_image(image))
+                        .map(Source::Local),
+                );
+                self.sources.len() != before
+            }
+            Ok(Err(err)) => {
+                self.local_images_rx = None;
+                if self.error.is_none() {
+                    self.error = Some(err.to_string());
+                    true
+                } else {
+                    false
+                }
+            }
+            Err(TryRecvError::Empty) => false,
+            Err(TryRecvError::Disconnected) => {
+                self.local_images_rx = None;
+                false
+            }
         }
     }
 
@@ -390,19 +218,27 @@ impl Form {
     pub(super) fn paste(&mut self, text: String) {
         let text = Zeroizing::new(text);
         match self.page {
-            Page::Workspace => self.workspace_field().insert(&text),
+            Page::Workspace => {
+                self.error = None;
+                self.workspace_field().insert(&text);
+            }
             Page::Image if self.image_picker.searching => {
+                self.error = None;
                 self.image_picker.search.insert(&text);
                 self.image_picker.reset();
             }
-            Page::Image if self.image_focus == ImageFocus::Reference => self.image.insert(&text),
+            Page::Image if self.image_focus == ImageFocus::Reference => {
+                self.error = None;
+                self.image.insert(&text);
+            }
             Page::Packages if self.package_picker.searching => {
+                self.error = None;
                 self.package_picker.search.insert(&text);
                 self.package_picker.reset();
             }
             Page::Terminal => {
                 if let Some(terminal) = &mut self.terminal {
-                    terminal.paste(text);
+                    self.error = terminal.paste(text).err().map(|err| format!("{err:#}"));
                 }
             }
             _ => {}
@@ -410,6 +246,7 @@ impl Form {
     }
 
     pub(super) fn key(&mut self, hub: &Hub, key: KeyEvent) -> Result<bool> {
+        let _ = self.poll_sources();
         match self.page {
             Page::Workspace => {
                 self.error = None;
@@ -431,6 +268,7 @@ impl Form {
             Page::Image => self.image_key(hub, key)?,
             Page::Packages => self.package_key(hub, key)?,
             Page::Terminal => {
+                self.error = None;
                 if self
                     .terminal
                     .as_mut()
@@ -687,13 +525,13 @@ impl Form {
         Ok(())
     }
 
-    fn save_project(&self, hub: &Hub) -> Result<ProjectEntry> {
+    fn save_project(&self, hub: &Hub, notify: &dyn Fn(&str)) -> Result<ProjectEntry> {
         let path = self.workspace();
         if workspace_kind(&path)? != self.kind {
             bail!("The workspace changed. Go back to Workspace and check the folder.");
         }
         if self.kind == WorkspaceKind::Configured {
-            return Ok(hub.init(&path, None, &RegisterOptions::default(), |_| {})?);
+            return Ok(hub.init(&path, None, &RegisterOptions::default(), notify)?);
         }
         let name = self.name.value.trim();
         let mut options = RegisterOptions {
@@ -717,14 +555,14 @@ impl Form {
                 (!name.is_empty()).then_some(name),
                 &options,
                 &provisioning,
-                |_| {},
+                notify,
             )?)
         } else {
-            Ok(hub.create_provisioned(name, &path, &options, &provisioning, |_| {})?)
+            Ok(hub.create_provisioned(name, &path, &options, &provisioning, notify)?)
         }
     }
 
-    pub(super) fn save(&mut self, hub: &Hub) -> Result<ProjectEntry> {
+    pub(super) fn save(&mut self, hub: &Hub, notify: &dyn Fn(&str)) -> Result<ProjectEntry> {
         self.terminal
             .as_ref()
             .context("Terminal settings are missing")?
@@ -740,7 +578,7 @@ impl Form {
                     bail!("The registration changed. Return to the project list and try again.");
                 }
             }
-            let entry = self.save_project(hub)?;
+            let entry = self.save_project(hub, notify)?;
             if self
                 .expected_entry
                 .as_ref()
@@ -762,6 +600,7 @@ impl Form {
     }
 
     pub(super) fn render(&mut self, frame: &mut Frame<'_>, area: Rect) {
+        let _ = self.poll_sources();
         let kind = if self.page == Page::Workspace {
             workspace_kind(&self.workspace()).ok()
         } else {
@@ -910,6 +749,7 @@ impl Form {
 
     fn render_images(&mut self, frame: &mut Frame<'_>, area: Rect) {
         let rows = self.image_rows();
+        self.image_picker.clamp(rows.len());
         let source = rows
             .get(self.image_picker.selected())
             .map(|&index| &self.sources[index]);
@@ -920,7 +760,11 @@ impl Form {
             Constraint::Min(1),
             Constraint::Length(u16::from(custom)),
             Constraint::Length(1),
-            Constraint::Length(if area.width >= 70 { 1 } else { 2 }),
+            Constraint::Length(if area.width >= 70 || area.height <= 6 {
+                1
+            } else {
+                2
+            }),
         ])
         .areas(area);
         let catalog_focused = self.image_focus == ImageFocus::List;
@@ -1010,11 +854,16 @@ impl Form {
 
     fn render_packages(&mut self, frame: &mut Frame<'_>, area: Rect) {
         let rows = self.package_rows();
+        self.package_picker.clamp(rows.len());
         let [filters, search, body, controls] = Layout::vertical([
             Constraint::Length(1),
             Constraint::Length(1),
             Constraint::Min(1),
-            Constraint::Length(if area.width >= 72 { 1 } else { 2 }),
+            Constraint::Length(if area.width >= 72 || area.height <= 6 {
+                1
+            } else {
+                2
+            }),
         ])
         .areas(area);
         picker_header(
@@ -1078,6 +927,20 @@ impl Form {
     }
 }
 
+fn spawn_local_images_loader() -> Option<Receiver<Result<Vec<String>>>> {
+    let (send, recv) = mpsc::channel();
+    thread::Builder::new()
+        .name("project-local-images".into())
+        .spawn(move || {
+            let result = Hub::open()
+                .map_err(anyhow::Error::from)
+                .and_then(|hub| Ok(hub.local_images()?));
+            let _ = send.send(result);
+        })
+        .ok()?;
+    Some(recv)
+}
+
 fn workspace_kind(path: &Path) -> Result<WorkspaceKind> {
     if path.as_os_str().is_empty() {
         bail!("Enter a project name or folder.");
@@ -1100,177 +963,10 @@ fn workspace_kind(path: &Path) -> Result<WorkspaceKind> {
     }
 }
 
-fn base() -> Style {
-    Style::default().fg(TEXT)
-}
-
-fn muted() -> Style {
-    base().fg(SECONDARY)
-}
-
-fn active() -> Style {
-    base().fg(SELECTION).add_modifier(Modifier::BOLD)
-}
-
-fn render_field(
-    frame: &mut Frame<'_>,
-    area: Rect,
-    label: &str,
-    field: &Field,
-    focused: bool,
-    placeholder: &str,
-) {
-    let label_width = label.len() as u16;
-    let [title, input] =
-        Layout::horizontal([Constraint::Length(label_width), Constraint::Min(0)]).areas(area);
-    let style = if focused { base().bg(SURFACE) } else { base() };
-    frame.render_widget(
-        Paragraph::new(label).style(if focused {
-            active().bg(SURFACE)
-        } else {
-            muted()
-        }),
-        title,
-    );
-    let width = Line::raw(&field.value[..field.cursor]).width();
-    let offset = if focused {
-        width.saturating_sub(usize::from(input.width.saturating_sub(1)))
-    } else {
-        0
-    };
-    let (value, style) = if field.value.is_empty() {
-        (placeholder, style.fg(SECONDARY))
-    } else {
-        (field.value.as_str(), style)
-    };
-    frame.render_widget(
-        Paragraph::new(value)
-            .style(style)
-            .scroll((0, offset as u16)),
-        input,
-    );
-    if focused && input.width > 0 && input.height > 0 {
-        frame.set_cursor_position(Position::new(input.x + (width - offset) as u16, input.y));
-    }
-}
-
-fn picker_header(
-    frame: &mut Frame<'_>,
-    filters: Rect,
-    search: Rect,
-    picker: &Picker,
-    labels: &[&str],
-    count: &str,
-) {
-    let tabs = labels
-        .iter()
-        .enumerate()
-        .flat_map(|(index, label)| {
-            [
-                if index == picker.filter {
-                    Span::styled(format!("[{label}]"), active())
-                } else {
-                    Span::styled(format!(" {label} "), muted())
-                },
-                Span::raw(" "),
-            ]
-        })
-        .collect::<Vec<_>>();
-    frame.render_widget(Paragraph::new(Line::from(tabs)), filters);
-    let count_width = if search.width >= 47 {
-        count.len() as u16
-    } else {
-        0
-    };
-    let [input, status] =
-        Layout::horizontal([Constraint::Min(1), Constraint::Length(count_width)]).areas(search);
-    render_field(
-        frame,
-        input,
-        "Search ",
-        &picker.search,
-        picker.searching,
-        "/ to search  ·  x clear",
-    );
-    frame.render_widget(Paragraph::new(count).style(muted()), status);
-}
-
-fn picker_body(body: Rect) -> [Rect; 2] {
-    if body.width >= 80 {
-        let [list, _, detail] = Layout::horizontal([
-            Constraint::Percentage(53),
-            Constraint::Length(2),
-            Constraint::Min(1),
-        ])
-        .areas(body);
-        [list, detail]
-    } else {
-        Layout::vertical([
-            Constraint::Min(1),
-            Constraint::Length((body.height / 2).min(3)),
-        ])
-        .areas(body)
-    }
-}
-
-fn render_picker<'a>(
-    frame: &mut Frame<'_>,
-    area: Rect,
-    items: impl IntoIterator<Item = ListItem<'a>>,
-    picker: &mut Picker,
-    focused: bool,
-) {
-    let items = items.into_iter().collect::<Vec<_>>();
-    if items.is_empty() {
-        frame.render_widget(
-            Paragraph::new("No matches. Change the search or filter.")
-                .style(muted())
-                .wrap(Wrap { trim: true }),
-            area,
-        );
-    } else {
-        let selected = picker.selected().min(items.len() - 1);
-        picker.select(selected);
-        frame.render_stateful_widget(
-            List::new(items)
-                .style(base())
-                .highlight_symbol("› ")
-                .highlight_style(if focused {
-                    base().bg(SURFACE).add_modifier(Modifier::BOLD)
-                } else {
-                    base().add_modifier(Modifier::BOLD)
-                }),
-            area,
-            &mut picker.list,
-        );
-    }
-}
-
-fn picker_detail<'a>(
-    frame: &mut Frame<'_>,
-    area: Rect,
-    mut lines: Vec<Line<'a>>,
-    error: Option<&'a str>,
-) {
-    if let Some(error) = error {
-        lines.insert(0, Line::styled(error, base().fg(WARNING)));
-    }
-    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), area);
-}
-
-fn footer(frame: &mut Frame<'_>, area: Rect, action: &str, hint: &str) {
-    frame.render_widget(
-        Paragraph::new(Line::from(vec![
-            Span::styled(action, active()),
-            Span::styled(format!("  {hint}"), muted()),
-        ]))
-        .wrap(Wrap { trim: true }),
-        area,
-    );
-}
-
 #[cfg(test)]
 mod tests {
+    use ratatui::{Terminal, backend::TestBackend};
+
     use super::*;
 
     #[test]
@@ -1286,5 +982,37 @@ mod tests {
         assert!(picker.key(KeyCode::Right.into(), 2, 4));
         assert_eq!(picker.search.value, "g");
         assert_eq!(picker.filter, 1);
+    }
+
+    #[test]
+    fn picker_clamps_navigation_on_empty_and_non_empty_lists() {
+        let mut picker = Picker::default();
+        assert!(picker.key(KeyCode::End.into(), 3, 4));
+        assert_eq!(picker.selected(), 2);
+        assert!(picker.key(KeyCode::Down.into(), 3, 4));
+        assert_eq!(picker.selected(), 2);
+        assert!(picker.key(KeyCode::Down.into(), 0, 4));
+        assert_eq!(picker.list.selected(), None);
+        assert!(picker.key(KeyCode::Up.into(), 0, 4));
+        assert_eq!(picker.list.selected(), None);
+    }
+
+    #[test]
+    fn form_pages_render_at_minimum_size_without_panicking() {
+        let dir = crate::tui::tests::TestDir::new("form-render");
+        let hub = Hub::with_runner(
+            projecthub_core::runner::SystemRunner,
+            dir.path(),
+            &dir.path().join("data"),
+        )
+        .unwrap();
+        let mut form = Form::new(&hub, false, None);
+        let mut terminal = Terminal::new(TestBackend::new(24, 8)).unwrap();
+        for page in [Page::Workspace, Page::Image, Page::Packages] {
+            form.page = page;
+            terminal
+                .draw(|frame| form.render(frame, frame.area()))
+                .unwrap();
+        }
     }
 }

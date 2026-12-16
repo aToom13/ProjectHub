@@ -13,7 +13,7 @@ use ratatui::{
     widgets::{List, ListItem, ListState, Paragraph, Scrollbar, ScrollbarState, Wrap},
 };
 
-use super::{BACKGROUND, SECONDARY, SELECTION, SURFACE, TEXT, WARNING};
+use super::{BACKGROUND, SECONDARY, SELECTION, SURFACE, TEXT, WARNING, state::clamp_list_state};
 
 const BASE: Style = Style::new().fg(TEXT).bg(BACKGROUND);
 const MUTED: Style = BASE.fg(SECONDARY);
@@ -61,6 +61,9 @@ impl RuntimePanel {
         let area = frame.area();
         let inset = u16::from(area.width >= 42) * 2;
         let content = area.inner(Margin::new(inset, 0));
+        if content.is_empty() {
+            return;
+        }
         let activity = project.and_then(|project| project.activity.as_ref());
         let status = if let Some(name) = &self.removing {
             Some(Line::styled(format!("Remove task {name}?"), ALERT))
@@ -122,7 +125,8 @@ impl RuntimePanel {
             ]
         };
         let footer = Paragraph::new(key_help(keys)).wrap(Wrap { trim: true });
-        let footer_height = footer.line_count(content.width).min(3) as u16;
+        let footer_height =
+            (footer.line_count(content.width).min(3) as u16).min(content.height.saturating_sub(4));
         let status_height = status.line_count(content.width).min(3) as u16;
         let gap = u16::from(content.height >= 14);
         let [title, tabs, _, body, message, help] = Layout::vertical([
@@ -187,6 +191,9 @@ impl RuntimePanel {
         project: &ProjectSummary,
         activity: &RuntimeActivity,
     ) {
+        if area.is_empty() {
+            return;
+        }
         let mut containers = vec![Line::styled("Containers", HEADING)];
         containers.push(container_row("Main", &project.state));
         containers.extend(
@@ -214,6 +221,9 @@ impl RuntimePanel {
             (area, containers)
         };
         let body = Rect::new(area.x, area.y, area.width.saturating_sub(1), area.height);
+        if body.is_empty() {
+            return;
+        }
 
         let mut rows = vec![Line::styled("Published ports", HEADING)];
         for port in &activity.published {
@@ -272,7 +282,7 @@ impl RuntimePanel {
                     activity.host_network && listener.protocol == "tcp",
                     body.width,
                 );
-                let padding = address_width + 4 - row.width();
+                let padding = (address_width + 4).saturating_sub(row.width());
                 row.push_span(Span::raw(format!(
                     "{:padding$}{:8}  {} / {}",
                     "",
@@ -325,6 +335,9 @@ impl RuntimePanel {
         let buffer = frame.buffer_mut();
         for y in body.y..body.bottom() {
             let x = body.x + 2;
+            if x >= body.right() {
+                continue;
+            }
             let mut end = x;
             let mut label = String::new();
             while end < body.right() && buffer[(end, y)].modifier.contains(Modifier::UNDERLINED) {
@@ -351,6 +364,9 @@ impl RuntimePanel {
     }
 
     fn render_tasks(&mut self, frame: &mut Frame<'_>, area: Rect, activity: &RuntimeActivity) {
+        if area.is_empty() {
+            return;
+        }
         if activity.tasks.is_empty() {
             self.task_selection.select(None);
             frame.render_widget(
@@ -359,12 +375,7 @@ impl RuntimePanel {
             );
             return;
         }
-        let selected = self
-            .task_selection
-            .selected()
-            .unwrap_or(0)
-            .min(activity.tasks.len() - 1);
-        self.task_selection.select(Some(selected));
+        clamp_list_state(&mut self.task_selection, activity.tasks.len());
         let (name_width, schedule_width, status_width) =
             activity
                 .tasks
@@ -539,5 +550,38 @@ mod tests {
             .collect();
         assert!(screen.contains("backup-00"));
         assert!(screen.contains("▌ backup-11"));
+    }
+
+    #[test]
+    fn runtime_panel_renders_at_minimum_size_without_panicking() {
+        let entry = serde_json::from_value(serde_json::json!({
+            "id": "00000001",
+            "name": "demo",
+            "workspace_path": "/demo",
+            "container_name": "demo",
+            "created_at": "",
+        }))
+        .unwrap();
+        let mut panel = RuntimePanel::new(entry);
+        let summary = ProjectSummary {
+            id: "00000001".into(),
+            name: "demo".into(),
+            template: None,
+            image: None,
+            config_error: None,
+            setup_pending: false,
+            state: "running".into(),
+            services: Default::default(),
+            activity: Some(RuntimeActivity::default()),
+            home_bytes: None,
+        };
+        let mut terminal = Terminal::new(TestBackend::new(24, 8)).unwrap();
+        terminal
+            .draw(|frame| panel.render(frame, Some(&summary), Some((false, "Working…"))))
+            .unwrap();
+        panel.tasks = true;
+        terminal
+            .draw(|frame| panel.render(frame, Some(&summary), None))
+            .unwrap();
     }
 }

@@ -63,6 +63,15 @@ pub(crate) enum GuiCommand {
     Click { project: String, x: u16, y: u16 },
     /// Type text into the focused project window
     Type { project: String, text: String },
+    /// Press an XKB key with optional modifiers in the private GUI
+    PressKey {
+        project: String,
+        key: String,
+        #[arg(long = "modifier")]
+        modifiers: Vec<String>,
+    },
+    /// Focus a window by Sway container ID
+    FocusWindow { project: String, id: u64 },
 }
 
 impl GuiCommand {
@@ -75,7 +84,9 @@ impl GuiCommand {
             | Self::Windows { project }
             | Self::Screenshot { project, .. }
             | Self::Click { project, .. }
-            | Self::Type { project, .. } => project,
+            | Self::Type { project, .. }
+            | Self::PressKey { project, .. }
+            | Self::FocusWindow { project, .. } => project,
         };
         let entry = hub.resolve(Some(project), Path::new(""))?;
         if matches!(self, Self::Enable { .. }) {
@@ -102,6 +113,8 @@ impl GuiCommand {
             }
             Self::Click { x, y, .. } => session.click(x, y)?,
             Self::Type { text, .. } => session.type_text(&text)?,
+            Self::PressKey { key, modifiers, .. } => session.press_key(&key, &modifiers)?,
+            Self::FocusWindow { id, .. } => session.focus_window(id)?,
             Self::Enable { .. } | Self::Start { .. } => {
                 unreachable!("handled before opening the session")
             }
@@ -162,12 +175,6 @@ impl Session {
         Ok(Self::new(hub, entry, hub.virtual_gui_container(entry)?))
     }
 
-    pub(crate) fn for_project(project: &str) -> Result<Self> {
-        let hub = Hub::open()?;
-        let entry = hub.resolve(Some(project), Path::new(""))?;
-        Self::open(&hub, &entry)
-    }
-
     fn exec(&self, detached: bool, seconds: &str) -> Command {
         let mut cmd = Command::new("timeout");
         cmd.args(["-k", "1", seconds, "podman", "--remote=false", "exec"]);
@@ -225,7 +232,36 @@ impl Session {
     }
 
     fn ready(&self) -> bool {
-        self.directory.join("display").is_file() && self.connect("wayland-1").is_ok()
+        self.has_nonempty_display() && self.connect("wayland-1").is_ok()
+    }
+
+    fn has_nonempty_display(&self) -> bool {
+        let Ok(directory) = open(
+            &self.directory,
+            OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) else {
+            return false;
+        };
+        let Ok(fd) = openat(
+            directory,
+            "display",
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) else {
+            return false;
+        };
+        let Ok(stat) = fstat(&fd) else {
+            return false;
+        };
+        if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
+            return false;
+        }
+        let mut buf = [0u8; 64];
+        let Ok(read) = fs::File::from(fd).read(&mut buf) else {
+            return false;
+        };
+        !String::from_utf8_lossy(&buf[..read]).trim().is_empty()
     }
 
     fn preview_socket(&self) -> Result<OwnedFd> {
@@ -241,20 +277,32 @@ impl Session {
 
     pub(crate) fn stop(&self) -> Result<()> {
         let _lock = self.transition_lock()?;
-        if self.connect("ipc").is_err() {
-            return Ok(());
+        if self.connect("wayvncctl").is_ok() {
+            let _ = capture(
+                self.guest()
+                    .args(["wayvncctl", "-S", "/run/phub-gui/wayvncctl", "exit"])
+                    .stderr(Stdio::null()),
+                4096,
+            );
         }
-        // A successful Sway shutdown can close IPC before swaymsg receives a reply.
-        let request = capture(
-            self.guest()
-                .args(["swaymsg", "-s", "/run/phub-gui/ipc", "exit"])
-                .stderr(Stdio::null()),
-            4096,
-        );
+        let ipc_was_up = self.connect("ipc").is_ok();
+        let request = if ipc_was_up {
+            // A successful Sway shutdown can close IPC before swaymsg receives a reply.
+            Some(capture(
+                self.guest()
+                    .args(["swaymsg", "-s", "/run/phub-gui/ipc", "exit"])
+                    .stderr(Stdio::null()),
+                4096,
+            ))
+        } else {
+            None
+        };
         let deadline = Instant::now() + TIMEOUT;
-        while self.connect("ipc").is_ok() {
+        while self.connect("ipc").is_ok() || self.connect("vnc").is_ok() || self.ready() {
             if Instant::now() >= deadline {
-                request.context("Request the project GUI shutdown")?;
+                if let Some(request) = request {
+                    request.context("Request the project GUI shutdown")?;
+                }
                 bail!("The project GUI is still shutting down");
             }
             thread::sleep(Duration::from_millis(50));
@@ -468,19 +516,32 @@ fn list_windows(tree: &Value, windows: &mut Vec<Value>) {
 fn capture(cmd: &mut Command, limit: usize) -> Result<Vec<u8>> {
     let mut child = cmd
         .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
         .spawn()
         .context("Run the guest GUI command")?;
-    let mut out = Vec::new();
-    let read = child
-        .stdout
-        .take()
-        .context("Read guest GUI stdout")?
-        .take(limit as u64 + 1)
-        .read_to_end(&mut out);
+    let stdout = child.stdout.take().context("Read guest GUI stdout")?;
+    let stderr = child.stderr.take().context("Read guest GUI stderr")?;
+    let (out, err_out) = thread::scope(|scope| {
+        let stderr_reader = scope.spawn(move || {
+            let mut err_buf = Vec::new();
+            let _ = stderr.take(4096).read_to_end(&mut err_buf);
+            err_buf
+        });
+        let mut out = Vec::new();
+        let read = stdout.take(limit as u64 + 1).read_to_end(&mut out);
+        let err_buf = stderr_reader.join().unwrap_or_default();
+        (read.map(|_| out), err_buf)
+    });
     let status = child.wait().context("Wait for the guest GUI command")?;
-    read.context("Read guest GUI output")?;
+    let out = out.context("Read guest GUI output")?;
     ensure!(out.len() <= limit, "Guest GUI output exceeds {limit} bytes");
-    ensure!(status.success(), "Guest GUI command failed ({status})");
+    if !status.success() {
+        let detail = String::from_utf8_lossy(&err_out).trim().to_owned();
+        if detail.is_empty() {
+            bail!("Guest GUI command failed ({status})");
+        }
+        bail!("Guest GUI command failed ({status}): {detail}");
+    }
     Ok(out)
 }
 
@@ -510,13 +571,15 @@ delegate_noop!(PointerClient: ignore ZwlrVirtualPointerV1);
 
 fn click_wayland(stream: UnixStream, x: u32, y: u32, width: u32, height: u32) -> Result<()> {
     const BTN_LEFT: u32 = 0x110;
+    let started = Instant::now();
+    let timestamp_ms = || u32::try_from(started.elapsed().as_millis()).unwrap_or(u32::MAX);
     let connection = Connection::from_socket(stream)?;
     let (globals, mut queue) = registry_queue_init::<PointerClient>(&connection)?;
     let handle = queue.handle();
     let seat: wl_seat::WlSeat = globals.bind(&handle, 1..=1, ())?;
     let manager: ZwlrVirtualPointerManagerV1 = globals.bind(&handle, 1..=1, ())?;
     let pointer = manager.create_virtual_pointer(Some(&seat), &handle, ());
-    pointer.motion_absolute(0, x, y, width, height);
+    pointer.motion_absolute(timestamp_ms(), x, y, width, height);
     pointer.frame();
     queue.roundtrip(&mut PointerClient)?;
     // Give XWayland time to process pointer focus and each button transition.
@@ -525,7 +588,7 @@ fn click_wayland(stream: UnixStream, x: u32, y: u32, width: u32, height: u32) ->
         wl_pointer::ButtonState::Released,
     ] {
         thread::sleep(Duration::from_millis(60));
-        pointer.button(0, BTN_LEFT, state);
+        pointer.button(timestamp_ms(), BTN_LEFT, state);
         pointer.frame();
         queue.roundtrip(&mut PointerClient)?;
     }

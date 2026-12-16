@@ -1,8 +1,8 @@
 set -eu
 umask 077
 cd /run/phub-gui
-exec 9>session.lock
-flock -w 2 9 || exit 0
+exec 9>>session.lock
+flock -w 2 9 || exit 1
 rm -f -- display ipc vnc control wayvncctl wayland-1 wayland-1.lock
 exec > session.log 2>&1
 
@@ -26,7 +26,7 @@ trap 'exit 0' HUP INT TERM
 cat > sway.conf <<'EOF'
 xwayland force
 output HEADLESS-1 mode --custom 1280x720
-exec sh -c 'printf "%s\n" "$DISPLAY" > /run/phub-gui/display'
+exec sh -c 'tmp=$(mktemp /run/phub-gui/display.XXXXXX) && printf "%s\n" "$DISPLAY" > "$tmp" && mv -f "$tmp" /run/phub-gui/display'
 EOF
 sway_bin=$(command -v sway)
 # Some packages grant Sway CAP_SYS_NICE, which rootless containers cannot acquire.

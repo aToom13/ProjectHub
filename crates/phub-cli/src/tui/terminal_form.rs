@@ -18,6 +18,8 @@ use zeroize::{Zeroize, Zeroizing};
 
 use super::{BACKGROUND, SECONDARY, SELECTION, SURFACE, TEXT, WARNING};
 
+const MAX_PASSWORD_BYTES: usize = 255;
+
 const EMULATORS: &[(Emulator, &str)] = &[
     (Emulator::Integrated, "Integrated"),
     (Emulator::Foot, "Foot"),
@@ -39,6 +41,21 @@ pub(super) struct TerminalForm {
     field: usize,
     password: Zeroizing<String>,
     confirm: Zeroizing<String>,
+}
+
+fn empty_secret() -> Zeroizing<String> {
+    Zeroizing::new(String::with_capacity(MAX_PASSWORD_BYTES))
+}
+
+fn pop_secret_char(field: &mut Zeroizing<String>) {
+    let Some((new_len, _)) = field.char_indices().next_back() else {
+        return;
+    };
+    let mut updated = empty_secret();
+    updated.push_str(&field[..new_len]);
+    // Zeroize the entire old plaintext buffer before dropping so the popped character does not linger.
+    field.zeroize();
+    *field = updated;
 }
 
 impl TerminalForm {
@@ -63,8 +80,8 @@ impl TerminalForm {
             initial_protected: protected,
             protected,
             field: 0,
-            password: Zeroizing::default(),
-            confirm: Zeroizing::default(),
+            password: empty_secret(),
+            confirm: empty_secret(),
         })
     }
 
@@ -76,13 +93,21 @@ impl TerminalForm {
         }
     }
 
-    pub(super) fn paste(&mut self, text: Zeroizing<String>) {
-        if let Some(field) = self.password_field()
-            && field.len() + text.len() <= 255
-            && !text.chars().any(char::is_control)
-        {
-            field.push_str(&text);
+    pub(super) fn paste(&mut self, text: Zeroizing<String>) -> Result<()> {
+        let Some(field) = self.password_field() else {
+            if self.protected {
+                bail!("Move to Password or Confirm before pasting.");
+            }
+            bail!("Enable Password root access before pasting a password.");
+        };
+        if text.chars().any(char::is_control) {
+            bail!("Password paste cannot contain control characters or newlines.");
         }
+        if field.len().saturating_add(text.len()) > MAX_PASSWORD_BYTES {
+            bail!("Password exceeds {MAX_PASSWORD_BYTES} bytes.");
+        }
+        field.push_str(&text);
+        Ok(())
     }
 
     pub(super) fn key(&mut self, key: KeyEvent) -> bool {
@@ -114,9 +139,7 @@ impl TerminalForm {
             other => {
                 if let Some(field) = self.password_field() {
                     match other {
-                        KeyCode::Backspace => {
-                            field.pop();
-                        }
+                        KeyCode::Backspace => pop_secret_char(field),
                         KeyCode::Char('u') if key.modifiers == KeyModifiers::CONTROL => {
                             field.zeroize()
                         }
@@ -125,7 +148,8 @@ impl TerminalForm {
                                 && !key
                                     .modifiers
                                     .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
-                                && field.len() + c.len_utf8() <= 255 =>
+                                && field.len().saturating_add(c.len_utf8())
+                                    <= MAX_PASSWORD_BYTES =>
                         {
                             field.push(c)
                         }
@@ -177,6 +201,9 @@ impl TerminalForm {
         title: &str,
         error: Option<&str>,
     ) {
+        if area.is_empty() {
+            return;
+        }
         let base = Style::default().bg(BACKGROUND).fg(TEXT);
         let accent = base.fg(SELECTION).add_modifier(Modifier::BOLD);
         let muted = base.fg(SECONDARY);
@@ -227,7 +254,7 @@ impl TerminalForm {
             .wrap(Wrap { trim: true });
         let note_rows = u16::try_from(note_widget.line_count(area.width))
             .unwrap_or(u16::MAX)
-            .min(area.height.saturating_sub(5));
+            .min(area.height.saturating_sub(3));
         let [heading, body, status, footer] = Layout::vertical([
             Constraint::Length(1),
             Constraint::Min(1),
@@ -237,7 +264,13 @@ impl TerminalForm {
         .areas(area);
         frame.render_widget(Paragraph::new(title).style(accent.bg(SURFACE)), heading);
         let first = (self.field + 1).saturating_sub(usize::from(body.height));
-        if body.height > 0 && body.width > 9 && self.protected && matches!(self.field, 3 | 4) {
+        if body.height > 0
+            && body.width > 9
+            && self.protected
+            && matches!(self.field, 3 | 4)
+            && self.field >= first
+            && (self.field - first) < usize::from(body.height)
+        {
             let secret = if self.field == 3 {
                 &self.password
             } else {
@@ -246,9 +279,10 @@ impl TerminalForm {
             let index = secret
                 .chars()
                 .count()
-                .min(usize::from(area.width.saturating_sub(10)));
+                .min(usize::from(body.width.saturating_sub(10)));
+            let cursor_x = (body.x + 9 + index as u16).min(body.right().saturating_sub(1));
             frame.set_cursor_position(Position::new(
-                body.x + 9 + index as u16,
+                cursor_x,
                 body.y + (self.field - first) as u16,
             ));
         }
@@ -263,5 +297,75 @@ impl TerminalForm {
             "Tab Next  Esc Back"
         };
         frame.render_widget(Paragraph::new(hint).style(muted), footer);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ratatui::{Terminal, backend::TestBackend};
+
+    use super::*;
+
+    fn open_test_form() -> (TerminalForm, crate::tui::tests::TestDir) {
+        let dir = crate::tui::tests::TestDir::new("terminal-form");
+        let hub = Hub::with_runner(
+            projecthub_core::runner::SystemRunner,
+            dir.path(),
+            &dir.path().join("data"),
+        )
+        .unwrap();
+        (TerminalForm::open(&hub, None).unwrap(), dir)
+    }
+
+    #[test]
+    fn paste_gives_feedback_when_blocked_invalid_or_oversized() {
+        let (mut form, _dir) = open_test_form();
+        assert!(form.paste(Zeroizing::new("secret".into())).is_err());
+
+        form.field = 2;
+        form.key(KeyCode::Char(' ').into());
+        assert!(form.protected);
+        assert!(form.paste(Zeroizing::new("secret".into())).is_err());
+
+        form.field = 3;
+        assert!(form.paste(Zeroizing::new("bad\npass".into())).is_err());
+        assert!(form.paste(Zeroizing::new("x".repeat(256))).is_err());
+
+        form.paste(Zeroizing::new("good-pass".into())).unwrap();
+        assert_eq!(&*form.password, "good-pass");
+    }
+
+    #[test]
+    fn backspace_zeroizes_and_preserves_preallocated_buffer() {
+        let (mut form, _dir) = open_test_form();
+        form.protected = true;
+        form.field = 3;
+        let initial_ptr = form.password.as_ptr();
+        form.paste(Zeroizing::new("abcğ".into())).unwrap();
+        assert_eq!(form.password.as_ptr(), initial_ptr);
+        assert_eq!(form.password.capacity(), MAX_PASSWORD_BYTES);
+
+        form.key(KeyCode::Backspace.into());
+        assert_eq!(&*form.password, "abc");
+        assert_eq!(form.password.capacity(), MAX_PASSWORD_BYTES);
+        assert_ne!(form.password.as_ptr(), initial_ptr);
+    }
+
+    #[test]
+    fn terminal_form_renders_at_minimum_size_without_panicking() {
+        let (mut form, _dir) = open_test_form();
+        form.protected = true;
+        form.field = 4;
+        let mut terminal = Terminal::new(TestBackend::new(24, 6)).unwrap();
+        terminal
+            .draw(|frame| {
+                form.render(
+                    frame,
+                    frame.area(),
+                    "Terminal and root",
+                    Some("Password exceeds 255 bytes."),
+                )
+            })
+            .unwrap();
     }
 }

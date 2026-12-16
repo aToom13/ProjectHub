@@ -19,9 +19,17 @@ display.set_scaling(True)
 if hasattr(display, "set_clipboard_sync"):
     display.set_clipboard_sync(GtkVnc.DisplayClipboardSync.NONE)
 window.add(display)
-window.connect("destroy", Gtk.main_quit)
-
+closing = False
 disconnected = False
+
+
+def on_destroy(_window):
+    global closing
+    closing = True
+    Gtk.main_quit()
+
+
+window.connect("destroy", on_destroy)
 
 
 def initialized(_display):
@@ -30,8 +38,9 @@ def initialized(_display):
 
 def connection_lost(_display):
     global disconnected
-    disconnected = True
-    Gtk.main_quit()
+    if not closing:
+        disconnected = True
+        Gtk.main_quit()
 
 
 display.connect("vnc-initialized", initialized)

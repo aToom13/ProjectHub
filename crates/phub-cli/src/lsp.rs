@@ -18,7 +18,15 @@ const URI_PATH: &percent_encoding::AsciiSet = &NON_ALPHANUMERIC
     .remove(b'-')
     .remove(b'_')
     .remove(b'.')
-    .remove(b'~');
+    .remove(b'~')
+    .remove(b'+')
+    .remove(b'@')
+    .remove(b':')
+    .remove(b'=')
+    .remove(b'$')
+    .remove(b',')
+    .remove(b';')
+    .remove(b'&');
 
 pub(crate) fn run(entry: &ProjectEntry, argv: &[String]) -> Result<i32> {
     let config = ProjectConfig::load(&entry.workspace_path)?;
@@ -120,18 +128,20 @@ fn relay(
 fn rewrite(message: &mut Value, field: &str, root: &str, target: &str) {
     match message {
         Value::Object(fields) => {
-            *fields = std::mem::take(fields)
-                .into_iter()
-                .map(|(key, mut value)| {
-                    rewrite(&mut value, &key, root, target);
-                    let key = if field == "changes" {
-                        map_uri(&key, root, target).unwrap_or(key)
-                    } else {
-                        key
-                    };
-                    (key, value)
-                })
-                .collect();
+            if field == "changes" {
+                *fields = std::mem::take(fields)
+                    .into_iter()
+                    .map(|(key, mut value)| {
+                        rewrite(&mut value, &key, root, target);
+                        let key = map_uri(&key, root, target).unwrap_or(key);
+                        (key, value)
+                    })
+                    .collect();
+            } else {
+                for (key, value) in fields.iter_mut() {
+                    rewrite(value, key, root, target);
+                }
+            }
         }
         Value::Array(items) => {
             for item in items {
@@ -158,14 +168,31 @@ fn rewrite(message: &mut Value, field: &str, root: &str, target: &str) {
 }
 
 fn map_uri(uri: &str, root: &str, target: &str) -> Option<String> {
-    let path = uri.strip_prefix("file://")?;
-    let path = path.strip_prefix("localhost").unwrap_or(path);
+    let rest = uri.strip_prefix("file://")?;
+    let rest = rest.strip_prefix("localhost").unwrap_or(rest);
+    let (without_fragment, fragment) = match rest.split_once('#') {
+        Some((before, frag)) => (before, Some(frag)),
+        None => (rest, None),
+    };
+    let (path, query) = match without_fragment.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (without_fragment, None),
+    };
     if !path.starts_with('/') {
         return None;
     }
     let decoded = percent_decode_str(path).decode_utf8().ok()?;
     let mapped = remap(&decoded, root, target)?;
-    Some(format!("file://{}", utf8_percent_encode(&mapped, URI_PATH)))
+    let mut out = format!("file://{}", utf8_percent_encode(&mapped, URI_PATH));
+    if let Some(query) = query {
+        out.push('?');
+        out.push_str(query);
+    }
+    if let Some(fragment) = fragment {
+        out.push('#');
+        out.push_str(fragment);
+    }
+    Some(out)
 }
 
 fn remap(path: &str, root: &str, target: &str) -> Option<String> {
@@ -204,6 +231,11 @@ mod tests {
         assert_eq!(
             map_uri(new, "/workspace", "/home/user/my app").as_deref(),
             Some(old)
+        );
+        let complex = "file:///home/user/my%20app/a+b@v1:2=3.ts?line=10#L10C2";
+        assert_eq!(
+            map_uri(complex, "/home/user/my app", "/workspace").as_deref(),
+            Some("file:///workspace/a+b@v1:2=3.ts?line=10#L10C2")
         );
     }
 }
