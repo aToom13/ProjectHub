@@ -1,5 +1,7 @@
 # ProjectHub
 
+[![M8ven Score](https://m8ven.ai/badge/mcp/atoom13-projecthub-w7k9hd?v=c98525cb3fdee0928b81b699f99f42cb)](https://m8ven.ai/mcp/atoom13-projecthub-w7k9hd?s=readme)
+
 ProjectHub runs Linux development environments in rootless Podman. Keep your code in its existing host directory, give each project its own container home and tools, and manage its shells, services, and tasks through a CLI, terminal dashboard, or local MCP client.
 
 | Workflow | What ProjectHub provides |
